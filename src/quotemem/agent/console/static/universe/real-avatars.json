@@ -1,54 +1,20 @@
 {
- "Female_Adult_01": {
-  "f001_body_color.tga": "real-avatar-f001_body_color.webp",
-  "f001_body_normal.tga": "real-avatar-f001_body_normal.webp",
-  "f001_body_specular.tga": "real-avatar-f001_body_specular.webp",
-  "f001_head_color.tga": "real-avatar-f001_head_color.webp",
-  "f001_head_normal.tga": "real-avatar-f001_head_normal.webp",
-  "f001_head_specular.tga": "real-avatar-f001_head_specular.webp",
-  "f001_opacity_color.tga": "real-avatar-f001_opacity_color.webp"
- },
- "Female_Adult_11": {
-  "f011_body_color.tga": "real-avatar-f011_body_color.webp",
-  "f011_body_normal.tga": "real-avatar-f011_body_normal.webp",
-  "f011_body_specular.tga": "real-avatar-f011_body_specular.webp",
-  "f011_head_color.tga": "real-avatar-f011_head_color.webp",
-  "f011_head_normal.tga": "real-avatar-f011_head_normal.webp",
-  "f011_head_specular.tga": "real-avatar-f011_head_specular.webp",
-  "f011_opacity_color.tga": "real-avatar-f011_opacity_color.webp"
- },
- "Female_Adult_14": {
-  "f017_body_color.tga": "real-avatar-f017_body_color.webp",
-  "f017_body_normal.tga": "real-avatar-f017_body_normal.webp",
-  "f017_body_specular.tga": "real-avatar-f017_body_specular.webp",
-  "f017_head_color.tga": "real-avatar-f017_head_color.webp",
-  "f017_head_normal.tga": "real-avatar-f017_head_normal.webp",
-  "f017_head_specular.tga": "real-avatar-f017_head_specular.webp",
-  "f017_opacity_color.tga": "real-avatar-f017_opacity_color.webp"
- },
- "Male_Adult_03": {
-  "m004_body_color.tga": "real-avatar-m004_body_color.webp",
-  "m004_body_normal.tga": "real-avatar-m004_body_normal.webp",
-  "m004_body_specular.tga": "real-avatar-m004_body_specular.webp",
-  "m004_head_color.tga": "real-avatar-m004_head_color.webp",
-  "m004_head_normal.tga": "real-avatar-m004_head_normal.webp",
-  "m004_head_specular.tga": "real-avatar-m004_head_specular.webp",
-  "m004_opacity_color.tga": "real-avatar-m004_opacity_color.webp"
- },
- "Male_Adult_12": {
-  "m007_body_color.tga": "real-avatar-m007_body_color.webp",
-  "m007_body_normal.tga": "real-avatar-m007_body_normal.webp",
-  "m007_body_specular.tga": "real-avatar-m007_body_specular.webp",
-  "m007_head_color.tga": "real-avatar-m007_head_color.webp",
-  "m007_head_normal.tga": "real-avatar-m007_head_normal.webp",
-  "m007_head_specular.tga": "real-avatar-m007_head_specular.webp"
- },
- "Male_Adult_17": {
-  "m022_body_color.tga": "real-avatar-m022_body_color.webp",
-  "m022_body_normal.tga": "real-avatar-m022_body_normal.webp",
-  "m022_body_specular.tga": "real-avatar-m022_body_specular.webp",
-  "m022_head_color.tga": "real-avatar-m022_head_color.webp",
-  "m022_head_normal.tga": "real-avatar-m022_head_normal.webp",
-  "m022_head_specular.tga": "real-avatar-m022_head_specular.webp"
- }
+  "Female_Adult_01": [["f001_body",13890],["f001_head",10302],["f001_opacity",2004]],
+  "Female_Adult_11": [["f011_body",14760],["f011_head",10260],["f011_opacity",1668]],
+  "Female_Adult_14": [["f017_body",14406],["f017_head",9360],["f017_opacity",2406]],
+  "Male_Adult_03": [["m004_body",11622],["m004_head",9360]],
+  "Male_Adult_12": [["m007_body",11082],["m007_head",9084]],
+  "Male_Adult_17": [["m022_body",11640],["m022_head",9612]],
+  "Male_Adult_05": [["m009_body",13122],["m009_head",9246],["m009_opacity",1140]],
+  "Business_Female_02": [["f015_body",13320],["f015_head",9558],["f015_glasses_opacity",660]],
+  "Male_Adult_04": [["m006_body",14280],["m006_head",9708]],
+  "Female_Adult_09": [["f009_body",15780],["f009_head",9732]],
+  "Business_Male_07": [["m018_body",11094],["m018_head",9072]],
+  "Business_Female_01": [["f014_body",15438],["f014_head",9618],["f014_opacity",1842]],
+  "Male_Adult_10": [["m024_head",9138],["m024_body",10500]],
+  "Female_Adult_15": [["f018_body",13962],["f018_head",12888],["f018_opacity",2646]],
+  "Female_Child_01": [["cf001_body",11412],["cf001_head",9894]],
+  "Male_Child_02": [["cm012_body",12522],["cm012_head",9408]],
+  "Female_Child_02": [["cf011_body",11190],["cf011_head",9420]],
+  "Male_Child_01": [["cm001_body",10704],["cm001_head",9276]]
 }

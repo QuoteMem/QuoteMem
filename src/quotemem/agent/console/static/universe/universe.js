@@ -57,6 +57,7 @@ import {
 } from "./common.js";
 import { COMIC, PIXEL } from "./skin.js";
 import { cue } from "./sound.js";
+import { shortcut } from "./keys.js";
 import { clearAssistant, onAssistant, panelOffset, panelSpace } from "./assist.js";
 import { ISLES } from "./skin.js";
 /* The two looks that draw this view as the road walked together, Pixel and Cloud Isles, share one
@@ -3258,14 +3259,18 @@ export function create(container, state) {
   }
   function focusPlanet() { focusOn(planetPos.clone(), R * 2.5 + 5); } // the planet and the ribs round its recent trace
   function onKey(ev) {
-    if (state.view !== "universe" || ev.defaultPrevented || ev.metaKey || ev.ctrlKey || ev.altKey) { return; }
-    const tag = (ev.target && ev.target.tagName) || "";
-    if (["INPUT", "SELECT", "TEXTAREA"].includes(tag)) { return; }
+    if (state.view !== "universe") { return; }
+    const key = shortcut(ev);
+    if (!key) { return; }
     lastInput = performance.now();
     cam.idleK = 0;
-    if ((ev.key === "Escape" && !state.selection) || ev.key === "Home") { ev.preventDefault(); resetCamera(); cue("sweep", { best: true }); }
-    else if (ev.key === "f" || ev.key === "F") { ev.preventDefault(); focusPlanet(); }
-    else if (ev.key === "v" || ev.key === "V") { ev.preventDefault(); state.setUniverseMode(mode === "3d" ? "2d" : "3d"); }
+    if ((key === "Escape" && !state.selection) || key === "Home") {
+      ev.preventDefault(); resetCamera(); cue("sweep", { best: true });
+    } else if (key === "f") { ev.preventDefault(); focusPlanet(); }
+    else if (key === "v") {
+      ev.preventDefault();
+      if (!ev.repeat) { state.setUniverseMode(mode === "3d" ? "2d" : "3d"); }
+    }
   }
   document.addEventListener("keydown", onKey);
 

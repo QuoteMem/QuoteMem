@@ -17,11 +17,12 @@
 (function () {
   "use strict";
   var GROUPS = {
-    "all": ["main.js", "early.js", "warm.js", "prefs.js", "skin.js", "i18n.js", "data.js", "common.js", "three.js",
+    "all": ["main.js", "early.js", "warm.js", "prefs.js", "skin.js", "i18n.js", "data.js",
+      "common.js", "frames.js", "three.js",
       "home.js", "globe.js", "hues.js", "card.js", "people.js", "figures.js",
-      "figure-words.js", "figure-choice.js",
+      "figure-cast.js", "figure-words.js", "figure-choice.js", "portraits.js", "keys.js",
       "sound.js", "sound-voices.js", "assist.js", "assist-float.js", "guide.js", "together.js"],
-    "web": ["web.js", "web-kit.js", "gather.js", "web.css"],
+    "web": ["web.js", "web-kit.js", "gather.js", "recall-query.js", "recall.js", "web.css"],
     "universe": ["universe.js", "universe.css"],
     "transit": ["transit.js", "transit-model.js", "transit.css"],
     "cosmos": [],
@@ -32,13 +33,17 @@
     "real": [],
     "real web": ["real.js", "real-places.js", "real-place-models.js", "photo-gps.js", "real-models.js",
       "place-frame.js", "real-env.js", "real-veg.js", "real-veg-grow.js", "real-people.js",
-      "real-memory.js", "real-deck.js", "real-gait.js", "real-feet.js", "real-walk.js", "real-roam.js",
-      "real-input.js", "real-map.js", "real-city.js", "real-life.js",
+      "real-memory.js", "real-deck.js", "real-gait.js", "real-feet.js", "real-child.js",
+      "real-walk.js", "real-roam.js", "real-eye.js", "real-poses.js", "real-stance.js",
+      "real-input.js", "real-map.js", "real-city.js", "real-edge.js", "real-solid.js",
+      "real-life.js",
+      "real-boarding.js", "real-ride.js", "real-bikes.js", "real-cycle.js",
+      "real-streets.js", "real-pickup.js", "real-passers.js",
       "real-bodies.js", "real-trunk.js", "real-cars.js", "real-seat.js", "real-meet.js",
       "real-egg.js", "real-town.js",
       "real-town-tex.js", "real-town-glsl.js", "real-budget.js", "real-cull.js", "real-grow.js",
-      "real-light.js", "real-post.js", "real-shadows.js", "three-fbx-loader.js", "three-fflate.js",
-      "three-nurbs-curve.js", "three-nurbs-utils.js", "three-gltf-loader.js", "three-hdr-loader.js",
+      "real-light.js", "real-post.js", "real-shadows.js",
+      "three-gltf-loader.js", "three-hdr-loader.js",
       "three-skeleton-utils.js", "three-buffer-geometry-utils.js", "three-sun-light.js",
       "three-sun-light-shadow.js", "three-light-probe-grid-webgl.js",
       "three-light-probe-grid-utils.js"],
@@ -47,14 +52,21 @@
   var VIEWS = ["web", "universe", "transit"];
   var script = document.currentScript;
   var base = script.src.replace(/[^/]*$/, "");
+  // This script runs before prefs.js. The sample keeps its look in this tab.
+  var sample = !!globalThis.document?.documentElement?.hasAttribute?.("data-demo");
+  var prefix = sample ? "quotemem.sample." : "";
 
-  /* The look as skin.js reads it: the address, else this viewer's last choice, else cosmos. */
+  /* The look as skin.js reads it: the address, else this viewer's choice, else the default. */
   function lookNow(hash) {
     var asked = hash.get("skin");
     if (LOOKS.indexOf(asked) < 0) {
-      try { asked = window.localStorage.getItem("quotemem.universe.skin"); } catch (e) { asked = null; }
+      try {
+        var storage = sample ? window.sessionStorage : window.localStorage;
+        asked = storage.getItem(prefix + "quotemem.universe.skin");
+      } catch (e) { asked = null; }
     }
-    return LOOKS.indexOf(asked) < 0 ? "cosmos" : asked;
+    if (LOOKS.indexOf(asked) >= 0) { return asked; }
+    return sample ? "real" : "cosmos";
   }
 
   function files(look, view) {
@@ -90,7 +102,16 @@
   function now() {
     var hash = new URLSearchParams(window.location.hash.replace(/^#/, ""));
     var view = hash.get("view");
-    files(lookNow(hash), VIEWS.indexOf(view) < 0 ? "web" : view).forEach(function (name) {
+    var look = lookNow(hash);
+    if (look === "real" && (!view || view === "web")) {
+      document.documentElement?.classList?.add("city-entry");
+      var sky = document.createElement("link");
+      sky.rel = "preload";
+      sky.setAttribute("as", "image");
+      sky.href = base + "../place-dawn.svg";
+      document.head.appendChild(sky);
+    }
+    files(look, VIEWS.indexOf(view) < 0 ? "web" : view).forEach(function (name) {
       var link = document.createElement("link");
       if (/\.css$/.test(name)) { link.rel = "preload"; link.setAttribute("as", "style"); } else { link.rel = "modulepreload"; }
       link.href = base + name;
@@ -122,8 +143,9 @@
   }
   function wireHold() {
     try {
-      switched = window.sessionStorage.getItem("quotemem.universe.switched") === "1";
-      window.sessionStorage.removeItem("quotemem.universe.switched");
+      var key = prefix + "quotemem.universe.switched";
+      switched = window.sessionStorage.getItem(key) === "1";
+      window.sessionStorage.removeItem(key);
     } catch (e) { switched = false; } // storage may be blocked
     window.addEventListener("pagereveal", function (ev) {
       revealed = ev.viewTransition || null;

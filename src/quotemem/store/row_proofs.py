@@ -122,7 +122,7 @@ def check_row(
             embedding code when a vector leaves the active space.
     """
     if kind == "item":
-        _check_memory(row, latest=latest, stored=stored)
+        _check_memory(row, latest=latest, stored=stored, batch=batch)
     elif kind == "revision":
         _check_revision(row, latest=latest, batch=batch, space=space)
     elif kind == "link":
@@ -269,7 +269,10 @@ def _sealed(row: Mapping[str, Any]) -> object:
     return [span.get("sealed") for span in row["withheld_spans"]]
 
 
-def _check_memory(row: Mapping[str, Any], *, latest: RowLookup, stored: RowLookup) -> None:
+def _check_memory(
+    row: Mapping[str, Any], *, latest: RowLookup, stored: RowLookup,
+    batch: Mapping[tuple[str, str], Mapping[str, Any]],
+) -> None:
     head = latest("revision", row["current_revision_id"])
     if head is None or head["memory_id"] != row["object_id"]:
         raise QuoteMemError("binding_mismatch", "An Item's head is a revision of that Item")
@@ -283,6 +286,13 @@ def _check_memory(row: Mapping[str, Any], *, latest: RowLookup, stored: RowLooku
     old = stored("item", row["object_id"])
     if old is None:
         historical = head["reason_code"] == "historical_correction"
+        if (head["version"] == 1 and head["source_candidate_id"] is None
+                and row["lifecycle_state"] == "superseded" and any(
+                    kind == "link" and link["link_type"] == "supersedes"
+                    and link["target_key"] == row["object_id"]
+                    and ("revision", link["source_revision_id"]) in batch
+                    for (kind, _), link in batch.items())):
+            return
         if head["version"] != 1 or row["lifecycle_state"] != (
             "historical" if historical else "active"
         ):

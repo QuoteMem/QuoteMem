@@ -22,7 +22,7 @@
      at a wheel, is real-seat.js. A pet walks too, lifts its head to whom it meets and wags its tail.
 
    The scene's files (the people, their clips, the pets, the props, the surfaces, the sky) ship flat
-   beside this module as real-*.fbx, .glb, .webp, .hdr and real-avatars.json; a missing file leaves
+   beside this module as real-*.glb, .webp, .hdr and real-avatars.json; a missing file leaves
    a plain stand-in, never a broken scene. The place itself (the
    sky, sun, ground, water, trees, street furniture and the post-processing) is real-env.js; the
    people's materials, blinking and their shadow and animation budget are real-people.js.
@@ -35,28 +35,37 @@
    and planet), so nothing else is placed again. opts.meet({id, kind, answer}) says a hello (sound.js
    gives it its voice). While the user is out for a walk (beginWalk … endWalk, real-roam.js) everybody
    walks up from where it stands, or from outside the picture, and walks home afterwards: nobody is
-   moved, shown or hidden while the camera sees it. opts.words(id): a woman (true) or a man (false) where the user said so;
-   opts.figure(id, n): the character to draw, n being this look's own choice (figures.js). opts.open(id)
+   moved, shown or hidden while the camera sees it. opts.preference(id) gives the saved pick
+   and which figures fit. opts.figure(id, n, pref) applies it to a free choice n. opts.open(id)
    opens a memory (a tap on a deck), opts.rehover() refreshes the hover after a flip, opts.subject(id) →
    {name, hue} names a card's subjects in their identity hues. */
 
 import * as THREE from "./three.js";
+import { ADULTS, AVATARS } from "./figure-cast.js";
+import { childMotion } from "./real-child.js";
 import * as SkeletonUtils from "./three-skeleton-utils.js";
 import { createAssets, createEnvironment, hash } from "./real-env.js";
 import { createVegetation } from "./real-veg.js";
-import { dressPerson, addScarf, dressAnimal, animalBox, createWardrobe, createCrowd, blinkRig, postureRig, personContact, contactMaterial, SUN_SIDE } from "./real-people.js";
+import {
+  dressPerson, addScarf, dressAnimal, animalBox, createWardrobe, streetOutfits, createCrowd,
+  blinkRig, postureRig, personContact, contactMaterial, SUN_SIDE,
+} from "./real-people.js";
 import { createMemoryLayer } from "./real-memory.js";
 export { createRoam } from "./real-roam.js";
 import { createSitter, SEATED } from "./real-seat.js";
 import { directions } from "./real-life.js";
+import { dressWalkers, procession } from "./real-passers.js";
+import { fitEyes } from "./real-eye.js";
 import { walkMemory } from "./real-roam.js";
+import { STREET_VIEW } from "./real-solid.js";
+import { takeVehicle } from "./real-ride.js";
 import { createLegs, evenStride, gaitOf, petLegs, strideOf } from "./real-gait.js";
 import { createFeet, takeStride } from "./real-feet.js";
 import { WHIRL, createFreeWalk, createWalls } from "./real-walk.js";
 import { createStreet, createGreetings, squareSpot } from "./real-meet.js";
 // the easter egg at the farthest zoom (real-egg.js): handed to web.js with the world
 export { createEgg } from "./real-egg.js";
-import { choosePlace, placeMenu, waterfront } from "./real-places.js";
+import { choosePlace, placeMenu } from "./real-places.js";
 import { createPlaceModels, placeFrame } from "./real-models.js";
 import { placeModels, placeModelGlb } from "./data.js";
 
@@ -70,7 +79,10 @@ let builtIn = null;
 try {
   const module = await twinModule(Boolean(initial.search));
   const twin = module?.twinOf(initial.search);
-  if (twin) { builtIn = { ...twin, module }; }
+  if (twin) {
+    const edition = await initial.edition?.load();
+    builtIn = { ...twin, module, edition };
+  }
 } catch (error) { initial.notice = "fallback"; }
 if (initial.search && !builtIn) { initial.notice = "fallback"; }
 
@@ -119,16 +131,15 @@ const ENTER = [9, 14];        // m from the user: where somebody walks in from o
 const FROM_HOME = 16;         // m: one not in the picture walks up from its own spot when that is this near
 const OUT_OF_SIGHT = 45;      // m from the user: so far off nobody walks home from
 const FADE_S = 0.5;           // the memories, the things and the passers-by come and go in this time
+const NEAR = 35;              // m from the camera for moving shadows and full-rate street poses
 
-// (figures.js FIGURES.real says the same of each, in this order)
-const AVATARS = Object.freeze([
-  { name: "Female_Adult_01", female: true },
-  { name: "Female_Adult_11", female: true },
-  { name: "Female_Adult_14", female: true },
-  { name: "Male_Adult_03", female: false },
-  { name: "Male_Adult_12", female: false },
-  { name: "Male_Adult_17", female: false },
-]);
+// Three.js updates even hidden bones by default.
+class FigureGroup extends THREE.Group {
+  updateMatrixWorld(force) {
+    if (this.visible && this.parent?.visible !== false) { super.updateMatrixWorld(force); }
+  }
+}
+
 const USER_AVATAR = 4;
 // everyone stands in an idle of their own (Rocketbox's own standing idles on the same rig: weight on one
 // leg, hands in front, a glance, a scratch), so no two people hold the same pose
@@ -211,7 +222,11 @@ function ringTexture() {
 }
 
 /* The world ---- */
-export function createRealWorld(stage, { choice = initial, positions = [], people = [], toward = new THREE.Vector3(0, 0, 1), open = () => {}, rehover = () => {}, recall = () => [], subject = () => ({}), meet = () => {}, words = () => undefined, figure = (id, n) => n, closeCard = () => {}, user = null } = {}) {
+export function createRealWorld(stage, {
+  choice = initial, positions = [], people = [], toward = new THREE.Vector3(0, 0, 1),
+  open = () => {}, rehover = () => {}, recall = () => [], subject = () => ({}),
+  meet = () => {}, preference, figure = (id, n) => n, closeCard = () => {}, user = null,
+} = {}) {
   const TWIN = choice === initial ? builtIn : choice.twin;
   const { scene, renderer, camera } = stage;
   const assets = createAssets();
@@ -257,7 +272,9 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
   let reach = 0;
   for (const p of flat) { reach = Math.max(reach, p.length()); }
   const plazaR = choice.site ? Math.min(choice.site.maxPlaza, Math.max(12, reach / M + 6)) : Math.max(16, reach / M + 6); // metres
-  const wardrobe = createWardrobe(people, { avatars: AVATARS, userAvatar: USER_AVATAR, words, figure, hash });
+  const wardrobe = createWardrobe(people, {
+    avatars: AVATARS, userAvatar: USER_AVATAR, preference, figure, hash,
+  });
 
   const root = new THREE.Group();
   root.scale.setScalar(M);
@@ -272,18 +289,16 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
   /* the place: sky, sun, ground, water, trees, street furniture and the frame after the scene (real-env.js) */
   const bakeHidden = []; // people, pets and the memory layer: they receive the baked light, they do not shape it
   const env = createEnvironment({
+    waterfrontProps: choice.waterfrontProps,
     stage, assets, site, M, plazaR, awayDir, rightDir, flat, keep, disposed: () => disposed, bakeHidden,
-    figures: AVATARS, vegetation: createVegetation, // the plants grown in code (real-veg.js), for the place's trees and lawn
+    figures: ADULTS, vegetation: createVegetation,
     twin: TWIN ? { ...TWIN, create: TWIN.module.createTwinPlace,
       onFailure: () => { if (!disposed) { TWIN.fallback?.(); } },
     } : null, // a real place instead of the procedural one
   });
   if (env.twin) {
     env.twin.credits(renderer.domElement.parentElement);
-    env.twin.guard(stage);
-    env.twin.ready.then(() => {
-      if (!disposed && !choice.site && env.twin.failed) { waterfront("fallback"); }
-    });
+    env.twin.guard(stage, streetView);
   }
   /* the user's own 3D models of this place (real-models.js): asked for once the place is in */
   const placeId = TWIN ? TWIN.site.name : "waterfront";
@@ -298,13 +313,16 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
   });
   const contactMats = { body: keep(contactMaterial(choice.site ? 0.68 : 0.42)), foot: keep(contactMaterial(0.55)) };
   const stone = env.stone;
-  const crowd = createCrowd(camera, M, env.twin ? 160 : Infinity); // the twin's shadow cascades reach no farther
+  const crowd = createCrowd(camera, M, NEAR);
 
   /* subjects ---- */
   const subjects = [];
   const clips = new Map();
   const strides = new Map(); // a clip of GAITS → how far it carries the body, and where its stride begins
-  const clipsReady = assets.ready.then(async () => {
+  // Leave the first sky and ground requests ahead of the clips and clothes.
+  const wardrobeReady = Promise.all([assets.ready, env.skyReady]);
+  const clipsReady = wardrobeReady.then(async () => {
+    if (disposed) { return; }
     const names = new Set([...Object.values(CLIPS), ...IDLES, ...GAITS, SEATED].flat());
     await Promise.all([...names].map(async (n) => {
       const f = await assets.model(`real-clip-${n}.glb`);
@@ -316,11 +334,24 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
     }));
   });
   // what moves a figure's legs: how it goes (real-gait.js), its clips, and their actions once they play
-  function stepsOf(g, scale) {
-    const walks = GAITS[g].filter((n) => strides.get(n));
-    return { walks: walks.map((n) => clips.get(n)), steps: [], gait: walks.length ? gaitOf(walks.map((n) => strideOf(strides.get(n), scale))) : null };
+  function stepsOf(g, scale, motion) {
+    const names = GAITS[g].filter(n => strides.has(n));
+    const walks = names.map(n => motion ? motion.clip(clips.get(n), "walk") : clips.get(n));
+    const steps = names.map(n => {
+      const stride = strides.get(n);
+      return strideOf(motion ? motion.stride(stride) : stride, scale);
+    });
+    return { walks, steps: [], gait: steps.length ? gaitOf(steps) : null };
   }
-  const avatarBase = (i) => assets.ready.then(() => assets.fbx(`real-avatar-${AVATARS[i].name}.fbx`));
+  const avatarBase = (i) => wardrobeReady.then(() =>
+    disposed ? null : assets.avatar(AVATARS[i].name));
+  const motions = (base, i) => {
+    const { child, female } = AVATARS[i];
+    if (!child || !base) { return null; }
+    const list = IDLES[female ? 1 : 0];
+    const rest = clips.get(list[4]) || clips.get(list[0]); // breathing, then neutral
+    return rest ? childMotion(base, rest) : null;
+  };
   const petBase = (pet) => assets.model(`real-pet-${pet.name}.glb`);
   const ringTex = keep(ringTexture());
 
@@ -335,10 +366,12 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
   function arriveAfter(o) { o.visible = false; arriving.push(start.then(() => bring(o))); }
   // a plain figure where a character's file did not come
   function standIn(sub, radius, height, y, color, lying = false) {
-    const { inner } = sub; sub.plain = true;
+    const { inner } = sub;
     const m = new THREE.Mesh(new THREE.CapsuleGeometry(radius, height, 4, 10), new THREE.MeshStandardMaterial({ color, roughness: 0.8 }));
     if (lying) { m.rotation.z = Math.PI / 2; }
     m.position.y = y; m.castShadow = true; inner.add(m);
+    sub.plain = m;
+    tint(sub, [m.material]);
     if (env.twin) { arrive(m); }
   }
   // A thing's own copies of its materials, so that it can fade: hashed alpha, whose shader is the same at
@@ -357,6 +390,26 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
     if (disposed) { return; }
     for (const o of meshes) { o.material = copies.get(o.material); }
     sub.skins = [...copies.values()].map((m) => ({ m, opacity: m.opacity }));
+    tint(sub, copies.values());
+  }
+  // Only the subject's own materials change. The textures and animations remain shared.
+  function tint(sub, materials) {
+    sub.colors = new Map();
+    for (const m of materials) {
+      if (m.color && !sub.colors.has(m)) { sub.colors.set(m, m.color.clone()); }
+    }
+    shade(sub);
+  }
+  function portraitColors(sub, figure) {
+    const materials = [];
+    figure.traverse(o => { if (o.isMesh) { materials.push(o.material); } });
+    tint(sub, materials.flat());
+  }
+  function shade(sub) {
+    if (!sub.colors) { return; }
+    for (const [material, color] of sub.colors) {
+      material.color.copy(color).multiplyScalar(sub.ent.muted ? 0.28 : 1);
+    }
   }
   // The scarf, unlike the avatar meshes and their maps, belongs to this rig alone.
   function removeScarf(sub) {
@@ -387,7 +440,7 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
     const e = ent.e;
     const type = ent.id === "user" ? "user" : e.type;
     const object = new THREE.Group();
-    const body = new THREE.Group();
+    const body = new FigureGroup();
     body.position.y = -ANCHOR(type) * M;
     object.add(body);
     const inner = new THREE.Group();
@@ -426,32 +479,46 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
         sub.avatar = pick;
         Promise.all([avatarBase(pick), clipsReady, foothold]).then(([base]) => env.arrivals.work(() => {
           if (pick !== sub.avatar || disposed) { return; } // another was chosen meanwhile
-          if (!base) { if (!sub.person) { standIn(sub, 0.2, 1.2, 0.82, 0x8c8278); } return; }
+          const motion = motions(base, pick);
+          if (!base || (AVATARS[pick].child && !motion)) {
+            if (!sub.person) { standIn(sub, 0.2, 1.2, 0.82, 0x8c8278); }
+            return;
+          }
           undress(sub);
           sub.female = AVATARS[pick].female;
           const p = SkeletonUtils.clone(base);
           dressPerson(p, outfit);
           if (type === "user") { sub.scarf = addScarf(p); }
+          portraitColors(sub, p);
           p.scale.setScalar(0.01 * (0.93 + ((h >>> 5) % 15) / 100)); // heights vary by about six per cent either way
           inner.add(p);
           arrive(p);
           sub.person = p;
           sub.mixer = new THREE.AnimationMixer(p);
           const g = sub.female ? 1 : 0;
+          const action = clip => sub.mixer.clipAction(motion ? motion.clip(clip) : clip);
           sub.actions = {};
           for (const key in CLIPS) {
+            if (motion && (key === "phone" || key === "shift")) { continue; }
             const clip = clips.get(CLIPS[key][g]);
-            if (clip) { sub.actions[key] = sub.mixer.clipAction(clip); }
+            if (clip) { sub.actions[key] = action(clip); }
           }
-          Object.assign(sub, stepsOf(g, p.scale.z));
+          Object.assign(sub, stepsOf(g, p.scale.z, motion));
           if (sub.gait) { sub.body.gait = sub.gait; }
           { // this person's own idle (the user keeps a calm one)
-            const list = IDLES[g]; const name = type === "user" ? list[0] : list[(h >>> 9) % list.length];
-            const clip = clips.get(name) || clips.get(list[0]);
-            if (clip) { sub.actions.idle = sub.mixer.clipAction(clip); }
+            const list = IDLES[g];
+            const name = type === "user" ? list[0] : list[(h >>> 9) % list.length];
+            const clip = motion?.rest || clips.get(name) || clips.get(list[0]);
+            if (clip) { sub.actions.idle = action(clip); }
           }
-          sub.posture = postureRig(p, h); sub.feet = createFeet(sub);
-          if (type === "user" && clips.has(SEATED[g])) { sub.sitter = createSitter(p, clips.get(SEATED[g])); }
+          sub.posture = motion ? null : postureRig(p, h);
+          sub.feet = createFeet(sub);
+          const sit = clips.get(SEATED[g]);
+          if (sit && (type === "user" || motion)) {
+            const { crown, lap } = AVATARS[pick];
+            sub.sitter = createSitter(p, motion ? motion.clip(sit, "sit") : sit,
+              crown, { ratio: motion?.ratio, lap });
+          }
           sub.contact = personContact(inner, p, contactMats);
           if (choice.site) { sub.contact.meshes[0].scale.multiplyScalar(1.25); }
           bakeHidden.push(...sub.contact.meshes);
@@ -464,10 +531,16 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
           p.traverse((o) => {
             if (o.isBone && /Head$/.test(o.name)) { sub.head = o; }
           });
+          if (type === "user") {
+            const watching = sub.eyes?.active;
+            sub.eyes?.release();
+            sub.eyes = fitEyes(sub, camera, M);
+            sub.eyes.active = Boolean(watching);
+          }
           sub.blink = blinkRig(p, h); // eyelids close now and then, at this person's own rhythm
           // a phone in the right hand, shown only while the person looks at it
           p.traverse((o) => { if (o.isBone && /r(ight)?[ _]?hand$/i.test(o.name) && !sub.hand) { sub.hand = o; } });
-          if (sub.hand) {
+          if (sub.hand && sub.actions.phone) {
             const phone = new THREE.Mesh(PHONE_GEO, PHONE_MAT);
             phone.position.set(9, 1.5, 3.5); phone.rotation.set(0.2, 0, 1.4);
             phone.visible = false;
@@ -513,6 +586,7 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
         inner.add(p);
         arrive(p);
         sub.person = p;
+        portraitColors(sub, p);
         if (sub.fixed || !base) { return; }
         // the head, the tail and the legs, to lift, wag and walk (their rest poses kept, so the turns
         // never pile up; the models bring no clips)
@@ -536,6 +610,7 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
       radius = 0.45;
     } else {
       const thing = env.makeThing(type, h);
+      sub.thing = thing;
       if (type === "organization") {
         thing.scale.setScalar(0.64); // the top of the sign at head height
         sub.yaw = Math.atan2(toward.x, toward.z);
@@ -569,7 +644,7 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
         ring.material.opacity = Math.min(0.85, value * 0.9);
         ring.visible = ring.material.opacity > 0.001;
       },
-      setDim(value) { sub.dim = value; },
+      setDim() { shade(sub); },
       refigure() { if (sub.wear) { sub.wear(); } }, // another character was chosen for this person
       dispose() { object.traverse((o) => { if (o.isMesh && o.geometry && !o.isSkinnedMesh) { o.geometry.dispose(); } }); },
     };
@@ -581,6 +656,26 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
   // where a subject's own deck floats: beside a person's shoulder, over a pet or a thing
   const shoulderY = (type) => (type === "person" || type === "user" ? 1.52 : type === "pet" ? 0.85 : Math.min(2.2, TOP(type) * 0.72));
   const hides = env.twin ? env.twin.hides : () => false;
+  // Use the visible pose, including a walking figure away from its home on the web.
+  function subjectAt(x, y) {
+    const { width, height } = stage.size();
+    const ray = new THREE.Raycaster();
+    ray.setFromCamera({ x: x * 2 / width - 1, y: 1 - y * 2 / height }, camera);
+    let id = null;
+    for (const s of subjects) {
+      if (!s.object.visible || !s.inner.visible) { continue; }
+      const figure = s.person || s.thing || s.plain;
+      if (!figure?.visible) { continue; }
+      // The hidden head surrounds the ray origin.
+      if (s.eyes?.active) { continue; }
+      const [hit] = ray.intersectObject(figure);
+      if (hit && !hides(hit.point, s.ent.id)) {
+        ray.far = hit.distance;
+        id = s.ent.id;
+      }
+    }
+    return id;
+  }
   SUN_SIDE.value = env.twin ? 1 : 0; // a real sun rims people on its own side only
   const mem = createMemoryLayer({
     stage, post: env.post, hidden: hides, arrive: arriveAfter, M, chestY: CHEST * M, open, rehover, subject, bakeHidden, overlays: env.overlays, // light in the air: no bake, no mirror
@@ -694,7 +789,7 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
   }
   const street = (() => {
     if (choice.site) { return createStreet({ clear: env.twin.clear }); }
-    if (env.twin) { return createStreet(); } // only the waterfront plaza has a fountain
+    if (env.twin) { return createStreet({ fixed: env.twin.season?.fixed }); }
     fountain.set(env.fountainAt.x, 0, env.fountainAt.y).applyAxisAngle(UP, site.rotation.y);
     return createStreet({ fixed: [{ x: fountain.x, z: fountain.z, r: FOUNTAIN + 0.3 }] });
   })();
@@ -809,10 +904,11 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
         if (sub.cur && now > sub.until) { backToIdle(sub); }
         if (!sub.cur && now > sub.next && !reduced) {
           const r = sub.rand();
-          act(sub, r < 0.42 ? "look" : r < 0.78 ? "shift" : "phone", true);
+          act(sub, !a.phone || r < 0.42 ? "look" : r < 0.78 ? "shift" : "phone", true);
         }
       }
     }
+    if (!sub.inner.parent.visible) { return; }
     if (sub.bones) { for (const [bone, q] of sub.bones.rest) { bone.quaternion.copy(q); } }
     // clips: one who walks steps with its body, a far one on fewer frames (the crowd budget); the posture rig after the clip
     if (sub.mixer) { const near = body.out && !(sub.far && (solo || sub.homing)); const step = reduced ? 0 : near ? (dt > 0 ? pace : 0) : crowd.step(sub, dt); if (step > 0 || reduced) { sub.feet.step(step, parted || (body.out ? body.walk.legs : null), foothold(sub, reduced), floor); } }
@@ -826,6 +922,7 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
   }
   // what a frame shows on the body after its clips
   function dress(sub, elapsed, reduced) {
+    if (!sub.inner.parent.visible) { return; }
     if (sub.contact && !sub.far) { sub.contact.update(); }
     if (sub.blink && !sub.far && !reduced) { sub.blink.update(elapsed); }
     if (sub.phone) { const a = sub.actions && sub.actions.phone; sub.phone.visible = Boolean(a && a.isRunning() && a.getEffectiveWeight() > 0.3); }
@@ -846,6 +943,8 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
   let pendingWalk = lastWalk.read();
   let stopped = null;
   let solo = null;
+  // Keep the clearance setting of the saved orbit separate from the eye pose.
+  function streetView() { return Boolean(solo?.streetView || solo?.me.eyes?.active); }
   let parting = null; // {me, legs}: the user's last stride easing out after a walk
   /* the picture as the camera has it: nobody in it is ever moved, shown or hidden */
   const frustum = new THREE.Frustum(); const sight = new THREE.Matrix4(); const ball = new THREE.Sphere();
@@ -884,6 +983,7 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
     const me = subOf.get("user"); const reduced = stage.reducedMotion;
     const p = me.object.position;
     const walk = createFreeWalk(p.x / M, p.z / M, me.inner.rotation.y);
+    walk.posture.scale = me.person.scale.x * 100;
     if (parting) { walk.legs = parting.legs; parting = null; } // off again before the last stride was over
     if (face !== null) { if (reduced) { walk.yaw = face; } else { walk.look = face; } }
     solo = { me, walk, people: [], waiting: [], held: null, y: me.inner.position.y, ring: me.ring.visible, t: 0, retry: 0 };
@@ -900,26 +1000,23 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
       return city.local(at.x, at.z);
     }), things);
     street.walls(createWalls(city.open, directions), city);
-    loadPeople();
     backToIdle(me);
     me.ring.visible = false;
     ground = null; look();
     const { body } = me;
     street.visit(body);
     for (const s of subjects) { if (!living(s)) { s.body.present = false; } }
-    // They set off one after the other, always in the same order.
-    guests.sort((a, b) => a.h - b.h || (a.ent.id < b.ent.id ? -1 : 1)).forEach((s, i) => {
+    for (const s of guests) {
       s.ring.visible = false; s.homing = false; s.body.present = true; s.body.yaw = s.yaw;
-      const after = reduced ? 0 : 2 * i / Math.max(6, guests.length);
       if (!drawn(s)) { s.object.visible = false; } // it joins once it has loaded
-      if (drawn(s) && (reduced || comesFromHere(s))) { join(s, { after }); }
-      else { solo.waiting.push({ s, at: Math.max(after, FADE_S + 0.1) }); }
-    });
+      if (drawn(s) && (reduced || comesFromHere(s))) { join(s); }
+      else { solo.waiting.push(s); }
+    }
   }
   const comesFromHere = (s) => { const at = street.spot(s.body); return s.object.visible && (gapOf(at, solo.walk) <= FROM_HOME || inPicture(at)); };
-  function join(s, how) {
-    street.invite(s.body, how);
-    if (how.at) { place(s); onFloor(s); s.yaw = how.at.yaw; }
+  function join(s, at = null) {
+    street.invite(s.body, at);
+    if (at) { place(s); onFloor(s); s.yaw = at.yaw; }
     s.object.visible = true;
     if (!solo.people.some((o) => o.sub === s)) { solo.people.push({ x: 0, z: 0, kind: s.type === "person" ? "person" : null, yaw: 0, w: 0.23, d: 0.23, sub: s }); }
   }
@@ -928,18 +1025,18 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
   function usher() {
     const { waiting, walk, people, t } = solo;
     if (t < solo.retry) { return; }
-    const i = waiting.findIndex((o) => o.at <= t && drawn(o.s));
+    const i = t < FADE_S + 0.1 ? -1 : waiting.findIndex(drawn);
     if (i >= 0) {
-      const { s } = waiting[i]; const here = stage.reducedMotion || comesFromHere(s);
+      const s = waiting[i]; const here = stage.reducedMotion || comesFromHere(s);
       const at = here ? null : entrance(walk, street.spot(s.body));
-      if (here || at) { waiting.splice(i, 1); join(s, { at }); } else { solo.retry = t + 0.5; }
+      if (here || at) { waiting.splice(i, 1); join(s, at); } else { solo.retry = t + 0.5; }
       return;
     }
     const lost = people.find(({ sub: { body } }) => (body.walk.lost || (body.guest === "coming" && Math.min(body.far, gapOf(body.walk, walk)) > OUT_OF_SIGHT)) && !inPicture(street.spot(body)));
     if (!lost) { return; }
     const at = entrance(walk, street.spot(lost.sub.body));
     solo.retry = t + (at ? 0 : 0.5);
-    if (at) { join(lost.sub, { at }); }
+    if (at) { join(lost.sub, at); }
   }
   // One who finds no way home after a walk, or is still far off, is brought there once nobody sees it, one a frame.
   const stuck = (b) => b.out && !b.place && (b.walk.lost || b.shut > 8);
@@ -957,11 +1054,12 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
   function walkFeet(out) {
     const me = subOf.get("user");
     const w = solo?.walk;
-    const offset = w ? (w.follow || 0) - (w.lift || 0) : 0;
+    const offset = w ? (w.follow || 0) - (w.lift || 0) - w.posture.drop : 0;
     return out.copy(me.object.position).setY(me.inner.position.y + offset * M);
   }
   function saveWalk(view) {
-    const pose = solo?.held?.kind === "car" ? { ...solo.walk, ...(city.landing(solo.held, solo.people) || solo.before) }
+    const pose = solo?.trip
+      ? { ...solo.walk, ...(city.landing(solo.held, solo.people) || solo.before) }
       : solo?.held?.kind === "seat" ? solo.before
       : solo ? city.beside(solo.walk, solo.people) : stopped;
     if (pose) { lastWalk.save(pose, view); }
@@ -969,70 +1067,186 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
   const city = env.city;
   const floor = env.twin ? null : city?.floor; // the town has kerbs, a mapped place has slopes
   let tokens = 12, boost = 0;
-  // Reuse a bounded set of animated rigs for the closest passers-by. They
-  // live under the site, outside the graph's subjects, layout and picking.
+  // Street budget per view: 10 pedestrian rigs, 9 moving shadows, far poses at 12 Hz and
+  // far wheels at 15 Hz. Keep positions and collisions at every step.
   const pedestrians = [];
+  let passing = null, opacity = 0, streetDt = 0;
+  async function loadStreet(walkers, outfits) {
+    await clipsReady;
+    const map = await assets.texture("real-drivers.webp");
+    const figures = await Promise.all(outfits.map(async ({ pick }) => {
+      const { name, female } = ADULTS[pick], g = female ? 1 : 0;
+      const source = await assets.model(`real-driver-${name}.glb`);
+      const { gait, walks } = stepsOf(g, 0.01);
+      return { pick, source, gait, idle: clips.get(IDLES[g][0]), walk: walks[0] };
+    }));
+    if (disposed || !map || figures.some(o => !o.source || !o.idle || !o.walk)) { return; }
+    map.flipY = false;
+    const batch = procession({ site, camera, map, shadow: contactMats.body, figures,
+      walkers, crowd, near: NEAR });
+    await bring(batch.group);
+    if (disposed) { batch.dispose(); return; }
+    passing = batch;
+    env.debug.passing = batch;
+    site.add(batch.group);
+    bakeHidden.push(batch.group);
+  }
+  // The final camera also covers a render without a simulation step. Leave room for the
+  // next stride at the edge. A nearby shadow can fall into view from outside it.
+  function onScreen(feet) {
+    ball.center.copy(feet);
+    ball.center.y += 0.9 * M;
+    ball.radius = 2 * M;
+    return frustum.intersectsSphere(ball);
+  }
+  function drawFigures() {
+    if (passing) { passing.draw(streetDt, city.ground, opacity, stage.reducedMotion); }
+    streetDt = 0;
+    look();
+    for (const s of subjects) {
+      if (!s.person || !s.object.visible || s.type === "user") { continue; }
+      s.inner.parent.visible = s.casting || onScreen(s.inner.getWorldPosition(tmpA));
+    }
+    for (const rig of pedestrians) {
+      if (!rig.who) { continue; }
+      const feet = tmpA.copy(rig.body.position).applyMatrix4(site.matrixWorld);
+      rig.far = rig.body.visible && !rig.who.motion &&
+        feet.distanceToSquared(camera.position) > (NEAR * M) ** 2;
+      rig.body.visible = Boolean(rig.who.motion) || onScreen(feet);
+      if (!rig.far) { rig.acc = 0; }
+    }
+  }
+  const offFigures = stage.onRender(drawFigures);
+  env.debug.drawFigures = drawFigures;
+  const streetLimit = 10;
   let loadingPeople = false;
   function loadPeople() {
-    if (!city || loadingPeople) { return; }
+    if (!city?.life || loadingPeople) { return; }
     loadingPeople = true;
-    const outfits = [1, 3, 0, 5, 2, 1, 3, 0, 5, 2];
-    const rack = createWardrobe([], { avatars: AVATARS, userAvatar: USER_AVATAR,
-      words: () => undefined, figure: (id, auto) => outfits[Number(id)] ?? auto, hash });
-    outfits.forEach(async (pick, i) => {
-      const [base] = await Promise.all([avatarBase(pick), clipsReady]);
-      if (!base || disposed) { return; }
-      const g = AVATARS[pick].female ? 1 : 0;
-      const idle = clips.get(IDLES[g][0]);
-      if (!idle) { return; }
-      const body = new THREE.Group();
-      body.visible = false;
-      site.add(body);
-      bakeHidden.push(body);
-      const person = SkeletonUtils.clone(base);
-      dressPerson(person, rack.place(String(i)));
-      person.scale.setScalar(0.0095 + (i * 7 % 10) * 0.0001);
-      body.add(person);
-      const skins = [];
-      person.traverse(o => {
-        if (!o.isMesh) { return; }
-        o.castShadow = false;
-        for (const m of Array.isArray(o.material) ? o.material : [o.material]) {
-          m.alphaHash = !m.alphaTest; // it can fade
-          skins.push(keep(m));
-        }
+    const walkers = city.life.walkers.slice().sort((a, b) => a.far - b.far);
+    if (!walkers.length) { return; }
+    const neighbours = [solo.me, ...solo.people.map(o => o.sub)]
+      .filter(s => s.avatar !== undefined).map(s => {
+        const { pick, slot } = wardrobe.place(s.ent.id);
+        const distance = s.object.position.distanceTo(solo.me.object.position) / M;
+        return { pick, slot, distance };
       });
-      await bring(person);
-      if (disposed) { return; }
-      const mixer = new THREE.AnimationMixer(person);
-      const rest = mixer.clipAction(idle).play();
-      rest.time = i * 0.65;
-      const legs = stepsOf(g, person.scale.z);
-      if (!legs.gait) { return; }
-      const shadow = new THREE.Mesh(new THREE.PlaneGeometry(0.83, 0.8), contactMats.body);
-      shadow.rotation.x = -Math.PI / 2;
-      shadow.position.y = 0.012;
-      body.add(shadow);
-      const rig = { body, person, mixer, actions: { idle: rest }, ...legs, legs: createLegs(), went: 0, who: null, skins, shadow, shown: 0, gone: false };
-      rig.feet = createFeet(rig); pedestrians.push(rig);
-    });
+    const outfits = streetOutfits(neighbours, walkers.length, walkers.length);
+    dressWalkers(walkers, outfits);
+    loadStreet(walkers, outfits).catch(e => console.warn("real skin: distant walkers", e.message));
   }
-  // A passer-by comes and goes gently: another only takes the figure over once it has faded.
+
+  // Keep the same face throughout a crossing. Only a nearby walker needs the full skeleton.
+  const loading = new Set(), missing = new Set();
+  function fillStreet(wanted, free) {
+    for (const who of wanted) {
+      if (!free) { break; }
+      const { pick, dye } = who;
+      const rig = pedestrians.find(r => r.pick === pick && !r.who);
+      if (!rig) {
+        if (loading.has(pick) || missing.has(pick)) { continue; }
+        loading.add(pick);
+        const outfit = { pick, top: { value: dye[0] }, legs: { value: dye[1] } };
+        loadWalker(outfit).catch(() => null).then(ready => {
+          loading.delete(pick);
+          if (!ready) { missing.add(pick); }
+        });
+        continue;
+      }
+      free--;
+      rig.who = who;
+      who.rig = rig;
+      rig.body.visible = true;
+      rig.far = false; rig.acc = 0;
+      [rig.outfit.top.value, rig.outfit.legs.value] = dye;
+      rig.person.scale.setScalar(who.heightScale * 0.01);
+      rig.gait = stepsOf(ADULTS[pick].female ? 1 : 0, rig.person.scale.z).gait;
+      rig.body.rotation.y = who.facing ?? who.yaw;
+      rig.legs.rest(); rig.went = who.distance;
+      rig.legs.phase = (rig.went - who.footfall) / rig.gait.strides[0].length % 1;
+      if (who.moving && !stage.reducedMotion) {
+        rig.legs.shares = rig.gait.shares(who.speed);
+        rig.legs.weight = rig.legs.shares.reduce((sum, v) => sum + v, 0);
+      }
+      rig.shown = 0; rig.gone = false;
+      for (const m of rig.skins) { m.opacity = 0; }
+      rig.shadow.scale.setScalar(0.01);
+    }
+  }
+
+  async function loadWalker(outfit) {
+    const { pick } = outfit;
+    const [base] = await Promise.all([avatarBase(pick), clipsReady]);
+    if (!base || disposed) { return; }
+    const g = ADULTS[pick].female ? 1 : 0;
+    const idle = clips.get(IDLES[g][0]);
+    const scale = 0.01;
+    const legs = stepsOf(g, scale);
+    if (!idle || !legs.gait) { return; }
+    const body = new FigureGroup();
+    body.visible = false;
+    const person = SkeletonUtils.clone(base);
+    dressPerson(person, outfit);
+    person.scale.setScalar(scale);
+    body.add(person);
+    const skins = [];
+    person.traverse(o => {
+      if (!o.isMesh) { return; }
+      o.castShadow = false;
+      for (const m of Array.isArray(o.material) ? o.material : [o.material]) {
+        m.alphaHash = !m.alphaTest; // it can fade
+        skins.push(keep(m));
+      }
+    });
+    await bring(person);
+    if (disposed) { return; }
+    const mixer = new THREE.AnimationMixer(person);
+    const rest = mixer.clipAction(idle).play();
+    rest.time = pick * 0.65;
+    const shadow = new THREE.Mesh(new THREE.PlaneGeometry(0.83, 0.8), contactMats.body);
+    shadow.rotation.x = -Math.PI / 2;
+    shadow.position.y = 0.012;
+    body.add(shadow);
+    const rig = {
+      body, person, pick, outfit, mixer, actions: { idle: rest }, ...legs,
+      legs: createLegs(), went: 0, who: null, skins, shadow, shown: 0, gone: false,
+    };
+    rig.feet = createFeet(rig);
+    site.add(body);
+    bakeHidden.push(body);
+    pedestrians.push(rig);
+    return rig;
+  }
+  // A distant figure keeps walking through the change to or from detailed feet.
   function fadeRigs(dt) {
+    streetDt += dt;
+    opacity = Math.min(1, Math.max(0, opacity + (solo && passing ? dt : -dt) / FADE_S));
     for (const rig of pedestrians) {
-      if (!rig.who || rig.shown === (rig.gone ? 0 : 1)) { continue; }
+      if (!rig.who || (!rig.gone && rig.shown === 1)) { continue; }
       rig.shown = Math.min(1, Math.max(0, rig.shown + (rig.gone ? -dt : dt) / FADE_S));
       for (const m of rig.skins) { m.opacity = rig.shown; }
       rig.shadow.scale.setScalar(Math.max(0.01, rig.shown));
-      if (rig.gone && !rig.shown) { rig.body.visible = rig.who.shown = false; rig.who = null; }
+      if (rig.gone && !rig.shown) {
+        rig.body.visible = false;
+        rig.who.shown = Boolean(passing && solo);
+        if (rig.who.stride) {
+          rig.who.footfall = rig.who.distance - rig.legs.phase * rig.who.stride;
+          rig.who.facing = rig.body.rotation.y;
+        }
+        rig.who.rig = null;
+        rig.who = null;
+      }
     }
   }
   let checkStreet = 0;
   function streetFrame(dt) {
     const { walk, held, people } = solo;
     const elapsed = stage.reducedMotion ? 0 : dt;
-    const nearby = city.updateLife(walk, people, held, elapsed);
-    if (city.bodies.changed && (checkStreet -= dt) <= 0) {
+    const onFoot = solo.trip && !solo.trip.aboard;
+    const nearby = city.updateLife(walk, people, onFoot ? null : held, elapsed, true,
+      solo.trip?.clearance);
+    if (!loadingPeople) { loadPeople(); }
+    if (city.bodies.changed && !areaMap.overview && (checkStreet -= dt) <= 0) {
       checkStreet = 1;
       look();
       city.restoreDistant(walk, inPicture);
@@ -1041,27 +1255,23 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
     if (city.bodies.count) {
       for (const o of nearby) { if (o.motion) { wanted.add(o); } }
     }
+    if (held?.kind === "visitor") { wanted.add(held); }
+    const detail = stage.quality.name === "low" ? 12 : stage.quality.name === "medium" ? 17 : 23;
+    const reach = detail * (camera.userData.walkDetail ?? 1);
     for (const o of nearby) {
-      if (wanted.size >= pedestrians.length) { break; }
+      if (wanted.size >= streetLimit) { break; }
+      if (passing && o.far > reach + (o.rig ? 3 : 0)) { continue; }
       wanted.add(o);
     }
-    if (held?.kind === "visitor") { wanted.add(held); }
+    let free = streetLimit;
     for (const rig of pedestrians) {
-      if (rig.who) { rig.gone = !wanted.delete(rig.who); }
+      if (rig.who) { rig.gone = !wanted.delete(rig.who); free--; }
     }
+    fillStreet(wanted, free);
     for (const rig of pedestrians) {
-      if (!rig.who) {
-        rig.who = wanted.values().next().value;
-        if (!rig.who) { continue; }
-        wanted.delete(rig.who);
-        rig.body.rotation.y = rig.who.yaw;
-        rig.legs.rest(); rig.went = rig.who.distance;
-        rig.shown = 0; rig.gone = false;
-        for (const m of rig.skins) { m.opacity = 0; }
-        rig.shadow.scale.setScalar(0.01);
-      }
+      if (!rig.who) { continue; }
       const { who, body, legs } = rig; const { position, rotation } = body;
-      body.visible = who.shown = true;
+      who.shown = true;
       if (env.twin) { rig.slope ??= { x: 0, z: 0 }; }
       position.set(who.x, city.ground(who.x, who.z, rig.slope), who.z);
       const u = who.motion;
@@ -1072,38 +1282,54 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
       if (stage.reducedMotion || u) { legs.rest(); }
       else { legs.step(elapsed, rig.gait, who.distance - rig.went); }
       rig.went = who.distance;
+      if (!body.visible && !u) { continue; }
+      const step = u ? elapsed : crowd.step(rig, elapsed);
+      if (elapsed && !step) { continue; }
       const at = { x: position.x, y: position.y, z: position.z, yaw: rotation.y,
         slope: rig.slope, surface: rig.slope ? city.ground : null };
       rig.person.position.y = u ? Math.max(0, u.y - position.y) : 0;
       rig.shadow.scale.y = rig.shadow.scale.x * (u?.grounded ? 1.9 : 1);
-      rig.feet.step(elapsed, legs, u || stage.reducedMotion ? null : at,
+      rig.feet.step(step, legs, u || stage.reducedMotion ? null : at,
         rig.slope ? null : city.ground, u);
     }
-    street.passing(pedestrians.filter((rig) => rig.who && !rig.gone).map((rig) => city.world(rig.who.x, rig.who.z)));
+    if (passing) { for (const o of city.life.walkers) { o.shown = true; } }
+    street.passing(nearby.filter(o => o.shown).map(o => city.world(o.x, o.z)));
     fadeRigs(dt);
   }
   function clearStreet() {
     city?.hideLife();
+    if (city?.life) { for (const o of city.life.walkers) { o.shown = false; } }
     for (const rig of pedestrians) { rig.gone = true; }
     street.passing([]);
   }
   function options(goal) {
     if (!city) { return null; }
     const { walk, people, held } = solo;
-    const info = city.navigation(walk, goal, people, held?.kind === "car", Boolean(held));
-    const obj = held || info.action;
-    return { arrived: info.arrived, tip: obj?.tip, metres: info.metres, edge: info.edge, bearing: info.bearing, kind: obj?.kind, name: obj?.sub ? subject(obj.sub.ent.id).name : "",
+    const info = city.navigation(walk, goal, people, Boolean(solo.trip), Boolean(held));
+    const pose = walk.posture;
+    const obj = held || actionOnFoot(info.action);
+    return { busy: solo.trip?.busy, blocked: solo.trip?.blocked || solo.blocked > 0,
+      stance: pose.want, low: pose.active, noRoom: pose.blocked,
+      arrived: info.arrived, tip: obj?.tip, metres: info.metres, edge: info.edge,
+      bearing: info.bearing, kind: obj?.kind, name: obj?.sub ? subject(obj.sub.ent.id).name : "",
       held: Boolean(held), tokens, boost: Math.ceil(boost), speed: Math.round(Math.abs(held?.speed || 0) * 3.6) };
   }
   // What the area map (real-map.js) shows: the place, and in world metres who stands and walks on it.
   // `out` is filled again on each call.
   const areaMap = city && {
+    overview: false,
+    get personal() { return city.personal; },
+    get bicycle() { return city.bicycle; },
+    get life() { return city.life; },
     place: placeId, names: TWIN?.site.names, plan: city.plan, angle: city.angle, course: city.course,
     get goals() { return city.goals; },
     read(out) {
       const { walk, people, held } = solo;
-      out.x = walk.x; out.z = walk.z; out.yaw = walk.yaw;
+      out.x = walk.x; out.z = walk.z;
+      out.yaw = solo.me.eyes?.active ? Math.atan2(stage.controls.target.x - camera.position.x,
+        stage.controls.target.z - camera.position.z) : walk.yaw;
       out.driving = held?.kind === "car";
+      out.cycling = held?.kind === "bike";
       out.count = people.length;
       people.forEach(({ sub }, i) => {
         const dot = out.people[i] ??= {};
@@ -1115,28 +1341,53 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
   };
   // The user's own figure at the wheel, where the car's fleet has it sit just before every picture
   // (real-cars.js)
-  const rider = { sit(frame, seat, turn) { subOf.get("user").sitter?.sit(frame, seat, turn, stage.reducedMotion ? 0 : now); } };
+  const rider = {
+    get saddle() { return solo.me.sitter?.saddle; },
+    sit(frame, seat, turn) {
+      solo?.me.sitter?.sit(frame, seat, turn, stage.reducedMotion ? 0 : now,
+        solo.trip?.transfer);
+      if (solo && !solo.me.aboard) { solo.me.contact?.update(); }
+    },
+  };
   // the user turns to whom it speaks to
   function face(o) {
     const { walk } = solo; const p = city.world(o.x, o.z); const yaw = Math.atan2(p.x - walk.x, p.z - walk.z);
     if (stage.reducedMotion) { walk.yaw = yaw; } else { walk.look = yaw; }
   }
-  function interact() {
+  function posture(kind) {
+    if (!solo || solo.held || solo.mount || solo.walk.air) { return; }
+    solo.walk.posture.toggle(kind);
+  }
+  function actionOnFoot(obj) {
+    const { walk } = solo;
+    if (walk.air) { return null; }
+    if (obj?.kind === "car" || obj?.kind === "bike") { return walk.support ? null : obj; }
+    return walk.posture.active ? null : obj;
+  }
+  function board(obj) {
+    const { walk, people } = solo;
+    solo.trip = takeVehicle(city, obj, walk, people, rider, stage.reducedMotion);
+    if (solo.trip) { solo.held = obj; } else { solo.blocked = 1.6; }
+  }
+  function interact(ending = false) {
     if (!city) { return; }
     const { walk, people, held, me } = solo;
+    solo.blocked = 0;
+    if (solo.trip) {
+      if (ending) { solo.trip.end(solo.before); }
+      else { solo.trip.use(stage.reducedMotion); }
+      if (solo.trip.done) { solo.held = solo.trip = null; }
+      return;
+    }
     if (held) {
-      if (held.kind === "car") {
-        const p = city.landing(held, people) || solo.before;
-        city.park(held);
-        walk.put(p.x, p.z, p.yaw);
-      } else if (held.kind === "seat") {
+      if (held.kind === "seat") {
         walk.put(solo.before.x, solo.before.z, solo.before.yaw);
       } else if (held.sub) { backToIdle(held.sub); }
       solo.held = null;
       return;
     }
-    if (walk.air) { return; }
-    const obj = city.nearby(walk, people).action;
+    if (solo.mount) { return; }
+    const obj = actionOnFoot(city.nearby(walk, people).action);
     if (!obj) { return; }
     const { kind } = obj;
     if (kind === "coffee") {
@@ -1147,12 +1398,15 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
     }
     const prior = city.beside(walk, people);
     solo.before = { x: prior.x, z: prior.z, yaw: walk.yaw };
+    if (kind === "car" || kind === "bike") {
+      if (walk.posture.active) {
+        walk.posture.want = 0;
+        solo.mount = obj;
+      } else { board(obj); }
+      return;
+    }
     solo.held = obj;
-    if (kind === "car") {
-      city.board(obj, rider);
-      walk.put(walk.x, walk.z);
-      city.drive(obj, walk, 0, 0, 0, false, people);
-    } else if (kind === "seat") {
+    if (kind === "seat") {
       const p = city.world(obj.x, obj.z);
       walk.put(p.x, p.z, obj.yaw + city.angle);
     } else {
@@ -1188,9 +1442,11 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
       body.drift = Math.hypot(vx, vz) > 0.1 ? { x: vx, z: vz } : null;
     }
     body.home.x = walk.x; body.home.z = walk.z;
-    body.wide = held?.kind === "car" ? 2.9 : 0;
+    body.wide = solo.trip?.aboard ? (held.kind === "bike" ? 1.02 : 2.9)
+      : walk.posture.prone ? walk.posture.reach + 0.32 : 0;
     eye.x = camera.position.x / M; eye.z = camera.position.z / M;
-    body.toward = Math.atan2(eye.x - walk.x, eye.z - walk.z);
+    body.toward = me.eyes?.active ? walk.yaw + Math.PI
+      : Math.atan2(eye.x - walk.x, eye.z - walk.z);
     body.eye = gapOf(eye, walk) < 8 && camera.position.y / M < 3 + me.inner.position.y / M ? eye : null;
     look();
     usher();
@@ -1223,15 +1479,26 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
   }
   function freeFrame(dt, elapsed, across, forward, yaw, brisk, jump = false) {
     if (dt) { now = elapsed; }
-    const { me, walk, held, people } = solo;
+    const { me, walk, people, mount } = solo;
+    const depth = walk.posture.depth;
+    me.eyes?.release();
     me.sitter?.stand();
     if (stage.reducedMotion && city.bodies.count) { city.bodies.settle(); }
     boost = Math.max(0, boost - dt);
-    if (held?.kind === "car") {
-      city.drive(held, walk, dt, across, forward, brisk, people, stage.reducedMotion);
-    } else if (held?.kind !== "seat") {
-      const push = held ? { across: 0, forward: 0 } : { across, forward, view: yaw, run: brisk, coffee: boost > 0 };
-      city.stepWalk(walk, dt, me.gait, push, people, jump && !held, stage.reducedMotion);
+    if (solo.blocked > 0) { solo.blocked -= dt; }
+    if (solo.trip) {
+      solo.trip.step(dt, me.gait, across, forward, brisk, stage.reducedMotion);
+      if (solo.trip.done) { solo.held = solo.trip = null; }
+    } else if (solo.held?.kind !== "seat") {
+      const wait = solo.held || mount;
+      const push = wait ? { across: 0, forward: 0 }
+        : { across, forward, view: yaw, run: brisk, coffee: boost > 0, strafe: me.eyes?.active };
+      city.stepWalk(walk, dt, me.gait, push, people, jump && !wait, stage.reducedMotion);
+      // A blocked rise never books a later ride.
+      if (mount && (!walk.posture.active || walk.posture.blocked)) {
+        solo.mount = null;
+        if (!walk.posture.active && city.nearby(walk, people).action === mount) { board(mount); }
+      }
     }
     streetFrame(dt);
     me.object.position.x = walk.x * M;
@@ -1241,24 +1508,38 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
     else { me.inner.position.y = (city.floor(walk.x, walk.z) + (walk.lift || 0)) * M; }
     neighbours(dt, elapsed);
     ties(dt);
-    const sits = held?.kind === "car" || held?.kind === "seat";
-    me.feet.step(stage.reducedMotion ? 0 : dt, walk.legs,
-      foothold(me, sits || walk.air || walk.support || stage.reducedMotion), floor, walk.air);
-    if (held?.kind === "seat") {
+    const { held, trip } = solo;
+    const sits = trip?.aboard || held?.kind === "seat";
+    const flying = walk.air && !walk.air.planted;
+    const at = foothold(me, sits || flying || (stage.reducedMotion && !walk.posture.depth));
+    if (at && walk.support) { at.slope = at.surface = null; }
+    me.feet.step(stage.reducedMotion ? 0 : dt, walk.legs, at,
+      walk.support ? null : floor, walk.air, walk);
+    if (trip?.aboard && held.kind === "car" && me.eyes?.active) {
+      held.body?.seatDriver(dt);
+    } else if (trip?.aboard && held.kind === "bike") {
+      me.sitter?.ride(city.bikeFrame(held), held, trip.transfer);
+    } else if (held?.kind === "seat") {
       me.inner.updateWorldMatrix(true, false);
       me.sitter?.sit(me.inner.matrixWorld, { top: (held.height ?? 0.44) - me.inner.position.y / M }, 0, stage.reducedMotion ? 0 : elapsed);
     }
     // one in a car neither touches the street nor throws a shadow on it; one whose recording of sitting
     // did not come would stand through the roof or the bench, so there it is not drawn
-    me.aboard = held?.kind === "car";
-    me.object.visible = Boolean(me.sitter) || !(me.aboard || held?.kind === "seat");
-    me.contact?.meshes.forEach((o) => { o.visible = !me.aboard && !walk.air; });
-    me.contact?.update();
+    me.aboard = Boolean(trip?.aboard && held.kind === "car" && (trip.transfer?.t ?? 1) > 0.56);
+    me.object.visible = Boolean(me.sitter) || !sits;
+    me.contact?.meshes.forEach((o) => { o.visible = !me.aboard && !flying; });
+    me.contact?.update(walk.posture.prone);
     if (me.phone) { me.phone.visible = false; }
     if (!stage.reducedMotion) { me.blink?.update(elapsed); }
     if (!dt) { return; }
     crowd.update(subjects, dt);
-    env.frame(dt, stage.reducedMotion ? 0 : elapsed, stage.reducedMotion, walk.moving || people.some((o) => o.sub.body.walk.moving));
+    // A change of stance or a landing moves the shadow even with both feet planted.
+    const riding = trip && (!trip.aboard || held.speed);
+    const posing = depth !== walk.posture.depth || walk.landing;
+    const moving = (!me.aboard && (walk.moving || walk.air || riding || posing)) ||
+      people.some(({ sub }) => sub.casting && sub.body.walk.moving);
+    env.frame(dt, stage.reducedMotion ? 0 : elapsed, stage.reducedMotion, Boolean(moving),
+      streetView());
   }
   // The saved position is absolute in ground metres. Only the difference from
   // the current home is applied, both on page load and after each walk.
@@ -1303,11 +1584,12 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
     if (!env.twin && !city.ready && !city.failed && !city.walkable(pendingWalk.x, pendingWalk.z)) { return null; }
     const pose = pendingWalk;
     pendingWalk = null;
+    city.returnInside(pose);
     if (!city.walkable(pose.x, pose.z, true)) {
       // Parked cars reset on reload. Step beside one if it returned over
       // the saved position, instead of discarding the entire street visit.
       const car = city.nearby(pose, []).action;
-      const safe = car?.kind === "car" && city.landing(car);
+      const safe = (car?.kind === "car" || car?.kind === "bike") && city.landing(car);
       if (!safe) { return null; }
       Object.assign(pose, safe);
     }
@@ -1321,19 +1603,23 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
     street.walls(createWalls(city.open, directions), city);
     return { pose, shift: moveWeb(me, pose).setY(me.inner.position.y - y) };
   }
-  function endWalk() {
-    const { me, walk, y, ring } = solo;
-    if (walk.air || walk.support) {
+  function standClear() {
+    const { me, walk } = solo;
+    solo.mount = null;
+    if (walk.air || walk.support || walk.posture.active) {
       const safe = city.beside(walk, solo.people);
       walk.put(safe.x, safe.z);
       me.inner.position.y = city.floor(walk.x, walk.z) * M;
     }
+  }
+  function endWalk() {
+    const { me, walk, y, ring } = solo;
+    standClear();
     clearStreet();
     look();
-    // Everybody turns and goes from where it stands, the farthest first; one too far off to be seen is home at once.
+    // Everybody in sight starts from where they stand.
     const walking = stage.reducedMotion ? [] : subjects.filter((s) => { const at = street.spot(s.body); return s !== me && living(s) && s.ent.present && s.object.visible && drawn(s) && (gapOf(at, walk) < OUT_OF_SIGHT || inPicture(at)); });
-    walking.sort((a, b) => gapOf(street.spot(b.body), walk) - gapOf(street.spot(a.body), walk) || a.h - b.h)
-      .forEach((s, i) => street.homeward(s.body, null, 0.7 * i / Math.max(4, walking.length)));
+    for (const s of walking) { street.homeward(s.body); }
     ground = null;
     const shift = moveWeb(me, walk, walking, !stage.reducedMotion);
     me.ring.visible = ring;
@@ -1353,7 +1639,8 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
   function frame(dt, elapsed, { reduced }) {
     now = elapsed;
     asking = false;
-    env.frame(dt, reduced ? 0 : elapsed, reduced, subjects.some((s) => s.body.out && s.body.walk.moving)); // fog, water and the fountain
+    env.frame(dt, reduced ? 0 : elapsed, reduced,
+      subjects.some((s) => s.casting && s.body.out && s.body.walk.moving));
     traffic(reduced || frozen ? 0 : dt);
     crowd.update(subjects, dt); // shadows from the nearest people, a slower step far away
     // people
@@ -1446,8 +1733,16 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
         loads.push(Promise.all([avatarBase(it.i), clipsReady]).then(([base]) => {
           if (!base) { return; }
           const p = SkeletonUtils.clone(base); dressPerson(p); p.scale.setScalar(0.01); holder.add(p);
-          const clip = clips.get(IDLES[AVATARS[it.i].female ? 1 : 0][(it.i * 3 + 1) % IDLES[0].length]);
-          if (clip) { const mx = new THREE.AnimationMixer(p); mx.clipAction(clip).play(); mx.setTime(1.7 + 2.3 * it.i); mixers.push([mx, postureRig(p, hash("lineup" + it.i))]); }
+          const motion = motions(base, it.i);
+          const list = IDLES[AVATARS[it.i].female ? 1 : 0];
+          const clip = motion ? motion.clip(motion.rest)
+            : clips.get(list[(it.i * 3 + 1) % list.length]);
+          if (clip) {
+            const mx = new THREE.AnimationMixer(p);
+            mx.clipAction(clip).play();
+            mx.setTime(1.7 + 2.3 * it.i);
+            mixers.push([mx, motion ? null : postureRig(p, hash("lineup" + it.i))]);
+          }
           if (it.i === USER_AVATAR) { holder.userData.user = true; }
         }));
       } else if (it.kind === "pet") {
@@ -1476,7 +1771,7 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
     const ox = -(plazaR + 50); // along the quay past the park, opposite a block (not a crossing)
     row.position.set(ox, 0, env.quayZ + 3.0);
     site.add(row);
-    stage.onFrame(() => { mixers.forEach(([mx, post]) => { mx.update(0); post.apply(); }); });
+    stage.onFrame(() => { mixers.forEach(([mx, post]) => { mx.update(0); post?.apply(); }); });
     const c = new THREE.Vector3(ox + 0.8, 1.0, env.quayZ + 3.0); site.localToWorld(c);
     const eye = new THREE.Vector3(ox + 0.8, 1.4, env.quayZ + 3.0 + 10.5); site.localToWorld(eye);
     env.lineupLight(c); // its shadows fall on the row
@@ -1486,7 +1781,9 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
   let disposed = false;
   function dispose() {
     disposed = true;
+    offFigures();
     city?.dispose();
+    passing?.dispose();
     for (const rig of pedestrians) {
       rig.mixer.stopAllAction();
       rig.person.traverse(o => o.skeleton?.dispose());
@@ -1518,26 +1815,60 @@ export function createRealWorld(stage, { choice = initial, positions = [], peopl
       if (near >= NEAR_VIEW * M) { break; }
       d *= 1.05;
     }
+    env.twin?.season?.opening(d, target.y, fov);
     return d;
   }
 
   const ready = Promise.all([clipsReady, env.ready]).then(() => Promise.all(arriving)).then(() => new Promise((r) => setTimeout(r, 400)));
   return {
-    get inCar() { return solo.held?.kind === "car"; },
-    get drivingYaw() { return this.inCar && solo.held.speed > 0.3 ? solo.walk.yaw : null; },
-    sight(offset) {
-      return city.sight(solo.walk.x, solo.walk.z, offset.x / M, offset.z / M);
+    firstPerson(on) {
+      solo.me.eyes.active = on;
+      if (!on) { solo.me.eyes.release(); }
+    },
+    walkEyes(out, pitch) { return solo.me.eyes.place(out, solo, pitch); },
+    get recovering() { return Boolean(solo.held?.recover || solo.walk.air?.recovery); },
+    get seated() { return solo.trip?.aboard || solo.held?.kind === "seat"; },
+    get facing() { return solo.walk.yaw; },
+    get boarding() { return solo.trip?.busy; },
+    get talking() { return solo.held?.kind === "person" || solo.held?.kind === "visitor"; },
+    get low() { return Boolean(solo?.walk.posture.active); },
+    get inCar() {
+      const trip = solo?.trip;
+      return Boolean(solo?.held?.kind === "car" && trip?.aboard && (trip.transfer?.t ?? 1) > 0.55);
+    },
+    get onBike() { return solo?.held?.kind === "bike" && solo.trip.aboard; },
+    get drivingYaw() { return solo?.trip?.heading ?? null; },
+    sight(offset, mode) {
+      const { walk, me, people } = solo;
+      // The street owns close views. Keep the overview guard for distant orbits.
+      if (mode === "walk") { solo.streetView = this.low || offset.length() <= STREET_VIEW * M; }
+      const view = mode && solo.streetView && {
+        y: stage.controls.target.y / M, dy: offset.y / M, ground: me.inner.position.y / M,
+        people, bend: walk.posture.crouch, anticipate: mode === "walk",
+      };
+      return city.sight(walk.x, walk.z, offset.x / M, offset.z / M, view);
     },
     leafy(offset) { return city.leafy(solo.walk.x + offset.x / M, solo.walk.z + offset.z / M); },
     get fading() { return subjects.some((s) => s.tie > 0); }, // the memories are still to be seen at the start of a walk
-    options, interact, areaMap, canWalk, beginWalk, walkFeet, saveWalk, restoreWalk, freeFrame, endWalk, webOffset,
+    bringVehicle(facing, bike) {
+      if (!solo || solo.held || solo.trip || solo.mount || solo.walk.posture.active) { return; }
+      return city?.bringVehicle(solo.walk, solo.people, facing, stage.reducedMotion, bike);
+    },
+    options, interact, posture, standClear, areaMap, subjectAt, canWalk, beginWalk, walkFeet,
+    saveWalk, restoreWalk, freeFrame, endWalk, webOffset,
+    walking(id) { return solo?.people.some(o => o.sub.ent.id === id) ||
+      solo?.waiting.some(o => o.s.ent.id === id); },
     get resuming() { return Boolean(pendingWalk); },
     get anchored() { return Boolean(stopped); },
     groundReady: start,
-    M, chestY: CHEST * M, placeMemories, plazaR, minView: MIN_VIEW * M,
+    M, chestY: (env.twin?.season?.aim ?? CHEST) * M, placeMemories, plazaR, minView: MIN_VIEW * M,
     anchorY(ent) { return ANCHOR(ent.id === "user" ? "user" : ent.e.type) * M; },
     hides, // a place the monument stands before (a real place only)
-    labelLiftOf(ent) { const type = ent.id === "user" ? "user" : ent.e.type; return (TOP(type) - ANCHOR(type)) * M; },
+    labelLiftOf(ent) {
+      const type = ent.id === "user" ? "user" : ent.e.type;
+      const top = AVATARS[subOf.get(ent.id)?.avatar]?.child ? 1.68 : TOP(type);
+      return (top - ANCHOR(type)) * M;
+    },
     env, // for the still shots' timing probes only
     holdFrame() { stage.stop(); stage.render(); }, // the still shots: one finished frame, the loop paused while it is captured
     resumeFrames() { stage.start(); },

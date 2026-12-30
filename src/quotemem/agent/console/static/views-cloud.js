@@ -171,7 +171,9 @@
       if (visible) { render(true); }
     });
   }
-  if (QM.on) { listen(); } else { document.addEventListener("DOMContentLoaded", listen); }
+  if (!QM.sample) {
+    if (QM.on) { listen(); } else { document.addEventListener("DOMContentLoaded", listen); }
+  }
 
   view.mount = function (root) { dom.root = root; };
   view.show = function () {

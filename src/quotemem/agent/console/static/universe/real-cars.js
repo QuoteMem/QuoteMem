@@ -10,17 +10,19 @@
    holds the curves, one design a car.
    CAR is the outline of every car, bumpers and mirrors included: for the shapes here and for the
    rule that keeps people and cars apart (real-life.js, real-city.js).
-   carKit() → {design: {base, radius, reach, lamps, seat, levels}}, plain arrays (a worker makes
+   carKit() → {design: {base, radius, reach, lamps, seat, levels, lining}}, arrays (a worker makes
    them: the job "cars" of real-grow-jobs.js), the rich shape first, then a middle one with all its
    parts, then the simplest; a level is {position, normal, part, hub, index, glass}. base: m between
    its axles, radius: of its wheels, reach: from its middle to its bumpers, lamps: the middle of a
-   headlamp and of a rear one, seat: where the driver sits (seatOf).
+   headlamp and of a rear one, seat: where the driver sits (seatOf). The lined panels and jambs
+   draw only when a door opens. doorOf(design) and swing(…) give the hands their targets.
 
    Drawing. createFleet(…) → fleet, further down: one material for all of a car, near or far, one
    for its panes, one for whoever drives it (real-seat.js), and one each for its shade, its beam and
    the glow round its lamps. */
 
 import * as THREE from "./three.js";
+import { ADULTS } from "./figure-cast.js";
 
 // m: half the length and half the width; rad: the front wheels' full lock, still inside them
 export const CAR = Object.freeze({ long: 2.18, wide: 0.94, lock: 0.42 });
@@ -118,7 +120,7 @@ function cushion(soft, n, a, b) {
 }
 
 // Growing arrays. `side` -1 mirrors what is added to the other side of the car, `axle` is what a
-// part turns with: [x, y, z of its middle, 1 a rear wheel, 2 a front one or 3 the steering wheel];
+// part turns with: [x, y, z of its pivot, 1 rear wheel, 2 front, 3 steering wheel, 4 front door];
 // `shade`: how much sky reaches it.
 class Shape {
   constructor() {
@@ -379,7 +381,7 @@ const loopAt = ({ x, a, b, n }, t) => {
 const halfAt = ({ x: at, a, b, n }, x) => b * (1 - min(1, abs(x - at) / a) ** n) ** (1 / n);
 const WELL = 0.4; // m from the middle of the car to the walls of the wheel wells
 
-function buildBody(s, d, body, fine) {
+function buildBody(s, d, body, fine, door, lining) {
   const { base } = d.house, vs = [];
   const put = (v, room) => { if (vs.every((o) => abs(o - v) > room)) { vs.push(v); } };
   const over = (list, x, r, u, room) =>
@@ -389,9 +391,14 @@ function buildBody(s, d, body, fine) {
     over([0, 1], x, r, WAIST, 1e-3);
     over(steps(fine.arch), x, r, WAIST, 0.02);
   }
+  const cut = door && [door.rear, door.front].map(x => body.along(x));
+  cut?.forEach(v => put(v, 0));
   const edge = (t) => { const [x, z] = loopAt(base, t); return [x, 0, z]; }; // the cabin's
-  spread(edge, fine.cabin, 0, PI)
-    .forEach((t) => put(body.along(edge(t)[0], MIDDLE), fine.room / 4));
+  for (const t of spread(edge, fine.cabin, 0, PI)) {
+    const x = edge(t)[0];
+    if (door && min(abs(x - door.front), abs(x - door.rear)) < fine.room * 0.3) { continue; }
+    put(body.along(x, MIDDLE), fine.room / 4);
+  }
   for (const t of steps(fine.ends)) {
     put(t * 3.4, fine.room / 2);
     put(body.end - t * 3.4, fine.room / 2);
@@ -405,23 +412,58 @@ function buildBody(s, d, body, fine) {
     const y = low + (arch.top - low) * k ** (1 / ARCH);
     return root((u) => body.point(u, v)[1] - y, 0, SHOULDER);
   });
-  const upto = vs.map((v) => { // the bonnet's middle, or the cabin's edge
+  const edgeAt = (v) => { // the bonnet's middle, or the cabin's edge
     const off = (u) => {
       const p = body.point(u, v);
       return (abs(p[0] - base.x) / base.a) ** base.n + (abs(p[2]) / base.b) ** base.n - 1;
     };
     return off(MIDDLE) >= 0 ? MIDDLE : root(off, SHOULDER, MIDDLE);
-  });
+  };
+  const upto = vs.map(edgeAt);
   const us = vs.map((_, j) => [
     ...steps(fine.lower).map((t) => max(under[j], SHOULDER * t ** 0.75)),
     ...steps(fine.upper).slice(1).map((t) => min(upto[j], mix(SHOULDER, MIDDLE, t ** 1.3)))]);
+  const [a, b] = cut?.map(v => vs.indexOf(v)) || [];
+  if (door) {
+    for (let j = a; j <= b; j++) {
+      us[j][1] = root(u => body.point(u, vs[j])[1] - door.foot, 0, WAIST);
+    }
+  }
   const spots = us[0].map((_, i) => vs.map((v, j) => body.at(us[j][i], v)));
+  if (door) { // carry the seams from the wing to the two posts of the window
+    const aft = max(d.arches[0].x + d.arches[0].r, base.x - base.a);
+    const fore = min(d.arches[1].x - d.arches[1].r, base.x + base.a);
+    const post = loopAt(base, d.house.front.to)[0], glass = loopAt(base, d.house.front.from)[0];
+    const to = x => x < door.rear ? mix(aft, post, (x - aft) / (door.rear - aft))
+      : x > door.front ? mix(glass, fore, (x - door.front) / (fore - door.front))
+      : mix(post, glass, (x - door.rear) / (door.front - door.rear));
+    for (const [j, v] of vs.entries()) {
+      const x = body.point(WAIST, v)[0];
+      if (x <= aft || x >= fore) { continue; }
+      for (let i = fine.lower + 1; i < spots.length; i++) {
+        const k = (us[j][i] - SHOULDER) / (upto[j] - SHOULDER || 1);
+        const w = body.along(mix(x, to(x), k));
+        spots[i][j] = body.at(mix(SHOULDER, edgeAt(w), k), w);
+      }
+    }
+  }
   body.wear({ vs, us, spots });
+  if (lining) { lineDoor(lining, d, door, spots, a, b); }
   s.both(() => {
-    s.sheet(spots.length, vs.length, "body", (i, j) => {
-      const { p, n } = spots[i][j];
-      return [p, n, mix(0.45, 1, ramp(0.12, 0.62, p[1]))];
-    });
+    const patch = (from, to, low, high) =>
+      s.sheet(high - low + 1, to - from + 1, "body", (i, j) => {
+        const { p, n } = spots[i + low][j + from];
+        return [p, n, mix(0.45, 1, ramp(0.12, 0.62, p[1]))];
+      });
+    const top = spots.length - 1, end = vs.length - 1;
+    if (door) { // duplicate just the edges. No triangle straddles the joint.
+      patch(0, a, 0, top);
+      patch(b, end, 0, top);
+      patch(a, b, 0, 1);
+      s.axle = hinge(door);
+      patch(a, b, 1, top);
+      s.axle = [0, 0, 0, 0];
+    } else { patch(0, end, 0, top); }
     for (const { x, r } of d.arches) { // the arch's rolled lip and the well behind it
       const js = [...vs.keys()].filter((j) => abs(body.point(1, vs[j])[0] - x) < r + 1e-3);
       const edge = js.map((j) => body.point(under[j], vs[j]));
@@ -482,12 +524,13 @@ function houseOf({ house: { base, cant, crown, bulge } }, body) {
   return { point, normal };
 }
 
-function buildHouse(s, glass, d, body, house, fine) {
+function buildHouse(s, glass, d, body, house, fine, door, lining) {
   const { eaves, screen, front, rear, back } = d.house, { across, updown } = fine;
   const spot = (t, h, out = 0) => add(house.point(t, h), house.normal(t, h), out);
   const roof = ([t, h]) => [house.point(t, h), house.normal(t, h), 1];
   const other = (w) => ({ ...w, from: -w.to, to: -w.from, before: w.after, after: w.before });
-  const windows = [{ ...screen, from: -screen.to }, front, rear, other(front), other(rear),
+  const windows = [{ ...screen, from: -screen.to }, { ...front, side: 1 }, rear,
+    { ...other(front), side: -1 }, other(rear),
     { ...back, to: 2 * PI - back.from, over: 0.016 }]; // the back one reaches higher up
   const cols = [], open = [];
   for (const w of windows) {
@@ -510,10 +553,26 @@ function buildHouse(s, glass, d, body, house, fine) {
       return [(at[0] + mix(m[0], q[0], g)) / mt, (at[1] + mix(m[1], q[1], g)) / mh];
     });
     const outer = ring.map(([a, c]) => [mix(from, to, a), eaves * c]);
+    const axle = door && w.side ? hinge(door, w.side) : [0, 0, 0, 0];
+    if (lining && w.side) { // the rubber seals around the opening and on the window frame
+      const rail = [...outer.slice(xs.length - 1), outer[0]];
+      const frames = rail.map(([t, h], i) => {
+        const before = house.point(...rail[max(0, i - 1)]);
+        const after = house.point(...rail[min(rail.length - 1, i + 1)]);
+        const out = house.normal(t, h);
+        return { p: house.point(t, h), out, across: unit(cross(out, sub(after, before))) };
+      });
+      lining.sweep(frames, [[0, 0], [0.008, -0.005], [0.014, -0.009]], "rubber");
+      lining.axle = axle;
+      lining.sweep(frames, [[0, 0], [-0.003, -0.013], [-0.013, -0.017]], "trim");
+      lining.axle = [0, 0, 0, 0];
+    }
+    s.axle = axle;
     s.sheet(2, ring.length, "roof", (i, j) => roof((i ? inner : outer)[j]), true);
     cols.push(...xs.slice(0, -1).map((k) => mix(from, to, k)));
-    open.push({ inner, middle: [at[0] / mt, at[1] / mh], wide: Boolean(w.post) });
+    open.push({ inner, middle: [at[0] / mt, at[1] / mh], wide: Boolean(w.post), axle });
   }
+  s.axle = [0, 0, 0, 0];
   for (const [a, b] of [[rear.to, back.from], [-back.from, -rear.to]]) { // the rear pillars
     s.sheet(updown.length, 3, "roof", (i, j) => roof([mix(a, b, j / 2), eaves * updown[i]]));
     cols.push(a, (a + b) / 2);
@@ -525,7 +584,8 @@ function buildHouse(s, glass, d, body, house, fine) {
     const { x, z, hip, lean } = seatOf(d, body);
     s.axle = [x + 0.03 - 0.605 * sin(lean), hip + 0.14 + 0.605 * cos(lean), z, 0];
   }
-  for (const { inner, middle, wide } of open) {
+  for (const { inner, middle, wide, axle } of open) {
+    if (glass) { s.axle = glass.axle = axle; }
     const rings = glass && wide ? [1, 0.55, 0] : [1, 0];
     (glass || s).sheet(rings.length, inner.length, "glass", (i, j) => {
       const [t, h] = inner[j].map((c, k) => mix(middle[k], c, rings[i]));
@@ -547,8 +607,9 @@ function buildHouse(s, glass, d, body, house, fine) {
     const p = house.point(t, 0), skin = body.top(...loopAt(base, t)).p;
     return { p: [p[0], max(p[1], skin[1]) + 0.003, p[2]], out: house.normal(t, 0.05), across: Y };
   };
-  const feet = spread((t) => house.point(t, 0), fine.foot, 0, 2 * PI).slice(0, -1);
-  s.sweep(feet.map(foot), BEAD(0.011, 0.007), "chrome", { loop: true });
+  const feet = spread((t) => house.point(t, 0), fine.foot / 2, 0, PI);
+  s.both(() => acrossDoor(s, door, feet, front.from, front.to,
+    list => s.sweep(list.map(foot), BEAD(0.011, 0.007), "chrome")));
   for (const way of [1, -1]) { // the gutters over the doors
     const over = steps(fine.trim, screen.to * 0.86, rear.to + 0.12).map((t) => way * t);
     s.sweep(over.map((t) => ({ p: house.point(t, eaves + 0.06), across: Y,
@@ -774,15 +835,114 @@ function buildEnds(s, d, body, fine) { // the bumpers and the number plates
   });
 }
 
-function buildPanels(s, d, body, fine) { // the lines on the body: trim, seams, handles, mirrors
+// A door's moving hardware in car axes, on the right. Mirror z to work on the left.
+export const OPEN = 1.36; // rad
+const doors = new Map();
+const beltAt = (d, body, x) => body.top(x, d.house.base.b * 0.985).p[1] - 0.012;
+function gripOf(d, body, rear) {
+  const { p, n } = body.side(rear + 0.13, beltAt(d, body, rear) - 0.115);
+  return { p, n, handle: add(p, n, 0.026) };
+}
+export const doorOf = (design) => frontDoor(DESIGNS[design]);
+function frontDoor(d, skin) {
+  if (!doors.has(d)) {
+    const body = skin || bodyOf(d), { front, rear, foot } = d.doors[0];
+    const { handle } = gripOf(d, body, rear);
+    const hinge = add(body.side(front, 0.56).p, Z, -0.035);
+    const pull = [mix(front, rear, 0.44), handle[1] - 0.06, d.house.base.b - 0.072];
+    doors.set(d, { front, rear, foot, hinge, handle, pull, seat: seatOf(d, body) });
+  }
+  return doors.get(d);
+}
+
+// The hand follows the very same pivot as the panel, side -1 left, +1 right.
+export function swing(door, side, angle, inside = false) {
+  const [x, , z] = door.hinge, [a, y, b] = inside ? door.pull : door.handle;
+  return [x + (a - x) * cos(angle) + (b - z) * sin(angle), y,
+    side * (z + (b - z) * cos(angle) - (a - x) * sin(angle))];
+}
+
+function hinge({ hinge: [x, y, z] }, side = 1) { return [x, y, z * side, 4]; }
+const firewall = seat => seat.x + seat.feet + 0.25;
+
+// The jamb and a lined door, from the exact edges cut in the body. Drawn only when open.
+function lineDoor(s, d, door, spots, a, b) {
+  const { front, rear, foot, pull, seat } = door;
+  const z = min(door.hinge[2] - 0.04, door.handle[2] - 0.095);
+  const top = door.handle[1] + 0.067, low = foot + 0.034;
+  const x0 = rear + 0.04, x1 = front - 0.04, across = (x1 - x0) / 2;
+  const jamb = (j) => spots.slice(1).map(row => row[j].p);
+  const sill = spots[1].slice(a, b + 1).map(o => o.p);
+  const belt = spots.at(-1).slice(a, b + 1).map(o => o.p);
+  const edge = (line, inward, n, part) => {
+    s.sheet(2, line.length, part, (i, j) =>
+      [i ? inward(line[j], j / (line.length - 1)) : line[j], n, i ? 0.56 : 0.85]);
+  };
+  s.both(() => {
+    for (const [j, way] of [[a, -1], [b, 1]]) {
+      const post = jamb(j);
+      edge(post, ([x, y]) => [x + way * 0.055, y, z - 0.02], [-way, 0, 0], "trim");
+      s.axle = hinge(door);
+      edge(post, ([, y]) => [way < 0 ? x0 : x1, clamp(y, low, top), z], [way, 0, 0], "body");
+      s.axle = [0, 0, 0, 0];
+    }
+    const wall = min(firewall(seat), d.arches[1].x - d.arches[1].r);
+    const bend = [wall, d.cabin.floor, z - 0.02];
+    edge([[front + 0.055, d.cabin.floor, bend[2]], bend, [wall, d.cabin.floor, WELL]],
+      ([x, , w]) => [x, top, w], unit([-1, 0, -1]), "dark");
+    edge(sill, ([x]) => [x, d.cabin.floor, z - 0.01], Y, "body");
+    s.pad([(x0 + x1) / 2, foot - 0.013, door.hinge[2] - 0.044],
+      [across, 0.01, 0.024], "steel", [8, 4]);
+    s.axle = hinge(door);
+    const latch = [rear + 0.018, pull[1] - 0.024, (door.hinge[2] + z) / 2];
+    s.pad(latch, [0.013, 0.043, 0.024], "steel", [8, 4]);
+    s.pad(add(latch, X, -0.013), [0.004, 0.014, 0.018], "rubber", [6, 4]);
+    edge(sill, (_, t) => [mix(x0, x1, t), low, z], [0, -1, 0], "body");
+    edge(belt, (_, t) => [mix(x0, x1, t), top, z], Y, "trim");
+    s.sheet(2, 2, "seat", (i, j) =>
+      [[i ? x1 : x0, j ? top : low, z], [0, 0, -1], j ? 0.85 : 0.55]);
+    const [x, y] = pull; // the pull, armrest and kick plate
+    s.pad([x - 0.065, y - 0.09, z - 0.024], [0.19, 0.035, 0.039], "seat", [10, 6]);
+    s.tube([[-0.11, z], [-0.085, pull[2]], [0.085, pull[2]], [0.11, z]]
+      .map(([dx, at]) => [x + dx, y, at]), 0.011, "chrome");
+    s.pad([x0 + across, low + 0.062, z], [across, 0.063, 0.015], "trim", [8, 4]);
+    for (const h of [low + 0.13, top - 0.036]) {
+      s.tube([[x0, h, z], [x1, h, z]], 0.005, "chrome", 4);
+    }
+    s.axle = [0, 0, 0, 0];
+  });
+}
+
+// Snap two samples of a strip to the joints so the chrome leaves with the door.
+function acrossDoor(s, door, ts, from, to, make) {
+  const near = value => ts.reduce((n, v, i) => abs(v - value) < abs(ts[n] - value) ? i : n, 0);
+  const a = near(from), b = near(to);
+  const cuts = ts.slice();
+  cuts[a] = from;
+  cuts[b] = to;
+  make(cuts.slice(0, a + 1));
+  make(cuts.slice(b));
+  s.axle = hinge(door);
+  make(cuts.slice(a, b + 1));
+  s.axle = [0, 0, 0, 0];
+}
+
+function buildPanels(s, d, body, fine, door) { // the trim, seams, handles and mirrors
   const strip = ({ y, from, to, w }) => {
-    const at = curve(y), frames = steps(fine.trim, from, to).map((x) => {
+    const at = curve(y), sample = (x) => {
       const { p, n: out } = body.side(x, at(x));
       return { p: add(p, out, 0.004), out, across: Y };
-    });
+    };
     const bead = BEAD(w, w * 0.8, 0.006);
-    s.sweep(frames, fine.far ? [bead[0], bead[2]] : bead, "chrome",
-      { size: (t) => 0.35 + 0.65 * swell(t, 0.07) });
+    const make = list => {
+      const at = t => (mix(list[0], list.at(-1), t) - from) / (to - from);
+      s.sweep(list.map(sample), fine.far ? [bead[0], bead[2]] : bead, "chrome",
+        { size: t => 0.35 + 0.65 * swell(at(t), 0.07) });
+    };
+    const ts = steps(fine.trim, from, to);
+    if (door && at(door.rear) > door.foot) {
+      acrossDoor(s, door, ts, door.rear, door.front, make);
+    } else { make(ts); }
   };
   const seam = (points, on) => { // laid on the body, halved until it no longer turns away below
     const laid = (a, b, deep) => {
@@ -827,18 +987,21 @@ function buildPanels(s, d, body, fine) { // the lines on the body: trim, seams, 
   s.both(() => {
     d.trims.forEach(strip);
     if (fine.far) { return; }
-    d.doors.forEach(({ front, rear, foot, lean = 0, next = false }) => {
-      const top = (x) => body.top(x, d.house.base.b * 0.985).p[1] - 0.012;
+    d.doors.forEach(({ front, rear, foot, lean = 0, next = false }, i) => {
+      if (!i) { s.axle = hinge(door); }
+      const top = (x) => beltAt(d, body, x);
       const start = next ? [] : [[front, top(front)]]; // `next`: the seam of the one before it
       const path = bend([...start, [front + lean, foot], [rear, foot], [rear, top(rear)]]);
       seam(path.map(beside), body.side);
-      const { p, n } = body.side(rear + 0.13, top(rear) - 0.115); // the handle and its button
+      const { p, n } = gripOf(d, body, rear); // the handle and its button
       s.tube([-0.075, -0.06, 0.05, 0.062].map((x, i) =>
         add(add(p, X, x), n, i % 3 ? 0.026 : 0.004)), 0.0075, "chrome", fine.tube);
       s.lathe(add(p, X, -0.085), n, [[0.013, 0], [0.012, 0.012], [0, 0.015]], fine.tube, "chrome");
+      s.axle = [0, 0, 0, 0];
     });
     d.lids.forEach((path) => seam(bend(path), body.top));
     const m = d.mirror, belt = body.top(m.x, d.house.base.b).p[1];
+    if (m.on === "door") { s.axle = hinge(door); }
     const { p, n } = m.on === "door" ? body.side(m.x, belt - 0.03) : body.top(m.x, m.z);
     const head = [m.x + m.lean, p[1] + m.up, m.at], arm = sub(head, p);
     s.lathe(p, n, [[0.017, 0], [0.013, 0.007], [0.005, 0.009]], fine.mirror / 2, "chrome");
@@ -847,6 +1010,7 @@ function buildPanels(s, d, body, fine) { // the lines on the body: trim, seams, 
     s.lathe(head, unit([-1, 0.03, -0.12]),
       [[0, -0.05], [0.032, -0.043], [0.053, -0.018], [0.054, 0.004], [0, 0.005]], fine.mirror,
       "chrome");
+    s.axle = [0, 0, 0, 0];
   });
 }
 
@@ -879,13 +1043,13 @@ function seatOf(d, body) {
     wheel: { at: [hub[1], hub[0] - x], axis: own(axis), up: own(up), r, turn } };
 }
 
-function buildCabin(s, d, body, fine) {
+function buildCabin(s, d, body, fine, lining) {
   const { floor: low, rear, dash } = d.cabin, { base, cant } = d.house, seat = seatOf(d, body);
   const wide = base.b - 0.05, shelf = rear.x - 0.24;
   const room = (x) => halfAt(base, x) - 0.045; // half the cabin's width there
   const top = (x) => topOf(d, body, x);
   const aft = d.arches[0].x + d.arches[0].r, fore = d.arches[1].x - d.arches[1].r;
-  const wall = seat.x + seat.feet + 0.25; // before the feet, under the bonnet
+  const wall = firewall(seat); // before the feet, under the bonnet
   const plan = [[base.x - base.a, WELL], [aft, WELL], [aft, wide + 0.08], [fore, wide + 0.08],
     [max(fore, wall), WELL]];
   s.sheet(5, 2, "dark", (i, j) => [[plan[i][0], low, (j ? 1 : -1) * plan[i][1]], Y, 0.4]);
@@ -903,6 +1067,14 @@ function buildCabin(s, d, body, fine) {
     });
   }
   const { hip, lean, half } = seat, thick = min(0.17, hip - 0.115 - low) / 2;
+  if (lining) { // the cushion hinges and the bases under the front seats
+    lining.both(() => {
+      const pin = [seat.x - 0.19, hip - 0.094, half - seat.z];
+      lining.pad([pin[0], (low + pin[1]) / 2, -seat.z],
+        [0.105, (pin[1] - low) / 2 + 0.017, half], "seat", [8, 4], { shade: 0.55 });
+      lining.lathe(pin, Z, [[0.036, -0.04], [0.033, 0], [0, 0.003]], 8, "steel");
+    });
+  }
   s.both(() => { // the front seats: a cushion that gives a little, and a back
     s.pad([seat.x + 0.08, hip - 0.115 - thick, -seat.z], [0.25, thick, half], "seat", fine.pad,
       { shade: 0.6, lean: 0.12 });
@@ -930,7 +1102,8 @@ function buildCabin(s, d, body, fine) {
       0.0065, "chrome", 5);
   }
   s.axle = [0, 0, 0, 0];
-  s.tube([hub, add(hub, axis, -0.32)], 0.02, "trim", 8);
+  // The short steering column angles up at the boss, leaving the knees room below.
+  s.lathe(hub, unit([-1, 0.15, 0]), [[0.024, -0.21], [0.021, -0.016]], 8, "steel");
   s.pad([cant.x + cant.a - 0.1, cant.y - 0.1, 0], [0.012, 0.03, 0.1], "trim", // the inside mirror
     fine.post, { soft: 0.6 });
 }
@@ -1084,27 +1257,29 @@ const LEVELS = [
     updown: [0, 1], across: () => [0, 1] },
 ];
 
-export function buildCar(d, level) {
+export function buildCar(d, level, lining = null) {
   const fine = LEVELS[level], body = bodyOf(d), house = houseOf(d, body);
   const s = new Shape(), glass = fine.far ? null : new Shape(); // one sees through it but from afar
-  buildBody(s, d, body, fine);
-  buildHouse(s, glass, d, body, house, fine);
+  const door = glass && frontDoor(d, body);
+  buildBody(s, d, body, fine, door, lining);
+  buildHouse(s, glass, d, body, house, fine, door, lining);
   buildWheels(s, d, fine);
   buildLamps(s, d, body, fine);
   buildGrille(s, d.grille, body, fine);
   buildEnds(s, d, body, fine);
-  buildPanels(s, d, body, fine);
-  if (glass) { buildCabin(s, d, body, fine); }
+  buildPanels(s, d, body, fine, door);
+  if (glass) { buildCabin(s, d, body, fine, lining); }
   return { ...s.arrays(), glass: glass && glass.arrays() };
 }
 
 export function carKit() {
   return Object.fromEntries(Object.entries(DESIGNS).map(([name, d]) => {
-    const body = bodyOf(d);
+    const body = bodyOf(d), lining = new Shape();
     return [name, {
       base: d.arches[1].x - d.arches[0].x, radius: d.tyre.r, reach: max(...d.bumper.reach),
       lamps: lampsOf(d, body), seat: seatOf(d, body),
-      levels: LEVELS.map((_, level) => buildCar(d, level)),
+      levels: LEVELS.map((_, level) => buildCar(d, level, level ? null : lining)),
+      lining: lining.arrays(),
     }];
   }));
 }
@@ -1123,7 +1298,7 @@ const WEARS = { // which of them each design comes in
   saloon: [0, 3, 2, 4, 1, 5], coupe: [6, 7, 5, 11, 8, 0], town: [9, 11, 10, 7, 8, 3],
 };
 const NAMES = Object.keys(DESIGNS);
-const FOLK = 6, DYES = 4; // the figures that drive, the ways each is dressed (real-seat.js)
+const FOLK = ADULTS.length, DYES = 4; // outfits per driver (real-seat.js)
 
 // The same crown, roof edge and bonnet curves as the mesh, under the middle of a shoe.
 const tops = new Map();
@@ -1158,10 +1333,10 @@ export function lookOf(seed) {
 
 // Per copy: aCar = its paint, plus as many paints again for each driver, one more than `who` (none:
 // nobody drives), how much of it shows (below 0: the other half of the dots), the roll of its
-// wheels and the lock of the front ones; aLit = brake lamps, headlamps, and `turn`, which sets the
-// houses it mirrors apart from the next car's. A driver's own copy has `who` for the paint.
+// wheels and the lock of the front ones. aLit = brake lamps, headlamps, a turn in the reflections
+// and a signed door angle. A driver's own copy has `who` for the paint.
 const VERTEX = /* glsl */ `
-  attribute vec4 part; attribute vec4 aCar; attribute vec3 aLit;
+  attribute vec4 part; attribute vec4 aCar; attribute vec4 aLit;
   flat varying vec3 vCar; flat varying vec3 vLit; varying vec3 vSpot;
   #ifdef QM_TOWN
     varying vec3 vTown; varying vec3 vTownN;
@@ -1173,8 +1348,15 @@ const VERTEX = /* glsl */ `
     flat varying float vWho;
   #endif
   #ifndef QM_DRIVER
-  vec3 qmWheel(vec3 p) { // a wheel rolls about its axle, a front one turns about its middle
+  vec3 qmTurn(vec3 p) {
     if (hub.w < 0.5) { return p; }
+    if (hub.w > 3.5) { // hinge on the side that opens
+      if (aLit.w * hub.z > 0.0) {
+        float c = cos(aLit.w), s = sin(aLit.w);
+        p.xz = vec2(p.x * c + p.z * s, p.z * c - p.x * s);
+      }
+      return p;
+    }
     if (hub.w > 2.5) { // the steering wheel
       const vec3 axis = vec3(${DIAL.axis.map((c) => c.toFixed(5)).join()});
       float a = aCar.w * ${(DIAL.turn / CAR.lock).toFixed(4)}, c = cos(a);
@@ -1196,13 +1378,13 @@ const PLACE = /* glsl */ `
     vec3 transformed = position + turned * (bend + turned * bow);
     vPicture = uv; vCar = vec3(part.x, aCar.xy);
   #else
-    vec3 transformed = hub.xyz + qmWheel(position - hub.xyz);
+    vec3 transformed = hub.xyz + qmTurn(position - hub.xyz);
     vWho = floor(aCar.x / ${PAINTS.length}.0) - 1.0;
     vCar = vec3(part.x, mod(aCar.x, ${PAINTS.length}.0), aCar.y);
     vFrom = transformed - hub.xyz; // what a painted pane needs to show who sits behind it
     vRay = transformed - transpose(mat3(instanceMatrix)) * (qmEye - instanceMatrix[3].xyz);
   #endif
-  vLit = aLit; vSpot = vec3(position.z, part.y / 255.0, 0.0);
+  vLit = aLit.xyz; vSpot = vec3(position.z, part.y / 255.0, 0.0);
   #ifdef QM_TOWN
     vTown = (instanceMatrix * vec4(transformed, 1.0)).xyz;
     vTownN = mat3(instanceMatrix) * objectNormal;
@@ -1317,7 +1499,7 @@ function carMaterial(uniforms, sunlit, kind = "car", code = "") {
     sh.vertexShader = defines + put(sh.vertexShader, [
       ["#include <common>", "#include <common>\n" + VERTEX],
       ["#include <beginnormal_vertex>",
-        `vec3 objectNormal = ${driver ? "normal" : "qmWheel(normal)"};`],
+        `vec3 objectNormal = ${driver ? "normal" : "qmTurn(normal)"};`],
       ["#include <begin_vertex>", PLACE]]);
     const mirror = THREE.ShaderChunk.lights_fragment_maps.replace(
       "getIBLRadiance( geometryViewDir, geometryNormal, material.roughness )",
@@ -1408,11 +1590,38 @@ function glowMaterial() {
 
 /* The cars of a scene ---- */
 
-// m from the eye: how far the rich shape is drawn, then the middle one, then the simplest
-const REACH = { high: [18, 56, 420], medium: [14, 42, 320], low: [10, 28, 180] };
+// At the horizon keep the painted outline, cabin and tyres of the same design.
+function outline(d) {
+  const s = new Shape(), body = bodyOf(d), house = houseOf(d, body);
+  const width = curve(d.wide), sill = curve(d.sill), wing = curve(d.wing);
+  const { x, a } = d.house.base;
+  const ring = [0, 0.47, 1.06, 2.08, 2.67, PI];
+  s.both(() => {
+    const rim = ring.map(t => {
+      const end = cos(t) > 0 ? d.nose.x : d.tail.x;
+      const k = mix(x + a * cos(t), end, abs(cos(t)) ** 3);
+      const z = width(k) * min(1, 2.1 * sin(t));
+      return [[k, sill(k), z], [k, wing(k), z], house.point(t, 0)];
+    });
+    s.sheet(3, ring.length, "body", (i, j) => {
+      const t = ring[j], n = unit([cos(t) ** 5, i === 2 ? 3 : i * 0.65, sin(t)]);
+      return [rim[j][i], n, i ? 1 : 0.55];
+    });
+    for (const [part, heights] of [["glass", [0, 2]], ["roof", [2, CROWN]]]) {
+      s.sheet(2, ring.length, part, (i, j) =>
+        [house.point(ring[j], heights[i]), house.normal(ring[j], heights[i])]);
+    }
+    for (const { x } of d.arches) {
+      const { r } = d.tyre;
+      s.lathe([x, r, width(x)], Z, [[r, -0.12], [r, 0.01], [0, 0.02]], 6, "rubber", 0.6);
+    }
+  });
+  return s.arrays();
+}
+const REACH = { high: [18, 56, 180], medium: [14, 42, 115], low: [10, 28, 66] };
 const SLACK = 1.07; // how much farther than its reach a shape stays, once it is shown
 const CHANGE = 0.6; // s a car takes from one shape to the next, dot by dot
-const ROOM = [48, 256, 384, 1024]; // most copies drawn: of a design at each level, and of shades
+const ROOM = [48, 256, 512, 1024]; // most copies of a design at each level
 // half the length, half the width and how far ahead of the car's middle, m
 const SHADE_AT = [CAR.long + 0.3, CAR.wide + 0.24, 0];
 const BEAM_AT = [5.5, 3.2, CAR.long + 5.2];
@@ -1428,12 +1637,13 @@ const angle = (a) => Math.atan2(sin(a), cos(a));
      {sit(frame, seat, turn)}: a figure of the caller's own, which is told every frame where it sits
      (real-seat.js createSitter). Somebody at the wheel is seen there, the car's lamps burn at
      night, and its brake lamps while it slows down or stands.
+     door: opening in radians, negative left, positive right, zero closed.
    build(kit, sunlit, drivers) → the group with carKit()'s meshes (sunlit: see carMaterial; drivers:
      the street's people, of real-seat.js).
    update(dt) once a frame before the scene is drawn: which cars are in view, and which shape each
      shows. night(0..1) burns the headlamps, quality(name) sets the distances (and `level` holds
      every car to one shape); stats(), dispose(). */
-export function createFleet({ parent, camera, street = [0.3, 1] }) {
+export function createFleet({ parent, camera, air, street = [0.3, 1] }) {
   const group = new THREE.Group(), cars = new Set(), seen = [];
   group.name = "cars";
   parent.add(group);
@@ -1476,35 +1686,47 @@ export function createFleet({ parent, camera, street = [0.3, 1] }) {
     const [solid, pane, shade, beam, glow] = materials = [carMaterial(uniforms, sunlit),
       carMaterial(uniforms, sunlit, "pane"), groundMaterial(false), groundMaterial(true),
       glowMaterial()];
+    air?.(solid, "car");
     if (drivers) {
       uniforms.qmPeople = { value: drivers.map };
       uniforms.qmDye = { value: drivers.dyes };
       uniforms.qmAfar.value = drivers.afar;
       materials.push(carMaterial(uniforms, sunlit, "driver", drivers.code));
     }
-    sets = Object.fromEntries(NAMES.map((name) => [name, { ...kit[name],
-      levels: kit[name].levels.map((level, i) => {
-        const part = (arrays, end, material, order) => {
-          const mesh = copies(`cars-${name}-${end}`, geometryOf(arrays), material, ROOM[i],
-            { aCar: 4, aLit: 3 });
-          mesh.receiveShadow = true;
-          mesh.renderOrder = order;
-          return mesh;
-        };
-        const mesh = part(level, i, solid, GROUND + 1); // the nearest panes last
-        return { mesh, glass: level.glass && part(level.glass, "glass" + i, pane, 1 - i) };
-      }) }]));
-    for (const name of drivers ? NAMES : []) { // whoever may drive it, near and farther off
-      for (let i = 0; i < FOLK; i++) {
-        drivers.bake(i, kit[name].seat).forEach((geometry, level) => {
-          const mesh = copies(`driver-${name}-${i}-${["near", "middle"][level]}`, geometry,
-            materials.at(-1), ROOM[level], { aCar: 4, aLit: 3 });
+    sets = Object.fromEntries(NAMES.map((name) => {
+      const part = (arrays, end, i, material = solid, order = GROUND + 1) => {
+        const mesh = copies(`cars-${name}-${end}`, geometryOf(arrays), material, ROOM[i],
+          { aCar: 4, aLit: 4 });
+        mesh.receiveShadow = true;
+        mesh.renderOrder = order;
+        return mesh;
+      };
+      const levels = [...kit[name].levels, outline(DESIGNS[name])].map((level, i) => ({
+        mesh: part(level, i, i), // the nearest panes last
+        glass: level.glass && part(level.glass, "glass" + i, i, pane, 1 - i),
+      }));
+      return [name, { ...kit[name], levels, lining: part(kit[name].lining, "lining", 0) }];
+    }));
+    // A driver wears one small skin. Fit it only to cars in which it comes into view.
+    for (const name of drivers ? NAMES : []) {
+      const set = sets[name];
+      set.prepare = drivers.prepare;
+      set.driver = (i, level) => {
+        const ready = set.levels[level].drivers?.[i];
+        if (ready) { return ready; }
+        const pair = drivers.bake(i, set.seat);
+        if (!pair) { return null; }
+        pair.forEach((geometry, k) => {
+          const mesh = copies(`driver-${name}-${i}-${["near", "middle"][k]}`, geometry,
+            materials.at(-1), ROOM[k], { aCar: 4, aLit: 4 });
           mesh.receiveShadow = true;
           mesh.renderOrder = GROUND + 1;
-          (sets[name].levels[level].drivers ??= []).push(mesh);
+          (set.levels[k].drivers ??= [])[i] = mesh;
         });
-      }
+        return set.levels[level].drivers[i];
+      };
     }
+    for (const car of cars) { prepareDriver(car); }
     const flat = (l, w, x) =>
       new THREE.PlaneGeometry(2 * l, 2 * w, 3, 1).rotateX(-PI / 2).translate(x, 0, 0);
     const own = { aShown: 1, aLeft: 4, aRight: 4 };
@@ -1515,18 +1737,31 @@ export function createFleet({ parent, camera, street = [0.3, 1] }) {
     glows.renderOrder = 2;
     return group;
   }
+  function prepareDriver(car) {
+    if (car.driven === true) { sets?.[car.design].prepare?.((car.who ?? 0) % FOLK); }
+  }
   function add(at, look) {
-    const car = { at, shown: 1, driven: false, turn: 0, ...look, x: at.x, z: at.z, yaw: at.yaw,
-      speed: 0, pace: 0, roll: 0, lock: 0, brake: 0, slows: false,
+    const car = { at, shown: 1, driven: false, turn: 0, door: 0, ...look,
+      x: at.x, z: at.z, yaw: at.yaw,
+      speed: 0, pace: 0, roll: 0, lock: 0, brake: 0, slows: false, elapsed: 0,
       far: 0, level: 3, was: 3, mix: 1, tick: -1,
+      // The driver needs this frame's hands and eyes before culling the street.
+      seatDriver(dt) {
+        if (!sets) { return; }
+        move(car, dt);
+        seat(car);
+        car.seated = true;
+      },
       remove() { cars.delete(car); } };
     cars.add(car);
+    prepareDriver(car);
     return car;
   }
-  // wheels and brake lamps, from how far the car has come since the last frame
+  // wheels and brake lamps, from how far the car has come since the last update
   function move(car, dt) {
-    const { at } = car, dx = at.x - car.x, dz = at.z - car.z, turned = angle(at.yaw - car.yaw);
+    const { at } = car, dx = at.x - car.x, dz = at.z - car.z;
     if (dt <= 0 || (!dx && !dz && !car.speed && !car.driven && !car.brake)) { return; }
+    const turned = angle(at.yaw - car.yaw);
     Object.assign(car, { x: at.x, z: at.z, yaw: at.yaw });
     if (hypot(dx, dz) > 3) { // put somewhere else, not driven there
       car.speed = car.pace = 0;
@@ -1549,7 +1784,7 @@ export function createFleet({ parent, camera, street = [0.3, 1] }) {
     car.brake += (on - car.brake) * soon(18);
     if (car.brake < 0.004) { car.brake = 0; }
   }
-  // which shape a car shows for its distance (3: none); while it changes, `was` the one before and
+  // Which shape a car shows for its distance. While it changes, `was` is the previous one and
   // `mix` how much of the new one. One that comes into view shows its shape at once.
   function shape(car, dt) {
     const near = reach.findIndex((m, i) => car.far < (i === car.level ? m * SLACK : m));
@@ -1558,12 +1793,18 @@ export function createFleet({ parent, camera, street = [0.3, 1] }) {
     else if (car.mix < 1) { car.mix = min(1, car.mix + dt / CHANGE); }
     else if (wanted !== car.level) { car.was = car.level; car.level = wanted; car.mix = 0; }
     car.tick = tick;
-    return car.level < 3 || car.mix < 1;
   }
   function place(mesh, { at }, lift = 0, long = 1) {
     const m = mesh.instanceMatrix.array, i = mesh.count++, c = cos(at.yaw), s = sin(at.yaw);
     const k = i * 16;
     const u = at.motion;
+    if (at.impact && !lift) {
+      const { speed, age } = at.impact;
+      const pitch = -0.004 * speed * sin(22 * age) * Math.exp(-9 * age);
+      view.makeRotationY(at.yaw).multiply(behind.makeRotationZ(pitch));
+      view.setPosition(at.x, (at.y ?? 0) + abs(pitch), at.z).toArray(m, k);
+      return i;
+    }
     if (u && !lift) {
       const rock = min(0.32, (abs(u.spin) + 0.4) * 0.075) * sin(u.age * 11)
         * Math.exp(-2.1 * u.age);
@@ -1579,31 +1820,50 @@ export function createFleet({ parent, camera, street = [0.3, 1] }) {
     return i;
   }
   function draw(car, level, shown) {
-    if (level > 2 || !shown) { return; }
-    const { mesh, glass, drivers } = sets[car.design].levels[level], { who = 0, paint } = car;
+    if (!shown) { return; }
+    const set = sets[car.design], { who = 0, paint } = car;
+    const seated = car.driven === true && level < 2 && set.driver;
+    const driver = seated && set.driver(who % FOLK, level);
+    if (seated && !driver) { level = 2; } // the painted driver while the skin arrives
+    const { mesh, glass } = set.levels[level];
     if (mesh.count === ROOM[level]) { return; }
     put(mesh, car, shown, paint + (car.driven ? (who + 1) * PAINTS.length : 0));
     if (glass) { put(glass, car, shown, paint); }
-    if (drivers && car.driven === true) { put(drivers[who % FOLK], car, shown, who); }
+    if (glass && car.door) { put(sets[car.design].lining, car, shown, paint); }
+    if (driver) { put(driver, car, shown, who); }
   }
   function put(mesh, car, shown, paint) {
     const i = place(mesh, car), { aCar, aLit } = mesh.geometry.attributes;
     aCar.setXYZW(i, paint, shown, car.roll, car.lock);
-    aLit.setXYZ(i, car.brake, car.driven ? night : 0, car.turn);
+    aLit.setXYZW(i, car.brake, car.driven ? night : 0, car.turn, car.door);
   }
   function ground(mesh, car, shown, lift, [half, side, ahead]) {
     if (mesh.count === mesh.instanceMatrix.count) { return; }
     const long = sets[car.design].reach / CAR.long, i = place(mesh, car, lift, long);
     const { aShown, aLeft, aRight } = mesh.geometry.attributes, { at } = car;
     aShown.setX(i, shown);
-    const c = cos(at.yaw), s = sin(at.yaw);
-    const rise = (k, w) => { // the ground's height there over the car's own
-      const x = (ahead + half * (k * 2 / 3 - 1)) * long;
-      return car.ground ? car.ground(at.x + x * c + w * s, at.z - x * s + w * c) - (at.y ?? 0) : 0;
-    };
-    for (const [to, w] of [[aLeft, -side], [aRight, side]]) {
-      to.setXYZW(i, rise(0, w), rise(1, w), rise(2, w), rise(3, w));
+    if (!car.ground) {
+      aLeft.setXYZW(i, 0, 0, 0, 0);
+      aRight.setXYZW(i, 0, 0, 0, 0);
+      return;
     }
+    // Instance slots change with the view. The street under a stopped car stays put.
+    const name = mesh === shades ? "shade" : "beam";
+    const strip = car[name] ??= { left: [], right: [] };
+    if (strip.x !== at.x || strip.z !== at.z || strip.yaw !== at.yaw ||
+        strip.y !== at.y || strip.long !== long || strip.floor !== car.ground) {
+      const c = cos(at.yaw), s = sin(at.yaw);
+      for (let k = 0; k < 4; k++) {
+        const x = (ahead + half * (k * 2 / 3 - 1)) * long;
+        const u = at.x + x * c, v = at.z - x * s;
+        strip.left[k] = car.ground(u - side * s, v - side * c) - (at.y ?? 0);
+        strip.right[k] = car.ground(u + side * s, v + side * c) - (at.y ?? 0);
+      }
+      strip.x = at.x; strip.z = at.z; strip.y = at.y; strip.yaw = at.yaw;
+      strip.long = long; strip.floor = car.ground;
+    }
+    aLeft.array.set(strip.left, 4 * i);
+    aRight.array.set(strip.right, 4 * i);
   }
   function seat({ at, driven, design, lock }) { // the caller's own figure, at the wheel
     const { x, z, ...own } = sets[design].seat;
@@ -1641,22 +1901,35 @@ export function createFleet({ parent, camera, street = [0.3, 1] }) {
     eye.applyMatrix4(view.copy(parent.matrixWorld).invert());
     group.children.forEach((m) => { m.count = 0; });
     seen.length = 0;
+    const distanceScale = 1 / (camera.userData.walkDetail ?? 1);
     for (const car of cars) {
-      move(car, dt);
-      if (!car.shown) { continue; }
-      if (car.driven?.sit) { seat(car); }
+      if (car.arriving) { car.arriving = max(0, car.arriving - dt); }
       ball.center.set(car.at.x, (car.at.y ?? 0) + 0.7, car.at.z);
-      car.far = eye.distanceTo(ball.center);
-      if (frustum.intersectsSphere(ball) && shape(car, dt)) { seen.push(car); }
+      const visible = car.shown && frustum.intersectsSphere(ball);
+      if (visible) { car.far = eye.distanceTo(ball.center) * distanceScale; }
+      // Wheels and brakes follow at 15 Hz far away and 6 Hz out of sight. Positions stay live.
+      const near = visible && (car.tick !== tick - 1 || car.far < reach[1]);
+      if (car.seated) { car.seated = false; }
+      else {
+        car.elapsed += dt;
+        if (dt > 0 && (car.driven?.sit || near || car.elapsed >= (visible ? 1 / 15 : 1 / 6))) {
+          move(car, car.elapsed);
+          car.elapsed = 0;
+        }
+        if (car.shown && car.driven?.sit) { seat(car); }
+      }
+      if (visible) { shape(car, dt); seen.push(car); }
     }
     seen.sort((a, b) => b.far - a.far); // the farthest first, for the panes
     for (const car of seen) {
-      const { level, was, mix, shown } = car;
+      const { level, was, mix } = car;
+      let shown = car.shown;
+      if (car.arriving) { shown *= 1 - (car.arriving / 0.36) ** 2; }
       if (shown < 1 || mix === 1) { draw(car, level, shown); } else {
         draw(car, was, 1 - mix);
         draw(car, level, mix - 1);
       }
-      ground(shades, car, shown * (level > 2 ? 1 - mix : was > 2 ? mix : 1), 0.012, SHADE_AT);
+      ground(shades, car, shown, 0.012, SHADE_AT);
       if (car.driven && night > 0) { ground(beams, car, shown * night, 0.02, BEAM_AT); }
       if (!car.at.motion && (car.brake || car.driven)) { glow(car, shown); }
     }
@@ -1670,7 +1943,7 @@ export function createFleet({ parent, camera, street = [0.3, 1] }) {
     }
   }
   return {
-    group, cars, add, build, update,
+    group, cars, seen, add, build, update,
     night(value) { night = value; },
     quality(name, level = null) { reach = REACH[name] || REACH.high; only = level; },
     stats() {

@@ -18,6 +18,7 @@
 (function () {
   "use strict";
   var QM = window.QM;
+  if (QM.sample) { return; }
   var el = QM.el, t = QM.t, tn = QM.tn;
   var HOSTS = ["claude-code", "codex", "cursor"];
   var NAMES = { "claude-code": "Claude Code", codex: "Codex", cursor: "Cursor" };
@@ -1084,11 +1085,23 @@
   }
 
   // The panel --------------------------------------------------------------------------------
-  function drawInto(body) {
-    if (state.error) { keep(body, [["error", 0, function () { return el("p.set-pad.small.muted", { text: t("import.unavailable") }); }]]); return; }
-    if (!state.status) { keep(body, [["wait", 0, function () { return el("div.set-pad", QM.skeletonLines(3)); }]]); return; }
+  function drawInto(body, slot) {
+    var sample = slot !== "overview" && QM.sampleRow
+      ? [["sample", QM.state.demo?.installed, QM.sampleRow]] : [];
+    if (state.error) {
+      keep(body, sample.concat([["error", 0, function () {
+        return el("p.set-pad.small.muted", { text: t("import.unavailable") });
+      }]]));
+      return;
+    }
+    if (!state.status) {
+      keep(body, sample.concat([["wait", 0, function () {
+        return el("div.set-pad", QM.skeletonLines(3));
+      }]]));
+      return;
+    }
     var found = HOSTS.map(sourceOf).filter(function (source) { return source.found; });
-    keep(body, [["file", 0, fileRow, fillRow]].concat(found.map(function (source) {
+    keep(body, sample.concat([["file", 0, fileRow, fillRow]], found.map(function (source) {
       var host = source.host;
       return [host, [source, user(), (QM.state.users || []).length > 1, state.previews[host], state.ranges[host], state.busy[host]],
         function () { return row(source); }];
@@ -1099,7 +1112,7 @@
     Object.keys(slots).forEach(function (name) {
       var slot = slots[name];
       if (slot.title) { slot.title.textContent = t("import.title"); slot.line.textContent = t("import.intro"); }
-      drawInto(slot.body);
+      drawInto(slot.body, name);
     });
   }
 

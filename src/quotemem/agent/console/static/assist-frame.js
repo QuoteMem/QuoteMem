@@ -23,6 +23,7 @@
     if (window.parent && window.parent !== window) { window.parent.postMessage(message, ORIGIN); }
   }
   QM.assistEmbed = {
+    chatFailed: function () { post({ type: "assist-chat-failed" }); },
     closed: function () { post({ type: "assist-closed" }); },
     drag: function (dx, dy) { post({ type: "assist-drag", dx: dx, dy: dy }); }, // since its heading was pressed
     openMemory: function (id) { post({ type: "assist-select", memoryId: String(id) }); },

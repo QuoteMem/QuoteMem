@@ -4,11 +4,12 @@
    a figure and fits it to the place: the hips on the seat, the back as far down as the seat's own
    and the height of the windows want it, the feet on the floor and, at a wheel, the hands round its
    rim.
-   loadDrivers brings the people of the street's own cars: the six figures, light enough to be drawn
+   loadDrivers brings the people of the street's own cars: the adults, light enough to be drawn
    many times, and how each of them sits in a given car, as plain geometry (real-cars.js draws it). */
 
 import * as THREE from "./three.js";
 import { DYED, fabric } from "./real-people.js";
+import { atDoor, pedalling } from "./real-boarding.js";
 
 export const SEATED = Object.freeze(["m_sit_chair_breathe_01", "f_sit_chair_breathe_01"]);
 
@@ -29,7 +30,8 @@ const { sin, cos, min, max, acos, atan2, sqrt } = Math;
 const clamp = (x, a, b) => min(b, max(a, x));
 const v3 = () => new THREE.Vector3();
 
-/* createSitter(person, clip) → sitter, for a figure on Rocketbox's skeleton.
+/* createSitter(person, clip, crown, fit) → sitter, for a figure on Rocketbox's skeleton.
+   A child uses its leg length ratio and the elbow angles for its clothes.
    sit(frame, seat, turn, time): `frame` is the seat's own in the world: metres, y up from the floor
      the seat stands on, z ahead, x to the left, the hips over its origin. seat: {hip, or `top` of
      the seat; lean (rad), crown, feet, floor, wheel}, all but the height as the seat has them; the
@@ -37,7 +39,7 @@ const v3 = () => new THREE.Vector3();
      time: s in the recording.
    stand() gives every bone back to the clip that plays, and must come before that clip's next step:
    an AnimationMixer writes only what changed. */
-export function createSitter(person, clip) {
+export function createSitter(person, clip, crown = CROWN, { ratio = 1, lap } = {}) {
   const bones = {}, still = new Set(), saved = new Map(), curves = [];
   const short = (name) => name.replace(/^Bip01_?/, "") || "Root";
   person.traverse((o) => { if (o.isBone) { bones[short(o.name)] = o; } });
@@ -108,7 +110,7 @@ export function createSitter(person, clip) {
     return new THREE.Quaternion().setFromRotationMatrix(
       m.makeBasis(x, y, v3().crossVectors(x, y)));
   };
-  function hold(L, { fingers, palm, along }) {
+  function hold(L, { fingers, palm, along }, curl = 1) {
     const hand = bones[L + "_Hand"];
     const was = basis(spot(bones[L + "_Finger2"]).sub(spot(hand)),
       spot(bones[L + "_Finger1"]).sub(spot(bones[L + "_Finger4"])));
@@ -117,16 +119,56 @@ export function createSitter(person, clip) {
     for (const f of [1, 2, 3, 4]) {
       const [a, b, c] = ["", 1, 2].map((k) => bones[`${L}_Finger${f}${k}`]);
       const bent = (k) => way(fingers, cos(k), palm, sin(k));
-      aim(a, spot(b).sub(spot(a)), bent(CURL[0]));
-      aim(b, spot(c).sub(spot(b)), bent(CURL[1]));
-      swing(c, flex, CURL[2]);
+      aim(a, spot(b).sub(spot(a)), bent(CURL[0] * curl));
+      aim(b, spot(c).sub(spot(b)), bent(CURL[1] * curl));
+      swing(c, flex, CURL[2] * curl);
     }
     const [a, b, c] = ["", 1, 2].map((k) => bones[`${L}_Finger0${k}`]); // the thumb, along the rim
     aim(a, spot(b).sub(spot(a)), way(fingers, 0.6, along, 0.5, palm, 0.35));
     aim(b, spot(c).sub(spot(b)), way(fingers, 0.45, along, 0.75, palm, 0.5));
   }
 
-  function sit(frame, seat, turn = 0, time = 0) {
+  // Fit the moving figure to the contacts before drawing the hands and shoes.
+  function fit(pose, size, feet, hips, back, hands) {
+    const { Root, Neck, Head } = bones;
+    const { yaw, tilt, chin } = pose, lean = pose.back - back;
+    swing(Root, side, -lean);
+    swing(Root, up, yaw);
+    swing(Root, ahead, -tilt);
+    swing(Neck, side, 0.4 * lean);
+    swing(Head, side, 0.6 * lean + chin);
+    swing(Head, ahead, 0.5 * tilt);
+    shift(Root, point(...pose.hip).sub(hips()));
+    const axis = (v) => v3().fromArray(v).applyQuaternion(Q).normalize();
+    for (const { L, foot, q: flat } of feet) {
+      const s = L === "L" ? 1 : -1, leg = pose.leg(s);
+      const fore = way(ahead, cos(leg.yaw), side, sin(leg.yaw)), a = leg.pitch - SOLE;
+      const pole = way(fore, 1 - leg.bend, up, leg.bend, side, (leg.width ?? 0.16) * s);
+      limb(bones[L + "_Thigh"], bones[L + "_Calf"], foot, point(...leg.at), pole);
+      set(foot, flat);
+      swing(foot, up, leg.yaw);
+      aim(foot, spot(bones[L + "_Toe0"]).sub(spot(foot)),
+        way(fore, cos(a), up, sin(a), side, 0.12 * s));
+      if (leg.roll) { swing(foot, ahead, leg.roll); }
+
+      const hand = pose.arm(s), fingers = axis(hand.fingers), palm = axis(hand.palm);
+      const along = v3().crossVectors(palm, fingers).multiplyScalar(s).normalize();
+      const wrist = point(...hand.at).addScaledVector(fingers, -KNUCKLES[0] * size * S.x)
+        .addScaledVector(palm, -KNUCKLES[1] * size * S.x);
+      if (hand.wheel) {
+        const wheel = hands[s > 0 ? 0 : 1];
+        wrist.lerp(wheel.wrist, hand.wheel);
+        fingers.lerp(wheel.fingers, hand.wheel).normalize();
+        palm.lerp(wheel.palm, hand.wheel).normalize();
+        along.lerp(wheel.along, hand.wheel).normalize();
+      }
+      limb(bones[L + "_UpperArm"], bones[L + "_Forearm"], bones[L + "_Hand"], wrist,
+        way(up, -1, side, 0.45 * s, ahead, -0.25));
+      hold(L, { fingers, palm, along }, hand.curl);
+    }
+  }
+
+  function base(frame, time) {
     stand();
     seated = true;
     for (const [bone, [b, r]] of saved) { b.copy(bone.position); r.copy(bone.quaternion); }
@@ -135,7 +177,7 @@ export function createSitter(person, clip) {
     side.set(1, 0, 0).applyQuaternion(Q);
     up.set(0, 1, 0).applyQuaternion(Q);
     ahead.set(0, 0, 1).applyQuaternion(Q);
-    const { Root, Neck, Head, L_Thigh, R_Thigh } = bones, { wheel } = seat;
+    const { Root, Neck, L_Thigh, R_Thigh } = bones;
     person.updateWorldMatrix(true, false);
     const size = person.getWorldScale(v3()).x * 100 / S.x; // 1: as tall as the recording
     turned(Root, facing(person).invert().premultiply(Q)); // the way the seat looks
@@ -145,11 +187,16 @@ export function createSitter(person, clip) {
       return { L, foot, q: facing(foot), x: at.dot(side), z: at.dot(ahead) };
     });
 
-    // the trunk, leaning back as the seat does, or farther where the head would come too high; one
-    // whose head stays low has the seat up
     const trunk = spot(Neck).sub(hips()).divideScalar(S.x), l = trunk.length();
-    const has = atan2(-trunk.dot(ahead), trunk.dot(up)), hip = seat.hip ?? seat.top + HAUNCH * size;
-    const above = spot(Head).sub(spot(Neck)).dot(up) / S.x + CROWN * size;
+    return { feet, hips, size, l, has: atan2(-trunk.dot(ahead), trunk.dot(up)) };
+  }
+
+  function sit(frame, seat, turn = 0, time = 0, transfer = null) {
+    const { Root, Neck, Head } = bones, { wheel } = seat;
+    const { feet, hips, size, l, has } = base(frame, time);
+    // The seat goes up for a short driver. A taller one leans back under the roof.
+    const hip = seat.hip ?? seat.top + HAUNCH * size * ratio;
+    const above = spot(Head).sub(spot(Neck)).dot(up) / S.x + crown * size;
     const high = seat.crown ? seat.crown - hip - above : 0; // the neck, over the hips
     const low = seat.crown ? acos(clamp(high / l, 0, 1)) : 0;
     const back = min(STEEPEST, max(seat.lean ?? has, low));
@@ -171,14 +218,28 @@ export function createSitter(person, clip) {
       const along = to.dot(ahead), across = to.lengthSq() - along * along;
       slide = max(slide, along - sqrt(max(0, reach * reach - across)));
     }
-    if (slide) { shift(Root, ahead.clone().multiplyScalar(min(slide, SLIDE * S.x))); }
+    // Extra headroom tilts the shoulders away from the wheel. Bring the seat forward.
+    slide = min(slide, (SLIDE + max(0, crown - CROWN)) * S.x);
+    if (transfer && transfer.t < 1) {
+      const pose = atDoor(transfer, size, hip + raise, back, slide / S.x);
+      fit(pose, size, feet, hips, back, hands);
+      return;
+    }
+    if (slide) { shift(Root, ahead.clone().multiplyScalar(slide)); }
 
     // the legs: on the floor under the knees, or with the soles on the pedals
     const floor = seat.floor ?? 0, pitch = wheel ? PEDAL : 0;
     for (const { L, foot, q: flat, x, z } of feet) {
       const s = L === "L" ? 1 : -1;
+      if (lap) { swing(bones[L + "_Forearm"], side, -lap[L === "L" ? 0 : 1]); }
+      // A short shin can swing freely above the floor.
+      const sole = 0.105 * size * ratio;
+      if (!wheel && ratio < 1 && spot(foot).sub(O).dot(up) / S.x > floor + sole) {
+        swing(bones[L + "_Calf"], side, s * 0.09 * sin(3 * time));
+        continue;
+      }
       const to = wheel ? point(s * 0.12, floor + 0.125 * size, seat.feet)
-        : point(x, floor + 0.105 * size, z);
+        : point(x, floor + sole, z);
       limb(bones[L + "_Thigh"], bones[L + "_Calf"], foot, to, way(up, 1, side, 0.16 * s));
       set(foot, flat);
       aim(foot, spot(bones[L + "_Toe0"]).sub(spot(foot)),
@@ -191,17 +252,24 @@ export function createSitter(person, clip) {
       hold(L, hand);
     }
   }
-  return { sit, stand };
+  function ride(frame, bike, transfer) {
+    const { feet, hips, size, has } = base(frame, 0);
+    fit(pedalling(bike, transfer, size), size, feet, hips, has);
+  }
+  return { sit, stand, ride,
+    get saddle() { return 0.89 + 0.77 * (person.scale.x * 100 - 1); } };
 }
 
 /* The people of the street's own cars ---- */
 
-// Each figure's clothes and head as one sees them from afar, in the order of real.js AVATARS.
+// Each figure's clothes and head as one sees them from afar, in the order of ADULTS.
 const AFAR = [[0xb3566a, 0x9a7350], [0x3a261c, 0x4a3324], [0x8b877d, 0x6d5140],
-  [0x4b4840, 0x9c8577], [0x33425c, 0x3a2820], [0x20458c, 0x5f4636]];
+  [0x4b4840, 0x9c8577], [0x33425c, 0x3a2820], [0x20458c, 0x5f4636],
+  [0xbda079, 0x806b59], [0x662e2c, 0xb49b79], [0x2c2c2a, 0x39261d], [0x786959, 0x704e39],
+  [0xd9dbe7, 0xc69777], [0x242125, 0x39241a], [0x8f2a25, 0x3d2821], [0x525c80, 0x814d39]];
 
 // a skinned mesh as its skeleton holds it now: `out` gets its points, `turn` its normals
-function posed(mesh, out, turn) {
+export function posed(mesh, out, turn) {
   const { position, normal, skinIndex, skinWeight } = mesh.geometry.attributes;
   const { boneMatrices: b } = mesh.skeleton;
   for (let i = 0; i < position.count; i++) {
@@ -227,22 +295,28 @@ function posed(mesh, out, turn) {
    A driver is one of the figures in one of its ways to dress: all figures in the first way, then all
    in the second. For each driver, dyes: the top and the trousers (code, DYED: how the figure takes
    them), afar: the top and the head as one sees them from far off. map: the figures' picture.
+   prepare(i) loads only an assigned driver. Until then bake returns null.
    bake(i, seat) → figure i at the wheel in this car, [near, middle]: geometry in the seat's frame,
    turned into the car's own. Its vertices move with the wheel, turned by t of its way (-1..1), by
    bend * t + bow * t * t, which keeps the hands on the rim. */
 export async function loadDrivers(assets, people) {
   const clips = await Promise.all(SEATED.map((n) => assets.model(`real-clip-${n}.glb`)));
   const map = await assets.texture("real-drivers.webp");
-  const models = await Promise.all(people.map((o) => assets.model(`real-driver-${o.name}.glb`)));
-  if (![map, ...clips, ...models].every(Boolean)) { return null; }
+  if (![map, ...clips].every(Boolean)) { return null; }
   map.flipY = false;
   map.anisotropy = 4;
-  const figures = models.map((model, i) => {
-    model.scale.setScalar(0.01);
-    const sitter = createSitter(model, clips[people[i].female ? 1 : 0].animations[0]);
-    return { model, sitter, levels: ["near", "far"].map((n) => model.getObjectByName(n)) };
-  });
+  const figures = [], loads = [];
+  function prepare(i) {
+    const { name, female, crown } = people[i];
+    return loads[i] ??= assets.model(`real-driver-${name}.glb`).then(model => {
+      if (!model) { return; }
+      model.scale.setScalar(0.01);
+      const sitter = createSitter(model, clips[female ? 1 : 0].animations[0], crown);
+      figures[i] = { model, sitter, levels: ["near", "far"].map(n => model.getObjectByName(n)) };
+    });
+  }
   function bake(i, { x, z, ...seat }) {
+    if (!figures[i]) { prepare(i); return null; }
     const { model, sitter, levels } = figures[i];
     const frame = new THREE.Matrix4().makeRotationY(Math.PI / 2).setPosition(x, 0, z);
     const size = levels.map((mesh) => mesh.geometry.attributes.position.count * 3);
@@ -280,5 +354,5 @@ export async function loadDrivers(assets, people) {
       afar.push(dye[0].r ? dye[0].clone().multiplyScalar(light) : top, head);
     });
   }
-  return { dyes, afar, code: DYED, map, bake };
+  return { dyes, afar, code: DYED, map, prepare, bake };
 }

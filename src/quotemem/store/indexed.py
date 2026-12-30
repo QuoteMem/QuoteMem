@@ -243,7 +243,7 @@ def _finalize_evidence_predicate(
     ).correlate(table).exists()
     return and_(
         table.c.scope_kind == query.scope.scope_kind, table.c.scope_id == query.scope.scope_id,
-        table.c.state == "active",
+        table.c.state == "active", table.c.origin_run_id.is_(None),
         table.c.ingested_commit_seq <= query.receipt_high_watermark,
         or_(table.c.expires_at.is_(None), table.c.expires_at > query.freeze_time),
         ~expired_peer,
@@ -1715,6 +1715,7 @@ class IndexedReader:
                 "evidence", table, _EvidenceReferenceHeader.model_fields,
             )).where(
                 self._column("evidence", table, "tenant_id") == tenant,
+                table.c.origin_run_id.is_(None),
                 table.c.scope_kind == query.scope_kind,
                 table.c.scope_id == query.scope_id, table.c.state == "active",
                 or_(table.c.expires_at.is_(None), table.c.expires_at > now),
@@ -2782,7 +2783,7 @@ class IndexedReader:
         self, scope: ScopeV1, *, high_watermark: int | None = None,
         after: str | None = None, limit: int = MAX_PAGE_SIZE,
     ) -> tuple[FinalizeSourceHeaderV1, ...]:
-        """Page the fixed source headers of a scope's Evidence of every state.
+        """Page Add inputs in every state. A Run's published outputs never enter Finalize.
 
         Args:
             scope: The exact scope whose Evidence is paged.
@@ -2815,7 +2816,8 @@ class IndexedReader:
         def statement(table: Table) -> Select[Any]:
             selected = select(*self._columns(
                 "evidence", table, FinalizeSourceHeaderV1.model_fields,
-            )).where(table.c.scope_kind == query.scope_kind, table.c.scope_id == query.scope_id)
+            )).where(table.c.scope_kind == query.scope_kind, table.c.scope_id == query.scope_id,
+                     table.c.origin_run_id.is_(None))
             if high_watermark is not None:
                 selected = selected.where(table.c.ingested_commit_seq <= high_watermark)
             if after is not None:
@@ -2874,7 +2876,7 @@ class IndexedReader:
             def statement(table: Table, chunk: list[str] = chunk) -> Select[Any]:
                 return select(*self._columns(
                     "evidence", table, FinalizeSourceHeaderV1.model_fields,
-                )).where(table.c.object_id.in_(chunk))
+                )).where(table.c.object_id.in_(chunk), table.c.origin_run_id.is_(None))
 
             try:
                 for row in self._select("evidence", statement, complete=False, membership=()):

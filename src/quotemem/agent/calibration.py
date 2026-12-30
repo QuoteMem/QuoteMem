@@ -11,6 +11,7 @@ from pathlib import Path
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
+from quotemem.agent.local_embedding import LocalModel
 from quotemem.agent.routing import ProviderRoutes
 from quotemem.agent.settings import CANONICAL_EMBEDDING_BASE_URL
 from quotemem.core.calibration import REFERENCE, Calibration, CalibrationError, fit, samples
@@ -98,6 +99,12 @@ def calibrate(client: httpx.Client, routes: ProviderRoutes) -> Calibration:
         return REFERENCE
     identity = [endpoint.model, routes.dimensions, samples()]
     binding = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+    if isinstance(endpoint.command, LocalModel) and endpoint.command.files.cache is not None:
+        from quotemem.store.sample_vectors import CALIBRATION_BINDING, sample_scores
+
+        if binding != CALIBRATION_BINDING:
+            raise CalibrationError("The demo calibration belongs to a different model")
+        return fit(binding, sample_scores())
     directory = routes.calibration_dir
     path = directory / "calibration.json" if directory is not None else None
     if path is not None and path.exists():

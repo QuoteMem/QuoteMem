@@ -65,10 +65,12 @@
 import * as THREE from "./three.js";
 import { GLTFLoader } from "./three-gltf-loader.js";
 import { siteFrame } from "./place-frame.js";
+import { bicycleParking } from "./real-bikes.js";
 import { hashString } from "./real-veg-grow.js";
 import { CROWNS, crownFor } from "./real-twin-crown.js";
 import { createTwinTrees } from "./real-twin-trees.js";
 import { t as say, getLang, onLang } from "./i18n.js";
+import { HEAD, STEP, STREET_VIEW, steep, surfaces } from "./real-solid.js";
 import { CELL } from "./real-map.js";
 import { PARTS, partOf, grainTexture } from "./real-twin-parts.js";
 import { createStillShade, QM_STILL_GLSL } from "./real-twin-shade.js";
@@ -576,7 +578,7 @@ export function clearGround(g, x, z, radius) {
   for (let j = j0; j <= j1; j++) {
     for (let i = i0; i <= i1; i++) {
       const k = j * g.nx + i;
-      if (!finite(g.floor[k]) || g.top[k] > g.floor[k] + 0.04 || g.edge?.[k]) { return false; }
+      if (!finite(g.floor[k]) || g.top?.[k] > g.floor[k] + 0.04 || g.edge?.[k]) { return false; }
     }
   }
   return true;
@@ -852,10 +854,44 @@ export function largeFirst(geometry, scale = [1, 1, 1], least = 0.5) {
 }
 
 const floorNormal = new THREE.Vector3(), floorMatrix = new THREE.Matrix3();
+// Index a static ground mesh once. Feet and wheels still use its exact triangles.
+const floorCells = new WeakMap();
+function trianglesAt(geometry, p, idx, x, z) {
+  let grid = floorCells.get(geometry);
+  if (!grid) {
+    // Ground meshes have their own units. Bound the grid in both directions.
+    if (!geometry.boundingBox) { geometry.computeBoundingBox(); }
+    const { min, max } = geometry.boundingBox;
+    const size = Math.max(max.x - min.x, max.z - min.z, 0.001) / 64;
+    const col = u => Math.floor((u - min.x) / size);
+    const row = v => Math.floor((v - min.z) / size);
+    const pad = size * 0.0002, cells = new Map();
+    for (let i = 0; i < idx.length; i += 3) {
+      const a = idx[i], b = idx[i + 1], c = idx[i + 2];
+      const ax = p.getX(a), bx = p.getX(b), cx = p.getX(c);
+      const az = p.getZ(a), bz = p.getZ(b), cz = p.getZ(c);
+      // Pad both sides by the tolerance of the barycentric test below.
+      const left = col(Math.min(ax, bx, cx) - pad), top = row(Math.min(az, bz, cz) - pad);
+      const right = col(Math.max(ax, bx, cx) + pad), bottom = row(Math.max(az, bz, cz) + pad);
+      for (let j = top; j <= bottom; j++) {
+        for (let l = left; l <= right; l++) {
+          const k = l + 128 * j;
+          if (!cells.has(k)) { cells.set(k, []); }
+          cells.get(k).push(i);
+        }
+      }
+    }
+    grid = { col, row, cells };
+    floorCells.set(geometry, grid);
+  }
+  return grid.cells.get(grid.col(x) + 128 * grid.row(z));
+}
 // The highest triangle supplies its local height and its slope along both world axes.
 export function heightOn(geometry, x, z, slope, world) {
   const p = geometry.attributes.position; const idx = geometry.index.array; let best = null;
-  for (let i = 0; i < idx.length; i += 3) {
+  const triangles = trianglesAt(geometry, p, idx, x, z);
+  if (!triangles) { return null; }
+  for (const i of triangles) {
     const ax = p.getX(idx[i]); const bx = p.getX(idx[i + 1]); const cx = p.getX(idx[i + 2]);
     if ((ax < x && bx < x && cx < x) || (ax > x && bx > x && cx > x)) { continue; }
     const az = p.getZ(idx[i]); const bz = p.getZ(idx[i + 1]); const cz = p.getZ(idx[i + 2]); const d = (bz - cz) * (ax - cx) + (cx - bx) * (az - cz);
@@ -953,7 +989,8 @@ const MAP_SHARPER = "#ifdef USE_MAP\n\tdiffuseColor *= texture2D( map, vMapUv, -
    look(post, k) (the light meter, once a frame), hides(point, key) (behind the monument), guard(stage) (keeps the camera out
    of the place; → off), credits(container), removeSun and equirectIrradiance (as exported),
    stats(), dispose() }. */
-export function createTwinPlace({ twin, site, renderer = null, keep, bakeHidden = [], arrivals, air = (m) => m, stone = null, toneExposure = 1 }) {
+export function createTwinPlace({ twin, season, site, renderer = null, keep, bakeHidden = [],
+  arrivals, air = (m) => m, stone = null, toneExposure = 1 }) {
   const S = twin.site;
   const group = new THREE.Group();
   group.name = "twin";
@@ -969,6 +1006,7 @@ export function createTwinPlace({ twin, site, renderer = null, keep, bakeHidden 
   const base = new URL(`../__twin/${S.name}/`, window.location.href); // the pack lives beside the page, outside the versioned modules
   const loaded = { chunks: 0, failed: 0, bytes: 0, triangles: 0, trees: 0, columns: 0, statues: 0, facades: 0, lightmapped: 0, masked: 0, detailed: 0, blocks: 0, keyframes: 0 };
   const shadowCasters = [];
+  const stonework = surfaces(), paving = surfaces();
   const solids = []; // { root, layer }: what the camera's occupancy grid is made from (and the area map's plan)
   const lanes = new Set(); // the meshes of the ground farther out
   let pack = null;
@@ -978,7 +1016,7 @@ export function createTwinPlace({ twin, site, renderer = null, keep, bakeHidden 
   group.rotation.y = frame.yaw;
   const FRAME = { value: new THREE.Matrix4() }; // world to the frame's metres (set once the group has settled)
 
-  const now = () => (twin.at !== null ? twin.at : Date.now());
+  const now = () => twin.at ?? twin.edition?.christmasTime(S.zone) ?? Date.now();
   let sunAt = now();
   let sun = solarPosition(sunAt, S.lat, S.lon);
   let ex = readExposure(null, []); // the pack's own once it is in
@@ -1293,7 +1331,7 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
                 iblIrradiance = vec3( 0.0 );
               } else {
               #endif
-                #if defined( USE_ENVMAP ) && defined( STANDARD ) && defined( ENVMAP_TYPE_CUBE_UV )
+                #if defined( USE_ENVMAP ) && defined( STANDARD ) && defined( ENVMAP_TYPE_PMREM )
                   iblIrradiance += getIBLIrradiance( geometryNormal );
                 #endif
               #ifdef QM_LM
@@ -1390,6 +1428,17 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
   function under(point, slope) {
     if (slope) { slope.x = slope.z = 0; }
     if (!floored) { return undefined; }
+    if (grid && !local) {
+      site.worldToLocal(foot.copy(point));
+      const h = paving.top(foot.x, foot.z, Infinity, slope);
+      if (Number.isFinite(h)) {
+        if (slope) {
+          foot.set(slope.x, 0, slope.z).applyQuaternion(site.quaternion);
+          slope.x = foot.x; slope.z = foot.z;
+        }
+        return h;
+      }
+    }
     for (const o of floors) {
       if (!o.geometry.boundingBox) { o.geometry.computeBoundingBox(); }
       const b = o.geometry.boundingBox; foot.copy(point).applyMatrix4(toMesh.copy(o.matrixWorld).invert());
@@ -1503,18 +1552,25 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
   const chunksOf = (list) => Promise.all(list.map((c) => loadChunk(c).then((root) => ({ c, root })).catch((e) => { loaded.failed += 1; warn("twin: chunk", c.file, e.message); return null; }))).then((all) => all.filter(Boolean));
   // the square's own things, where the pack has them (a balustrade, lamps, benches: real-twin-things.js), once the place round
   // them stands; lit as the monument is, and casting in the near still map
-  let things = null;
+  let things = null, parking = null;
   async function furnish() {
     if (!pack.things) { return; }
     const checked = (path) => fetchChecked(new URL(path, base).href, pack.sums.get(path));
+    const doc = JSON.parse(new TextDecoder().decode(await checked(pack.things)));
+    season?.fixtures(doc);
+    parking = bicycleParking(doc, frame, group.position.y);
+    if (doc.embedded) { return; }
     const { buildThings } = await import("./real-twin-things.js");
     const made = await buildThings({
-      THREE, doc: JSON.parse(new TextDecoder().decode(await checked(pack.things))), work: arrivals.work, seed: 7,
+      THREE, doc, work: arrivals.work, seed: 7,
       load: async (path) => (await bytesImages(new GLTFLoader(), inBlocks).parseAsync(await checked(path), new URL("./", new URL(path, base)).href)).scene,
       lit: (material, geometry) => litMaterial(material, { role: "thing" }, geometry),
     });
     things = made; made.setHour(hour());
-    made.casts.forEach((mesh) => { casts.push({ mesh, wide: false }); });
+    for (const mesh of made.casts) {
+      solids.push({ root: mesh, layer: "fixture" });
+      casts.push({ mesh, wide: false });
+    }
     made.group.visible = false; group.add(made.group); made.group.updateMatrixWorld(true);
     await arrivals.bring(made.group, 0); await arrivals.work(() => castStill(plants), 0);
   }
@@ -1592,7 +1648,8 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
     const l = LUMA[0] * tint[0] + LUMA[1] * tint[1] + LUMA[2] * tint[2];
     LM_TINT.value.setRGB(tint[0] / l, tint[1] / l, tint[2] / l);
     PHOTO.uQmBounce.value.copy(LM_TINT.value).multiplyScalar(p.groundAlbedo * lit.card); // the plaza's bounce now
-    LAMP.value = night() * ((0.18 * lit.card) / Math.PI) * 24;
+    const lampsOn = season ? 1 - smooth(-1, 7, sun.elevation) : night();
+    LAMP.value = lampsOn * ((0.18 * lit.card) / Math.PI) * (season ? 52 : 24);
     STONE.value = 0.36 + 0.64 * smooth(-4, 7, sun.elevation);
     if (things) { things.setHour(hour()); }
     { const low = 1 - smooth(14, 34, sun.elevation); const k = eveningShare(sun.elevation); FILL.value.setRGB(1 + k * (0.50 + 0.45 * low), 1 + k * (0.46 + 0.26 * low), 1 + k * (0.40 + 0.02 * low)); }
@@ -1624,10 +1681,14 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
     if (!meter) { meter = createMeter({ renderer, post }); }
     meter.look({ anchor: meterAnchor(lit.card), share: smooth(-6, 0, sun.elevation), k });
     tick += 1;
+    countFrame?.();
   }
   // once a frame
   function live(dt, reduced) { if (things) { things.update(dt, reduced); } }
-  function light() { return { azimuth: sun.azimuth, elevation: sun.elevation, night: night(), ...lit }; }
+  function light() {
+    return { azimuth: sun.azimuth, elevation: sun.elevation, night: night(),
+      lamp: LAMP.value, ...lit };
+  }
   relight();
   function sunSite(out) { const v = frame.sunSite(sun.azimuth, sun.elevation); return out.set(v[0], v[1], v[2]).normalize(); }
   // Reuse the clock's lighting update for a new preset, without rebuilding the scene.
@@ -1701,9 +1762,15 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
       : makeGrid(ax - 450, ax + 450, az - 450, az + 450, 4);
     group.updateMatrixWorld(true);
     const box = local ? null : floorBox();
+    // The orbit can reach the far side of an awning beyond the paving.
+    const margin = STREET_VIEW;
     const walk = local ? g : makeGrid(box[0], box[2], box[1], box[3], 0.25);
     const plan = local ? null : makeGrid(ax - 450, ax + 450, az - 450, az + 450, 0.5);
     const both = local ? [g] : [g, walk], wide = local ? [] : [g];
+    const base = new THREE.Box3();
+    for (const o of floors) { base.expandByObject(o); }
+    base.applyMatrix4(new THREE.Matrix4().copy(site.matrixWorld).invert());
+    const u = new THREE.Vector3(), v = new THREE.Vector3(), w = new THREE.Vector3();
     const inv = new THREE.Matrix4().copy(group.matrixWorld).invert();
     const m = new THREE.Matrix4();
     const a = new THREE.Vector3(); const b = new THREE.Vector3(); const c = new THREE.Vector3();
@@ -1718,16 +1785,35 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
           for (let i = from; i + 2 < Math.min(n, from + GRID_SLICE * 3); i += 3) {
             const i0 = idx ? idx.getX(i) : i; const i1 = idx ? idx.getX(i + 1) : i + 1; const i2 = idx ? idx.getX(i + 2) : i + 2;
             a.fromBufferAttribute(pos, i0).applyMatrix4(m); b.fromBufferAttribute(pos, i1).applyMatrix4(m); c.fromBufferAttribute(pos, i2).applyMatrix4(m);
+            // The map and camera face north. Movement uses site metres, including the anchor.
+            if (layer) {
+              u.copy(a).applyMatrix4(group.matrix);
+              v.copy(b).applyMatrix4(group.matrix);
+              w.copy(c).applyMatrix4(group.matrix);
+              if (layer === "floor") {
+                if (!local) { paving.add(u, v, w); }
+                // A high riser in the ground mesh has a side as well as a tread.
+                if (Math.max(u.y, v.y, w.y) - Math.min(u.y, v.y, w.y) > STEP &&
+                    steep(u, v, w)) { stonework.add(u, v, w); }
+              } else if (Math.max(u.y, v.y, w.y) > base.min.y &&
+                  Math.min(u.y, v.y, w.y) < base.max.y + HEAD + STREET_VIEW &&
+                  (!box || (Math.max(a.x, b.x, c.x) >= box[0] - margin &&
+                    Math.min(a.x, b.x, c.x) <= box[2] + margin &&
+                    Math.max(a.z, b.z, c.z) >= box[1] - margin &&
+                    Math.min(a.z, b.z, c.z) <= box[3] + margin))) {
+                stonework.add(u, v, w);
+              }
+            }
+            if (layer === "fixture") { continue; }
             if (plan) { gridDrape(plan, layer === "floor" || lanes.has(o) ? "floor" : "top", a, b, c); }
             if (!layer) { continue; }
-            if (layer === "top") { markSolid(walk, a, b, c); }
+            if (local && layer === "top") { markSolid(g, a, b, c); }
             for (const to of layer === "floor" ? both : wide) { gridAdd(to, layer, a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z); }
           }
         }, 0);
       }
     }
     // The eye sees crowns. Feet and wheels meet the individual trunks in the district.
-    const paving = grown.length && walk === g ? g.top.slice() : null;
     for (const t of grown) {
       const r = t.radius; const x = t.e; const z = -t.n; const y = t.y + t.height;
       gridAdd(g, "top", x - r, y, z - r, x + r, y, z + r, x - r, y, z + r);
@@ -1745,7 +1831,9 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
       if (square) { await arrivals.work(() => markSquare(plan, cells, square.image, pack.detail.box), 0); }
       city = { x0: plan.x0, z0: plan.z0, cell: plan.cell, nx: plan.nx, nz: plan.nz, kinds: cells, limits: box };
     }
-    street = paving ? { ...walk, top: paving } : walk;
+    // Water and painted edges still bound the street. Roof heights belong to the camera.
+    street = { ...walk, top: null };
+    season?.plant({ camera: g, plan: city, group, grown, paving, stonework });
     guardStats.cells = g.top.reduce((k, v) => k + (v > -Infinity ? 1 : 0), 0);
     return g;
   }
@@ -1756,30 +1844,34 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
     const reach = (p) => S.radius - Math.max(Math.abs(p.x), Math.abs(p.z));
     const start = S.radius - Math.max(Math.abs(pack.anchor.e), Math.abs(pack.anchor.n));
     const ratio = Math.max(0.5, reach(point)) / start;
-    // From above, include the vertical distance to the square.
-    fog.near = (S.haze.near * 0.62 * ratio + overhead * Math.abs(point.y)) * scale;
-    fog.far = (S.haze.far * ratio + overhead * Math.abs(point.y)) * scale;
+    // The field can end behind the eye. Leave the street and the rider clear.
+    const rise = overhead * Math.abs(point.y);
+    fog.near = (Math.max(12, S.haze.near * 0.62 * ratio) + rise) * scale;
+    fog.far = (Math.max(30, S.haze.far * ratio) + rise) * scale;
   }
-  function clear(x, z, radius) {
+  function clear(x, z, radius, boundsOnly = false) {
     if (!grid) { return false; }
     // The walkers use the world's axes in metres, before the site's yaw.
     // Use the same world-to-pack transform as the ground lightmap.
     point.set(x, 0, z).applyMatrix4(site.parent.matrixWorld).applyMatrix4(FRAME.value);
-    return clearGround(street, point.x, point.z, radius);
+    if (!clearGround(street, point.x, point.z, radius)) { return false; }
+    if (boundsOnly) { return true; }
+    point.applyMatrix4(group.matrix);
+    const y = local ? 0 : paving.top(point.x, point.z);
+    return !stonework.hits(point.x, point.z, y, radius) && !stonework.inside(point.x, point.z, y);
   }
   const walkable = local ? Promise.all([ready, trees]).then(async () => {
     if (!failed) { grid = await buildGrid(); }
   }).catch(incomplete) : null;
   let viewer = null; // the camera, once the place has one to guard
-  function guard(stage) {
+  function guard(stage, streetView) {
     const { camera, controls } = stage;
     viewer = camera;
     const off = { done: false };
     const tv = new THREE.Vector3(); const cv = new THREE.Vector3();
     let distance = Infinity;
     const check = () => {
-      if (!grid || off.done) { return; }
-      group.updateMatrixWorld(true);
+      if (!grid || off.done || streetView()) { return; }
       tv.copy(controls.target); group.worldToLocal(tv);
       cv.copy(camera.position); group.worldToLocal(cv);
       const outward = controls.enabled && cv.distanceTo(tv) > distance + 1e-4;
@@ -1806,7 +1898,7 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
     try { time = new Intl.DateTimeFormat(getLang() === "zh" ? "zh-Hans" : "en-GB", { timeZone: S.zone, dateStyle: "medium", timeStyle: "short" }).format(new Date(sunAt)); } catch (e) { time = new Date(sunAt).toISOString(); }
     timeLine.textContent = say("twin.sun", { place: S.place, time, elevation: sun.elevation.toFixed(1), azimuth: sun.azimuth.toFixed(0) });
   }
-  let statsBox = null; let statsRaf = 0;
+  let statsBox = null; let countFrame = null;
   function credits(container) {
     if (panel || !container || typeof document === "undefined") { return null; }
     panel = document.createElement("details");
@@ -1867,20 +1959,39 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
     Object.assign(statsBox.style, { position: "absolute", left: "12px", top: "64px", zIndex: "5", padding: "3px 8px", borderRadius: "6px", background: "rgba(16, 14, 12, 0.62)", color: "rgba(255, 246, 232, 0.92)", font: "12px/1.4 ui-monospace, monospace", pointerEvents: "none" });
     container.append(statsBox);
     let frames = 0; let t0 = performance.now();
-    const tick = (t) => {
+    countFrame = () => {
       frames += 1;
-      if (t - t0 >= 500) {
+      const t = performance.now();
+      if (t - t0 < 500) { return; }
+      const fps = (frames * 1000 / (t - t0)).toFixed(1);
+      frames = 0; t0 = t;
+      queueMicrotask(() => {
+        if (!statsBox) { return; }
         const info = renderer.info.render;
-        statsBox.textContent = say("twin.stats", { fps: ((frames * 1000) / (t - t0)).toFixed(1), calls: String(info.calls), triangles: (info.triangles / 1e6).toFixed(2) });
-        frames = 0; t0 = t;
-      }
-      statsRaf = requestAnimationFrame(tick);
+        statsBox.textContent = say("twin.stats", {
+          fps, calls: String(info.calls), triangles: (info.triangles / 1e6).toFixed(2),
+        });
+      });
     };
-    statsRaf = requestAnimationFrame(tick);
   }
 
   return {
+    stonework,
+    pavement(x, z, grade) {
+      if (local) {
+        if (grade) { grade.x = grade.z = 0; }
+        return 0;
+      }
+      return paving.top(x, z, Infinity, grade);
+    },
+    season, air,
     get gridReady() { return Boolean(grid); },
+    // Street furniture samples the walk grid in map metres, including its last cell.
+    streetLevel(x, z) {
+      const height = gridAt(street, "floor", x, z);
+      return Number.isFinite(height) ? height + group.position.y : 0;
+    },
+    get parking() { return parking; },
     // what the area map draws: the cells and the grown trees, and where their frame lies in the site
     get ground() { return grid && { grid: city || grid, limits: city?.limits, grown, x: group.position.x, z: group.position.z, turn: group.rotation.y }; },
     refreshTrees,
@@ -1907,7 +2018,7 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
       if (stopCredit) { stopCredit(); }
       credit?.remove();
       if (panel) { panel.remove(); panel = null; }
-      if (statsBox) { cancelAnimationFrame(statsRaf); statsBox.remove(); statsBox = null; }
+      if (statsBox) { countFrame = null; statsBox.remove(); statsBox = null; }
     },
   };
 }

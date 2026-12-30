@@ -10,7 +10,7 @@
   :root { color-scheme: light dark; background: #f4f1e8; color: #1d2427; }
   body { margin: 0; min-height: 100svh; display: grid; place-items: center; font: 16px/1.55 system-ui, sans-serif; }
   main { padding: 32px; max-width: 22rem; }
-  strong { color: #1f4e5f; font-size: 18px; letter-spacing: -.03em; }
+  strong { display: flex; align-items: center; gap: 5px; color: #1f4e5f; font-size: 18px; letter-spacing: -.03em; }
   h1 { margin: 18px 0 8px; font-size: 26px; line-height: 1.25; letter-spacing: -.03em; }
   p { margin: 0; color: #5d6b70; }
   @media (prefers-color-scheme: dark) {
@@ -19,7 +19,10 @@
     p { color: #93a2a7; }
   }
 </style>
-<main role="status"><strong>QuoteMem</strong><h1></h1><p></p></main>
+<main role="status">
+  <strong><img width="28" height="28" alt="" src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAzMiAzMiI+CiAgPHRpdGxlPlF1b3RlTWVtPC90aXRsZT4KICA8c3R5bGU+QG1lZGlhIChwcmVmZXJzLWNvbG9yLXNjaGVtZTogZGFyaykgeyBnIHsgZmlsbDogI2Y0ZjFlOCB9IHN2ZyA+IHBhdGggeyBmaWxsOiAjZjJiNDQ3IH0gfTwvc3R5bGU+CiAgPGcgZmlsbD0iIzE4NGE1OSI+CiAgICA8cGF0aCBkPSJNNCAyMVY3UTQgNCA3IDRIMTlMMTcgNy4yNUg5UTggNy4yNSA4IDguMjVWMTcuNVE4IDIwIDQgMjFaIi8+CiAgICA8cGF0aCB0cmFuc2Zvcm09InJvdGF0ZSgxODAgMTYgMTYpIiBkPSJNNCAyMVY3UTQgNCA3IDRIMTlMMTcgNy4yNUg5UTggNy4yNSA4IDguMjVWMTcuNVE4IDIwIDQgMjFaIi8+CiAgPC9nPgogIDxwYXRoIGZpbGw9IiNjNDdhMGMiIGQ9Ik0xMC41IDE2UTEwLjUgMTQgMTIuNSAxNEgyMS41VjE2UTIxLjUgMTggMTkuNSAxOEgxMC41WiIvPgo8L3N2Zz4K">QuoteMem</strong>
+  <h1></h1><p></p>
+</main>
 <script nonce="__NONCE__">
 (async function () {
   addEventListener("hashchange", () => {

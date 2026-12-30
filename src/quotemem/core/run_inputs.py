@@ -755,6 +755,29 @@ class MemoryRetireRunInputV1(RunInputBaseV1):
         return self
 
 
+class FinishedSetV1(StrictModel):
+    """The content binding of a finished edition. No provider or transcript is a run input."""
+
+    op: Literal["load_records"]
+    request_id: ExternalId
+    edition: Integrity
+
+
+class FinishedSetRunInputV1(RunInputBaseV1):
+    """One admitted load of records into an empty scope."""
+
+    run_kind: Literal["entity_update"]
+    source: Literal["finished"]
+    business_key: EntityUpdateKeyV1
+    request: FinishedSetV1
+
+    @model_validator(mode="after")
+    def validate_request(self) -> Self:
+        if self.request.request_id != self.business_key.request_id:
+            raise ValueError("The edition differs from the admitted request")
+        return self
+
+
 class RemoveKeptV1(StrictModel):
     """Remove for good the privacy data one user's rows still hold (``store.value_removal``).
 
@@ -851,6 +874,7 @@ RUN_INPUT_MODELS: dict[str, type[StrictModel]] = {
     "evaluate:source_labels:single": SourceLabelsRunInputV1,
     "entity_update:sdk": EntityUpdateSdkRunInputV1,
     "entity_update:retire": MemoryRetireRunInputV1,
+    "entity_update:finished": FinishedSetRunInputV1,
     "entity_update:remove_kept": RemoveKeptRunInputV1,
     "publish:commit": PublishCommitRunInputV1,
     "evaluate:judgment:single": JudgmentRunInputV1,

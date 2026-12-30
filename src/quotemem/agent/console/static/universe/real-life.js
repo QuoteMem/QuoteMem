@@ -57,19 +57,20 @@ const discs = (car, r) => [-1.453, 0, 1.453].map(a =>
 // straight stretches with tangent arcs. Adjacent blocks run in opposite lanes.
 export function lane(corners, radius = 4.25) {
   let length = 0;
+  const n = corners.length;
   const runs = corners.map(([x, z], i) => {
-    const [u, v] = corners[(i + 1) % 4];
+    const [u, v] = corners[(i + 1) % n];
     const angle = Math.atan2(v - z, u - x);
     return { x, z, angle, cos: Math.cos(angle), sin: Math.sin(angle), span: far(u - x, v - z) };
   });
   runs.forEach((r, i) => {
     r.start = length;
-    const turn = wrap(r.angle - runs[(i + 1) % 4].angle, 2 * Math.PI);
+    const turn = wrap(r.angle - runs[(i + 1) % n].angle, 2 * Math.PI);
     length += r.span + radius * turn;
   });
   function at(s) {
     const t = wrap(s, length);
-    let i = 3;
+    let i = n - 1;
     while (i > 0 && runs[i].start > t) { i--; }
     const r = runs[i], d = t - r.start;
     const a = r.angle - Math.max(0, d - r.span) / radius;
@@ -81,18 +82,19 @@ export function lane(corners, radius = 4.25) {
   // is, negative on it. The nose and the tail swing out where the lane turns.
   function beside(x, z, out) {
     let best = Infinity, corner = Infinity, side = 0;
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < n; i++) {
       const r = runs[i], c = r.cos, s = r.sin, dx = x - r.x, dz = z - r.z;
       const k = dx * c + dz * s, gone = Math.max(0, Math.min(r.span, k));
       const d = far(dx - gone * c, dz - gone * s);
       corner = Math.min(corner, far(dx, dz));
+      if (n === 2 && k > 0 && k < r.span && dz * c - dx * s < 0) { continue; }
       if (d >= best) { continue; }
       best = d;
       if (k > 0 && k < r.span) {
         side = dz * c - dx * s;
         out.s = r.start + k;
       } else {
-        const j = k > 0 ? i : (i + 3) % 4, last = runs[j], end = runs[(j + 1) % 4];
+        const j = k > 0 ? i : (i + n - 1) % n, last = runs[j], end = runs[(j + 1) % n];
         side = d;
         const turned = wrap(last.angle - Math.atan2(end.x - x, z - end.z), 2 * Math.PI);
         out.s = last.start + last.span + radius * (turned > 5 ? 0 : turned);
@@ -100,65 +102,111 @@ export function lane(corners, radius = 4.25) {
     }
     out.off = Math.max(radius - WIDE - side, Math.min(side - radius - WIDE, corner - far(radius + WIDE, LONG)));
   }
-  const x = corners.reduce((sum, p) => sum + p[0], 0) / 4, z = corners.reduce((sum, p) => sum + p[1], 0) / 4;
+  const x = corners.reduce((sum, p) => sum + p[0], 0) / n;
+  const z = corners.reduce((sum, p) => sum + p[1], 0) / n;
   const wide = Math.max(...corners.map(p => Math.hypot(p[0] - x, p[1] - z))) + radius + LONG;
   return { at, length, beside, x, z, wide };
 }
 
-export function streetLife({ streets, parkX, parkZ, quayZ, clear, inRange, spots, tips = ["coffee", "clock", "library", "car"] }) {
+export function streetLife({ streets = [], parkX, parkZ, quayZ, clear, inRange, strikes, spots,
+  survey, ground, home = { x: 0, z: 0 }, people = [], crossings = survey?.crossings ?? [],
+  tips = ["coffee", "clock", "library", "car"] }) {
   let seed = 501;
   const random = () => (seed = Math.imul(1664525, seed) + 1013904223 >>> 0) / 4294967296;
-  const cars = [], walkers = [], visible = [], lanes = [];
+  const cars = [], walkers = [], visible = [], lanes = [], spot = { s: 0, off: 0 };
   const displaced = new Set(), parked = new WeakMap();
   const addWalk = (x, z, yaw, path = null, s = 0) => {
-    if (!clear(x, z, 0.34)) { return; }
-    walkers.push({ x, z, yaw, path, s, sign: random() > 0.5 ? 1 : -1,
+    const point = { x, z };
+    if (!clear(x, z, 0.4) || gap(point, home) < 3 || onRoad(x, z, 0.95) ||
+        people.some(p => gap(p, point) < 1.2) || walkers.some(p => gap(p, point) < 3.2)) { return; }
+    walkers.push({ x, z, yaw, path, s, origin: point, sign: random() > 0.5 ? 1 : -1,
       speed: 1.05 + random() * 0.55, distance: 0, wait: 0, turn: random() * 6 + 2,
       kind: "visitor", material: WALKER, tip: tips[walkers.length % tips.length],
       w: 0.22, d: 0.22, moving: false, r: BODY, vx: 0, vz: 0 });
   };
-  for (const { corners } of streets) {
-    if (!corners.every(([x, z]) => inRange(x, z, -3))) { continue; }
-    const path = lane(corners);
+  const blocks = streets.filter(({ corners }) => corners.every(([x, z]) => inRange(x, z, -3)));
+  for (const path of survey?.routes ?? blocks.map(b => lane(b.corners))) {
     lanes.push(path);
     path.cars = [];
-    const count = random() > 0.45 ? 3 : 2;
+    const count = Math.max(2, Math.floor(path.length / 60 + random()));
     const phase = random(), first = cars.length;
     for (let i = 0; i < count; i++) {
       const s = path.length * (i + phase) / count;
       const cruise = 5.8 + random() * 2.2;
-      cars.push({ ...path.at(s), s, path, next: first + (i + 1) % count, cruise, speed: cruise, w: LONG, d: WIDE,
-        held: false, waited: 0, yields: NOBODY });
+      const p = path.at(s);
+      if (ground) { p.y = ground(p.x, p.z); }
+      cars.push({ ...p, kind: "car", s, path, next: first + (i + 1) % count, cruise, speed: cruise,
+        w: LONG, d: WIDE, held: false, waited: 0, yields: NOBODY });
       path.cars.push(cars[cars.length - 1]);
     }
-    // A circuit 1.1 m inside the pavement, with rounded corners.
-    const inner = corners.map(([x, z], i) => {
-      const [u, v] = corners[(i + 2) % 4];
-      return [x + Math.sign(u - x) * 1.95, z + Math.sign(v - z) * 1.95];
-    });
-    const walk = lane(inner, 0.85);
-    for (let i = 0; i < 6; i++) {
-      const s = walk.length * (i + random()) / 6;
-      const p = walk.at(s);
-      addWalk(p.x, p.z, p.yaw + halfPi, walk, s);
+  }
+  // A stopped car keeps its body when a passer-by takes the wheel.
+  function release(car) {
+    const line = car.path.cars;
+    line.splice(line.indexOf(car), 1);
+    cars.splice(cars.indexOf(car), 1);
+    car.path = null;
+    for (const lane of lanes) {
+      lane.cars.forEach((o, i, row) => { o.next = cars.indexOf(row[(i + 1) % row.length]); });
     }
   }
-  if (spots) {
-    for (const p of spots) { addWalk(p.x, p.z, p.yaw); }
-  } else {
-    // Less formal paths in the park, beside the hedges and on the promenade.
-    for (let i = 0; i < 22; i++) {
-      const t = (i + 0.5) * Math.PI / 11;
-      const r = (i % 2 ? 0.64 : 0.9) * (-quayZ - 4);
-      addWalk(Math.sin(t) * r, Math.cos(t) * r, t + halfPi);
-    }
-    for (let i = 0; i < 12; i++) {
-      for (const side of [-1, 1]) {
-        addWalk(side * (parkX - 3.4 - random() * 4), quayZ + 10 + (parkZ - quayZ - 12) * i / 12, i % 2 ? 0 : Math.PI);
+  const roads = new Map();
+  const tile = (x, z) => Math.floor(x / 8) + Math.floor(z / 8) * 65536;
+  for (const path of lanes) {
+    for (let d = 0; d < path.length; d += 4) {
+      const p = path.at(d), k = tile(p.x, p.z);
+      for (let i = k - 65536; i <= k + 65536; i += 65536) {
+        for (let j = i - 1; j <= i + 1; j++) {
+          if (!roads.has(j)) { roads.set(j, []); }
+          const list = roads.get(j);
+          if (list.at(-1) !== path) { list.push(path); }
+        }
       }
     }
-    for (let x = -parkX - 160; x < parkX + 160; x += 9 + 5 * random()) {
-      addWalk(x, quayZ + 1 + 4 * random(), random() < 0.5 ? halfPi : -halfPi);
+  }
+  // One person per patch of paving. A narrow pavement is measured along its kerb.
+  const area = 210;
+  if (survey) {
+    const stride = Math.round(area / survey.area);
+    for (let i = 0; i < survey.ground.length; i += stride) {
+      const end = Math.min(i + stride, survey.ground.length);
+      const count = walkers.length;
+      for (let n = 0; n < 6 && count === walkers.length; n++) {
+        const p = survey.ground[i + Math.floor(random() * (end - i))];
+        addWalk(p.x, p.z, random() * Math.PI * 2);
+      }
+    }
+  } else {
+    for (const { corners } of blocks) {
+      const inner = corners.map(([x, z], i) => {
+        const [u, v] = corners[(i + 2) % 4];
+        return [x + Math.sign(u - x) * 1.95, z + Math.sign(v - z) * 1.95];
+      });
+      const walk = lane(inner, 0.85);
+      const count = Math.ceil(walk.length * 8 / area);
+      for (let i = 0; i < count; i++) {
+        const s = walk.length * (i + random()) / count;
+        const p = walk.at(s);
+        addWalk(p.x, p.z, p.yaw + halfPi, walk, s);
+      }
+    }
+    if (spots) {
+      for (const p of spots) { addWalk(p.x, p.z, p.yaw); }
+    } else {
+      const width = Math.sqrt(area);
+      for (let z = quayZ; z < parkZ; z += width) {
+        for (let x = -parkX; x < parkX; x += width) {
+          const count = walkers.length;
+          for (let n = 0; n < 4 && count === walkers.length; n++) {
+            addWalk(x + random() * width, z + random() * width, random() * 2 * Math.PI);
+          }
+        }
+      }
+      for (const side of [-1, 1]) {
+        for (let x = 5; x < parkX + 165; x += area / 16) {
+          addWalk(x * side, quayZ + 1 + random() * 4, halfPi * side);
+        }
+      }
     }
   }
 
@@ -201,25 +249,33 @@ export function streetLife({ streets, parkX, parkZ, quayZ, clear, inRange, spots
       const goes = !waits || waits.go || waits.on;
       bodies.push({ x: o.x, z: o.z, vx: goes && o.vx || 0, vz: goes && o.vz || 0, r: o.r ?? BODY });
     }
-    for (const o of visible) {
-      if (o.shown) { bodies.push(o); }
+    for (const o of walkers) {
+      if (showPeople && (o.cross || o.motion || o.roaming)) { bodies.push(o); }
     }
     if (displaced.size) {
       for (const car of displaced) {
         let outline = parked.get(car);
         if (!outline || outline.x !== car.x || outline.z !== car.z || outline.yaw !== car.yaw) {
-          const circles = discs(car, 0).map(d => ({ ...d, car, vx: 0, vz: 0 }));
+          const cover = car.kind === "bike" ? [{ x: car.x, z: car.z, r: car.w }] : discs(car, 0);
+          const circles = cover.map(d => ({ ...d, car, vx: 0, vz: 0 }));
           outline = { x: car.x, z: car.z, yaw: car.yaw, circles };
           parked.set(car, outline);
         }
         bodies.push(...outline.circles);
       }
     }
+    // Reserve the swept door and the rider's foothold for the whole transfer.
+    if (player.passage) {
+      const { sector, spot } = player.passage;
+      for (const q of sector) { bodies.push({ ...q, r: 0.27, vx: 0, vz: 0 }); }
+      bodies.push({ ...spot, r: BODY, vx: 0, vz: 0 });
+    }
     if (driving && driven?.yaw !== undefined) {
       const vx = Math.cos(driven.yaw) * (driven.speed || 0), vz = -Math.sin(driven.yaw) * (driven.speed || 0);
       for (const o of discs(driven, 0)) { bodies.push({ ...o, vx, vz }); }
     } else if (showPeople && !player.riding) {
-      bodies.push({ x: player.x, z: player.z, vx: player.vx || 0, vz: player.vz || 0, r: BODY });
+      bodies.push({ x: player.x, z: player.z, vx: player.vx || 0, vz: player.vz || 0,
+        r: player.r ?? BODY + (player.reach || 0) });
     }
   }
   function traffic(dt, player, driving, showPeople, rejoin) {
@@ -230,14 +286,21 @@ export function streetLife({ streets, parkX, parkZ, quayZ, clear, inRange, spots
       if (car.returning) { rejoin(car, dt); continue; }
       const close = showPeople && car !== player.riding && gap(car, player) < 90;
       const ahead = car.path.at(car.s + 3.1 + car.speed * 0.38);
+      const leader = cars[car.next];
+      const headway = leader === car ? car.path.length : wrap(leader.s - car.s, car.path.length);
       const slow = !clear(ahead.x, ahead.z, 1.03, true) ||
         (close && gap(ahead, player) < (driving ? 4.1 : 2.25)) ||
-        wrap(cars[car.next].s - car.s, car.path.length) < 6.5 + car.speed * 0.5;
+        headway < 6.5 + car.speed * 0.5;
       let speed = Math.max(0, Math.min(car.cruise, car.speed + dt * (slow ? -11 : 2.4)));
       const most = car.speed * car.speed / 10 + 2 * dt * car.speed + 1;
       let top = Infinity;
+      if (survey) {
+        const bend = car.path.at(car.s + 4);
+        if (Math.cos(bend.yaw - car.yaw) < 0.99) { top = 3.5; }
+        top = Math.min(top, Math.sqrt(6 * Math.max(0, headway - 6) + leader.speed ** 2));
+      }
       const free = room(car, most, SPARE, true);
-      if (free < most) { top = Math.sqrt(10 * Math.max(0, free - AHEAD + SPARE)); }
+      if (free < most) { top = Math.min(top, Math.sqrt(10 * Math.max(0, free - AHEAD + SPARE))); }
       // Whoever has waited long enough is let across.
       let yields = NOBODY;
       for (const o of askers.values()) {
@@ -265,7 +328,9 @@ export function streetLife({ streets, parkX, parkZ, quayZ, clear, inRange, spots
       if (!speed) { continue; }
       const s = car.s + step;
       const p = car.path.at(s);
-      if (close && gap(p, player) < (driving ? 4.6 : 2.95) && gap(p, player) < gap(car, player)) {
+      if (ground) { p.y = ground(p.x, p.z); }
+      if (strikes?.(car, p.x, p.z, p.yaw, p.y) ||
+          (close && gap(p, player) < (driving ? 4.6 : 2.95) && gap(p, player) < gap(car, player))) {
         car.speed = 0;
         car.held = true;
         continue;
@@ -299,7 +364,6 @@ export function streetLife({ streets, parkX, parkZ, quayZ, clear, inRange, spots
     }
     return most;
   }
-  const spot = { s: 0, off: 0 };
   function crossing(who, way, { speed = 1.2, v = speed, r = BODY, driven = null } = {}) {
     if (!cars.length && !driven) { return FREE; }
     const at = typeof way === "function" ? way : follow(way);
@@ -361,6 +425,8 @@ export function streetLife({ streets, parkX, parkZ, quayZ, clear, inRange, spots
     let state = askers.get(who);
     if (!state) { state = { since: 0, asked: clock, go: false, on: false, claims: [], look: 0, aside: null }; askers.set(who, state); }
     state.asked = clock;
+    // A car already astride the crossing can hold someone before the gap test does.
+    if (answer[1] === "traffic" && answer[0] < 0.5) { state.since ||= clock || 1e-6; }
     const claims = state.claims;
     state.claims = [];
     const lag = speed > v ? (speed - v) ** 2 / (2.6 * speed) : 0; // setting off takes a moment
@@ -413,6 +479,9 @@ export function streetLife({ streets, parkX, parkZ, quayZ, clear, inRange, spots
       // leans: the crossing relies on a car that gives way
       let leans = false, next = null, d = Infinity;
       for (const car of lane.cars) {
+        // A displaced car blocks its actual footprint, checked by cross().
+        // Its planned merge point is not the position of an approaching car.
+        if (car.motion || car.returning) { continue; }
         const past = wrap(car.s - first, length), stands = car.speed < STILL && car.held;
         if (stands && past < long + 1) {
           const m = across(at, on ? 0 : hold, end, car, r);
@@ -452,18 +521,59 @@ export function streetLife({ streets, parkX, parkZ, quayZ, clear, inRange, spots
     return [hold, "traffic", null];
   }
   function onRoad(x, z, r = BODY) {
-    return lanes.some(lane => {
-      if (Math.hypot(x - lane.x, z - lane.z) > lane.wide + r) { return false; }
+    const near = r <= 3 ? roads.get(tile(x, z)) ?? NOBODY : lanes;
+    return near.some(lane => {
+      if ((x - lane.x) ** 2 + (z - lane.z) ** 2 > (lane.wide + r) ** 2) { return false; }
       lane.beside(x, z, spot);
       return spot.off < r;
     });
   }
-  function stroll(dt, player, driving, people, talking) {
+  // The unparked ends of a kerb, or the two ends of a painted zebra crossing.
+  function atKerb(x, z) {
+    return (!survey?.pavement || survey.pavement(x, z)) && !onRoad(x, z, BODY + KERB);
+  }
+  const ways = [];
+  for (const [[x, z], [u, v]] of crossings) {
+    const a = { x, z }, b = { x: u, z: v };
+    if (!clear(x, z, BODY) || !clear(u, v, BODY) || !atKerb(x, z) || !atKerb(u, v)) { continue; }
+    const steps = Math.ceil(gap(a, b) / 0.5);
+    let road = false;
+    for (let i = 1; i < steps; i++) {
+      const px = x + (u - x) * i / steps, pz = z + (v - z) * i / steps;
+      if (!clear(px, pz, BODY)) { road = false; break; }
+      if (onRoad(px, pz)) { road = true; }
+    }
+    if (road) { ways.push({ a, b }, { a: b, b: a }); }
+  }
+  // Index both those ahead in this step and those yet to move.
+  const neighbours = new Map();
+  const cell = (x, z) => Math.floor(x / 6) + 65536 * Math.floor(z / 6);
+  function crowded(o, p) {
+    // Two metres cover a fallen body plus one full step across a cell edge.
+    const left = Math.floor((p.x - 2) / 6), right = Math.floor((p.x + 2) / 6);
+    const bottom = Math.floor((p.z + 2) / 6);
+    for (let i = Math.floor((p.z - 2) / 6); i <= bottom; i++) {
+      for (let j = i * 65536 + left; j <= i * 65536 + right; j++) {
+        for (let v = neighbours.get(j); v; v = v.link) {
+          if (v !== o && gap(p, v) < BODY + v.r + 0.1 && gap(p, v) < gap(o, v)) { return true; }
+        }
+      }
+    }
+    return false;
+  }
+  function stroll(dt, player, driving, people, talking, things) {
+    neighbours.clear();
+    for (const o of walkers) {
+      const k = cell(o.x, o.z);
+      o.link = neighbours.get(k);
+      neighbours.set(k, o);
+    }
     visible.length = 0;
     for (const o of walkers) {
       const dist = gap(player, o);
-      if (dist > 52 && o !== talking && !o.motion) { continue; }
-      visible.push(o);
+      o.far = dist;
+      if (dist < 52 || o === talking || o.motion) { visible.push(o); }
+      if (!dt) { continue; }
       o.moving = false;
       if (o.motion) { continue; }
       if (o === talking) {
@@ -471,43 +581,84 @@ export function streetLife({ streets, parkX, parkZ, quayZ, clear, inRange, spots
         continue;
       }
       o.wait -= dt;
-      if (o.wait > 0 || !dt) { continue; }
+      if (o.wait > 0) { continue; }
       o.turn -= dt;
-      if (o.turn <= 0) {
+      if (o.turn <= 0 && !o.cross) {
         o.turn = 3 + random() * 7;
-        if (!o.path) { o.yaw += random() * 1.6 - 0.8; }
+        if (!o.way && random() < 0.45) {
+          const way = ways.find(w => gap(w.a, o) < 8 && gap(w.b, o.origin) < 32);
+          if (way) { o.path = null; o.roaming = true; o.way = way; o.aim = way.a; }
+        }
+        if (!o.path) {
+          const d = gap(o.origin, o);
+          if (d > 19) { o.yaw = Math.atan2(o.origin.x - o.x, o.origin.z - o.z); }
+          o.yaw += random() * 1.6 - 0.8;
+        }
         if (random() < 0.32) { o.wait = 0.8 + random() * 2; continue; }
       }
       const step = dt * o.speed;
+      if (o.way) {
+        if (gap(o, o.aim) < 0.3) {
+          if (o.aim === o.way.a) { o.aim = o.way.b; }
+          else if (atKerb(o.x, o.z)) { o.way = null; o.turn = 0; }
+        }
+        if (o.way) { o.yaw = Math.atan2(o.aim.x - o.x, o.aim.z - o.z); }
+      }
       const s = o.s + step * o.sign;
       const p = o.path ? o.path.at(s) : { x: o.x + step * Math.sin(o.yaw), z: o.z + step * Math.cos(o.yaw) };
-      const outside = !spots && !o.path && !o.roaming && p.z > quayZ + 7 &&
+      const crossingNow = o.way && o.aim === o.way.b;
+      const nearRoad = onRoad(p.x, p.z, BODY + KERB + 0.45);
+      o.cross = nearRoad || Boolean(crossingNow);
+      if (crossingNow) {
+        const signal = crossing(o, [o, o.aim], { speed: o.speed });
+        if (signal.metres < step && signal.why === "traffic") { continue; }
+      }
+      const outside = !o.way && !spots && !survey && !o.path && !o.roaming && p.z > quayZ + 7 &&
         (Math.abs(p.x) > parkX - 1 || p.z > parkZ - 1);
-      if (outside || !clear(p.x, p.z, 0.3) ||
-          cars.some(car => Math.abs(p.x - car.x) < 4 && Math.abs(p.z - car.z) < 4 &&
-            reach(p.x, p.z, car) < Math.min(BODY + 0.1, reach(o.x, o.z, car))) ||
-          gap(p, player) < Math.min(dist, driving ? 2.9 : 0.92) ||
+      if (ground) { p.y = ground(p.x, p.z); }
+      if (outside || !clear(p.x, p.z, BODY, false, null, { from: o, y: p.y }) ||
+          (!crossingNow && survey?.pavement && !survey.pavement(p.x, p.z) &&
+            survey.pavement(o.x, o.z)) ||
+          (nearRoad && !crossingNow && onRoad(p.x, p.z, BODY + KERB)
+            && !onRoad(o.x, o.z, BODY + KERB)) ||
+          ((o.cross || displaced.size) && cars.some(car =>
+            Math.abs(p.x - car.x) < 4 && Math.abs(p.z - car.z) < 4 &&
+            reach(p.x, p.z, car) < Math.min(BODY + 0.1, reach(o.x, o.z, car)))) ||
+          gap(p, player) < Math.min(dist, driving ? 2.9
+            : player.r ? player.r + BODY : 0.92 + (player.reach || 0)) ||
+          things.some(v => Math.abs(p.x - v.x) < v.w + v.d + BODY &&
+            gap(p, v) < far(v.w, v.d) + BODY && gap(p, v) < gap(o, v)) ||
+          (player.passage && (gap(p, player.passage.spot) < 0.78 ||
+            player.passage.sector.some(v => gap(p, v) < BODY + 0.27))) ||
           people.some(v => gap(p, v) < 0.78 && gap(p, v) < gap(o, v)) ||
-          visible.some(v => v !== o && gap(p, v) < BODY + v.r && gap(p, v) < gap(o, v))) {
+          crowded(o, p)) {
+        if (crossingNow && !atKerb(o.x, o.z)) {
+          o.way = { a: o.way.b, b: o.way.a };
+          o.aim = o.way.b;
+          o.wait = 0.3;
+          continue;
+        }
         o.sign *= -1;
+        o.way = null;
         o.yaw += Math.PI * (0.72 + random() * 0.56);
         o.wait = 0.3 + random() * 0.7;
         continue;
       }
       o.yaw = Math.atan2(p.x - o.x, p.z - o.z);
       o.x = p.x; o.z = p.z; o.s = s;
+      if (ground) { o.footing = p; }
       o.distance += step;
       o.moving = true;
     }
-    visible.sort((a, b) => gap(a, player) - gap(b, player));
+    visible.sort((a, b) => a.far - b.far);
   }
-  return { cars, walkers, visible, displaced, crossing, onRoad,
-    step(dt, player, driving, people, talking, showPeople = true, rejoin) {
+  return { cars, walkers, visible, displaced, release, crossing, onRoad,
+    step(dt, player, driving, people, talking, showPeople = true, rejoin, things = NOBODY) {
     if (dt > 0 && cars.length) {
       gather(player, driving, people, talking, showPeople);
       traffic(dt, player, driving, showPeople, rejoin);
     }
-    if (showPeople) { stroll(dt, player, driving, people, talking); }
+    if (showPeople) { stroll(dt, player, driving, people, talking, things); }
   } };
 }
 

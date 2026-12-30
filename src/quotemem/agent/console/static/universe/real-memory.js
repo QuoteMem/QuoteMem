@@ -454,6 +454,7 @@ export function createMemoryLayer({ stage, post, hidden = () => false, arrive = 
   let E = [];
   let userK = -1;
   let focusK = new Set();
+  let matches = null;
   let selId = null;
   let shownAt = Infinity;
   let hovered = null;
@@ -507,13 +508,17 @@ export function createMemoryLayer({ stage, post, hidden = () => false, arrive = 
   }
 
   function rebuild(list) {
-    const built = buildDecks(list, (k) => Boolean(E[k] && E[k].present), userK).slice(0, DECK_CAP);
+    const present = k => Boolean(E[k]?.present);
+    const built = buildDecks(list, present, userK, matches, selId).slice(0, DECK_CAP);
     const want = new Set(built.map((b) => b.key));
     for (const [key, d] of decks) { if (!want.has(key)) { dropDeck(d); decks.delete(key); } }
     for (const b of built) {
       let d = decks.get(b.key);
       if (!d) { d = makeDeck(b); decks.set(b.key, d); }
       const oldIds = d.ids;
+      d.match = b.match;
+      if (d.anim && (oldIds[d.anim.from] !== b.ids[d.anim.from] ||
+          oldIds[d.anim.to] !== b.ids[d.anim.to])) { d.anim = null; }
       d.idx = reindex(oldIds, d.idx, b.ids);
       d.target = reindex(oldIds, d.target, b.ids);
       d.items = b.items; d.ids = b.ids; d.weight = b.weight; d.user = b.user;
@@ -522,7 +527,6 @@ export function createMemoryLayer({ stage, post, hidden = () => false, arrive = 
         const s = autoStart(d.ids.length, d.pace, stage.reducedMotion);
         d.idx = d.target = s.index; d.autoLeft = s.left;
       }
-      if (d.anim && (d.anim.to >= d.ids.length || d.anim.from >= d.ids.length)) { d.anim = null; }
     }
     const lineWant = new Set();
     for (const d of decks.values()) {
@@ -553,7 +557,12 @@ export function createMemoryLayer({ stage, post, hidden = () => false, arrive = 
     let key = "";
     for (const mm of info.M) { if (mm.st) { key += mm.m.id.slice(-4) + mm.st.status[0] + (mm.own ? 1 : 0); } }
     for (const ent of E) { key += ent.present ? 1 : 0; }
-    if (key !== lastKey) { lastKey = key; rebuild(info.M); }
+    if (key !== lastKey || matches !== info.matches ||
+        (selId && ![...decks.values()].some(d => d.ids.includes(selId)))) {
+      matches = info.matches;
+      lastKey = key;
+      rebuild(info.M);
+    }
     consumeBirths();
     // a selected memory comes to the front of its deck
     if (selId) {
@@ -675,7 +684,7 @@ export function createMemoryLayer({ stage, post, hidden = () => false, arrive = 
     const viewH = 2 * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2); // at distance 1
     const pxK = viewH / Math.max(1, stage.size().height); // a CSS pixel there
     const texel = viewH / Math.max(1, post.sceneRT.height); // and a pixel of the scene, which a large window enlarges
-    const focusing = focusK.size > 0;
+    const focusing = Boolean(matches || focusK.size);
     const onPhone = phone();
     // the deck the group talks over: what most of them share, the strongest of those
     talkDeck = null;
@@ -738,7 +747,7 @@ export function createMemoryLayer({ stage, post, hidden = () => false, arrive = 
     info.filter((d) => d.visible && d.bornAt >= 0 && mt - d.bornAt < 3.2 && d.dist < 30 * M).sort((a, b) => a.dist - b.dist).slice(0, 2).forEach((d) => { d.must = true; });
     // which decks show a card: the ones that must, then the nearest pairs and groups (a subject's own
     // deck also appears by default for the viewer); a crowded deck waits a moment
-    const inFocus = (d) => d.ks.some((k) => focusK.has(k));
+    const inFocus = d => matches ? d.match : d.ks.some(k => focusK.has(k));
     const readPx = (onPhone ? 32 : 55) * stage.size().height / 900;
     const shown = declutter(info.filter((d) => d.visible && (d.must || ((!focusing || inFocus(d)) && (d.kind !== "self" || d.user || inFocus(d)) && !inRow.includes(d) && !(d.crowded && mt - d.crowded < 3)))), onPhone ? FULL_PHONE : FULL, readPx, readPx * FLOOR); // near enough to read, at any window height; the best one at least, unless far off
     // which decks keep a tab: the strongest and nearest (and every one in focus); the rest keep their line
@@ -760,7 +769,7 @@ export function createMemoryLayer({ stage, post, hidden = () => false, arrive = 
     // of light now and then (none under reduced motion)
     const cards = [];
     for (const d of decks.values()) {
-      const focusDim = focusing && !d.ks.some((k) => focusK.has(k));
+      const focusDim = focusing && !inFocus(d);
       const want = shown.has(d.key);
       d.lod += ((want ? 1 : 0) - d.lod) * (reduced ? 1 : 1 - Math.exp(-dt * 7));
       if (want && !d.face) { d.face = lend(d); if (!d.face) { d.lod = 0; } }
@@ -867,7 +876,7 @@ export function createMemoryLayer({ stage, post, hidden = () => false, arrive = 
       const d = decks.get(dk);
       if (!d) { l.mesh.visible = false; continue; }
       const u = l.u;
-      const dim = focusing && !d.ks.some((k) => focusK.has(k));
+      const dim = focusing && !inFocus(d);
       const w = Math.min(1, d.weight / 4);
       const lit = Math.max(d.tabFade, d.lod);
       u.uColor.value.setRGB(...HOLO.gold.light).multiplyScalar(0.3 + 0.7 * w);
@@ -982,10 +991,12 @@ export function createMemoryLayer({ stage, post, hidden = () => false, arrive = 
     return best;
   }
   function hoverCard(d) { hovered = d || null; }
-  function cardPoint(id, out) {
+  function cardPoint(id, out, aim = false) {
     // a shown card: just over its top edge, so the selection label sits above the card, not across it
     for (const d of decks.values()) {
-      if (!d.ids.includes(id) || !d.visible) { continue; }
+      if (!d.ids.includes(id)) { continue; }
+      if (aim) { out.copy(d.tabAt); return true; }
+      if (!d.visible) { continue; }
       if (d.lod > 0.5) { out.copy(d.world).addScaledVector(camUp, d.holder.scale.x * ASPECT * 0.5 + 0.08 * M); } else { out.copy(d.tabAt); }
       return true;
     }
@@ -998,6 +1009,7 @@ export function createMemoryLayer({ stage, post, hidden = () => false, arrive = 
   // the wheel turns the shown card under the pointer, otherwise it zooms (real-deck.js wheelRoute)
   let zoomedAt = -Infinity;
   function onWheel(ev) {
+    if (ev.target !== stage.canvas) { return; }
     const now = performance.now();
     if (ev.ctrlKey) { zoomedAt = now; return; } // a pinch on a trackpad: the zoom
     const [x, y] = local(ev);
@@ -1035,7 +1047,7 @@ export function createMemoryLayer({ stage, post, hidden = () => false, arrive = 
   }
   let swipe = null;
   function onDown(ev) {
-    if (ev.pointerType !== "touch") { return; }
+    if (ev.pointerType !== "touch" || ev.target !== stage.canvas) { return; }
     const [x, y] = local(ev);
     const d = pickCard(x, y);
     if (!d) { return; }
@@ -1053,7 +1065,7 @@ export function createMemoryLayer({ stage, post, hidden = () => false, arrive = 
   function onUp(ev) {
     if (!swipe || ev.pointerId !== swipe.id) { return; }
     ev.stopPropagation();
-    const tap = swipe.moved < 10 && performance.now() - swipe.at < 600;
+    const tap = ev.type === "pointerup" && swipe.moved < 10 && performance.now() - swipe.at < 600;
     const d = swipe.d;
     swipe = null;
     if (tap && d.rep) { open(d.rep.m.id); }

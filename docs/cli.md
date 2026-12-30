@@ -12,6 +12,7 @@ path is the Python executable.
 | `install`, `mcp`, `hook` | Connect a tool, or take QuoteMem out of it ([Install matrix](agents.md#install-matrix)) |
 | `update` | [Check for updates](#check-for-updates) or switch versions |
 | `open` | [Open the memory console](#open-the-memory-console) |
+| `sample`, `import sample` | [Open demo mode or clear its data](#try-sample-memories) |
 | `memories` | [See what is remembered](#see-what-is-remembered) |
 | `forget` | [Review and confirm a forget](#review-and-confirm-a-forget) |
 | `import` | Bring in what a tool kept ([Import past conversations](service.md#import-past-conversations)) or [a chat file](chat-file.md) |
@@ -115,6 +116,45 @@ quotemem memories --html memories.html      # one read-only page with a search b
 - When the service is stopped, new memories awaiting a saved forget stay
   off the list until you restart the service and it attempts the check.
 
+## Try sample memories
+
+```sh
+quotemem sample
+quotemem sample --no-window
+quotemem sample clear
+```
+
+The npm and Python commands open [demo mode](service.md#sample-memories) in
+a separate window. `quotemem import sample` does the same. You can also
+choose **Open demo** in setup. Connected apps keep using your own memories.
+Setup stays open while you use its demo. Its 15-minute idle timer starts
+again when the demo stops.
+
+Choose **Look around without a key** to walk in Parallel City, read the
+128 memories and open their quotes. For the assistant, use an Alibaba
+Cloud Model Studio key for DeepSeek V4.1 Flash with thinking off. The demo
+keeps the checked key in its own folder and opens directly next time
+without another check. Starting the demo downloads about 667 MB once for
+local search. You can explore while it downloads.
+
+The command picks a free loopback port. Use `--port PORT` to choose one.
+With `--no-window`, open the one-time link printed in the terminal within
+a minute. Keep it private. Press Ctrl+C in the terminal to stop the demo.
+
+Your changes stay in `~/.quotemem-demo`. Use `--data-dir PATH` to choose
+an empty folder outside all personal stores and the service settings folder
+(normally `~/.quotemem`). Keep personal stores outside the demo too.
+
+To keep a copy, close the demo and set `DEMO_PASSPHRASE` privately in your
+environment. Save the passphrase separately. Run
+`quotemem export --data-dir ~/.quotemem-demo --out ~/demo.jsonl --passphrase-env DEMO_PASSPHRASE`.
+Keep the journal and any `.photos` file together outside the demo.
+To remove the demo, including its key and model, run `quotemem sample clear`
+with the same data folder. Add `--yes` to skip confirmation. Clear refuses
+unexpected files at the top level, nested stores, external links and service
+settings. File manager metadata and unfinished downloads are safe to leave.
+Move the named item out before trying again.
+
 ## Open the memory console
 
 `quotemem open` opens the memory console of the service on this computer: the
@@ -145,10 +185,27 @@ quotemem open --no-window     # Python command only: print the one-time link ins
 - Both ask the service for a one-time sign-in code (`POST
   /agent/console/code`, with the token, after the same listener check as
   every plugin request), and show the [tray icon](configuration.md#tray-icon)
-  again if it was hidden.
+  again if it was hidden. Look for two quotation corners with a short line
+  between them.
 - The console answers only on this computer's loopback address, so the URL
   must name `localhost`, `127.0.0.1` or `[::1]`. With a `QUOTEMEM_URL` on
   another computer, run `quotemem open` there.
+
+### Find a memory in the web
+
+After `quotemem open`, open **Memory web**. Right-click someone, press and
+hold on touch, or press R. Choose names and dates, then choose a memory.
+In Parallel City this shows the card or guides you to the person during
+**Free walk**. Close the panel to resume walking.
+
+In Parallel City, open a person's card and choose a girl or a boy under
+**Figure**. **Automatic** uses any age you stated, counting the years
+since you said it. The **You** card offers adults only.
+
+On the same computer, click a person, a pet or **You** and choose **Photo**
+to upload, replace or remove the [subject photo](service.md#subject-photos).
+The portrait appears beside the figure's name.
+Use the pictures under **Figure** to choose how the person looks in the square.
 
 ### Correct who a memory is about
 
@@ -180,45 +237,72 @@ You cannot merge or split your own card. Each dataset has its own people.
 ## Manage Parallel City places
 
 In [Parallel City](service.md#memory-universe-and-memory-web), turn on
-**Free walk**. On a touch screen, drag the stick to walk or drive. Tap
-**Jump** or press Space to jump onto a car and ride along. In a collision
-you can push another car or knock over a passer-by. Your car stops for
-the people, pets and things in your memories.
+**Free walk**. Click in the city and use WASD, even with a Chinese input
+method on. On a touch screen, drag the stick to walk or drive. Tap
+**Jump** or press Space to jump onto a bench, a low wall or a moving car.
+Drag to look around. The view moves in automatically beside walls.
+Press F or tap **First person** to switch views on foot or in a vehicle.
+Zoom all the way in to enter first person and out one step to return.
+The browser remembers which view you chose.
+Press M to see the city limit marked with a dashed line on the map.
+Tap **Crouch** (C) or **Lie down** (Z) to move low. Tap **Stand up** or
+press Space or Shift to get up when there's room.
+Press V or tap **Bring car** for a car beside you. Use M to find it on the map.
+Press E or tap **Get in** beside a stopped car. Press E or tap **Get out**
+to stop and step out on a clear side. Select **Bicycle** on the map and
+press V or tap **Bring bike** to bring one. Press E or tap **Ride bicycle**
+beside it. Pedal with W, steer with A and D, hold Shift for speed and
+brake with S. Press E or tap **Get off** to park it.
+Posts and railings stop you on foot and on wheels. Cars can push other
+cars. Both vehicles can knock over a passer-by and stop for the people,
+pets and things in your memories. Press Esc or turn off **Free walk** and
+everyone walks or runs back into place.
 
-The waterfront comes with QuoteMem. To use Place Bellecour in Lyon, choose
-**Place** in Parallel City and confirm the download, or run the install
-command. The download is 50 MB and uses 97 MB on disk. Map data comes
-from Métropole de Lyon and IGN, 2018 to 2026.
-Listing places makes no network request.
+Automatic quality keeps the city cool and quiet by default. When you
+leave the view alone, it holds the last picture. Move the pointer, tap
+or use the keyboard to resume. This works in every place.
+
+Place Bellecour in Lyon comes with QuoteMem. The map opens offline from the
+installation. Listing places checks the files locally. Once the included map
+passes verification, QuoteMem clears its old verified downloads of Lyon.
+The **Christmas edition** switch under **Place** uses this same map offline.
+It defaults to on from 1 December through 1 February. The browser remembers
+a manual choice.
+
+For the full waterfront, choose **Place → Waterfront → Download** or run
+the install command. Removing this download leaves the basic waterfront,
+your models and your own squares in place.
 
 ```sh
 quotemem place list
-quotemem place install lyon-bellecour
-quotemem place remove lyon-bellecour
+quotemem place install waterfront
+quotemem place remove waterfront
 ```
 
 The service keeps downloading if you close the page. To resume after a
 network interruption, choose **Try again**. If this computer cannot reach
-GitHub, copy `lyon-bellecour-2-2.0.zip` from the
-[separate map release](https://github.com/QuoteMem/QuoteMem/releases/tag/lyon-bellecour-2-2.0)
+GitHub, copy `waterfront-2-1.0.zip` from the
+[waterfront release](https://github.com/QuoteMem/QuoteMem/releases/tag/waterfront-2-1.0)
 to it. Leave the ZIP intact. QuoteMem unpacks it when you run
-`quotemem place install lyon-bellecour --file lyon-bellecour-2-2.0.zip`.
+`quotemem place install waterfront --file waterfront-2-1.0.zip`.
 Both routes check the ZIP size and SHA-256 before unpacking, then verify
 each file against the manifest. Allow room for the download and installed
 files together. `quotemem place list` reports both sizes in bytes and shows
 `ready` when the place is available.
 
-If you have an earlier map, `quotemem place list` shows **New version, 50 MB**.
-Run the install command again to replace it. QuoteMem keeps the old files
-until the new map passes verification. You can also remove the old map
-without downloading the new one.
+In an editable checkout the waterfront is complete. Run
+`quotemem place install lyon-bellecour` to download Lyon there. A distribution
+build fetches the ZIP pinned in `src/quotemem/agent/places/preset.json`.
+For an offline build, set `QUOTEMEM_PLACE_ARCHIVE` to the path of that ZIP.
+The source archive already contains it.
 
 Use the service’s `--data-dir` on each command if it uses a custom folder.
-The pack and its credits, `ATTRIBUTION.md` and `SOURCES.json`, are under
-`<data-dir>/places/lyon-bellecour/<ZIP SHA-256>/`. The files stay on this
-computer, outside the memory workspace, cloud copies and journal backups.
-Removing the place clears the installed files and any partial download.
-Removing the whole data directory also removes the places.
+The included map and its credits are in `quotemem/agent/places/preset.zip`
+in the installation. A downloaded pack keeps `ATTRIBUTION.md` and
+`SOURCES.json` alongside its files in `<data-dir>/places/<place>/<ZIP SHA-256>/`,
+outside the memory workspace, cloud copies and journal backups. Removing
+a download clears its files and any partial download. Removing the data
+directory also removes the squares you built.
 
 ### Build your own place
 
@@ -652,12 +736,37 @@ see [Start fresh](service.md#start-fresh). If you get `erasure_in_progress`,
 start the service on the original folder. Let it finish the deletion,
 then stop it and try again.
 
+### Rebuild a demo
+
+After clearing, restore the passphrase in the same environment variable and run
+`quotemem rebuild --from ~/demo.jsonl --to ./second-demo --passphrase-env DEMO_PASSPHRASE`.
+The passphrase is required for all demo exports. It protects the sealed
+entries and photos. Keep the journal itself private.
+
+If you still have the original folder, close the demo and name its folder as the
+source. Open the result with the same demo command.
+
+```sh
+quotemem rebuild --from ~/.quotemem-demo --to ./second-demo
+quotemem sample --data-dir ./second-demo
+```
+
+The finished sample memories need no model key to rebuild. If you added
+chats, run the rebuild in an interactive terminal. After the estimate,
+confirm sending those extra messages to the demo's Alibaba Cloud chat model
+and enter a key at the hidden prompt. Your provider may charge for this.
+The key lasts only for this rebuild.
+The demo downloads local search files to the new folder if needed. It never
+uses your normal provider settings. Use `--dry-run` to stop before the prompt
+or any download.
+
 ## Reaching the service
 
 The commands that ask the running service (`open`, `memories`, `import`,
 `forget`, `phone`, `place model`, `settings`, `remove-kept`, `cloud` except
 `restore`, `repair` and `delete-user`) find it as the plugins do.
-Other `place` commands work directly in the data folder.
+`import sample` opens the separate demo. Other `place` commands work
+directly in the data folder.
 
 - Use `--url` or `QUOTEMEM_URL` to choose the service address. Without them,
   the command uses the address that the running service of the data directory

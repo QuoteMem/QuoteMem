@@ -25,9 +25,9 @@ the memories of the new store that quote them through this module:
   admitted with its ``entity_update:retire`` input: idempotent per (principal,
   scope, request id), refused ``operation_conflict`` when the same request id
   carries another body, and committed through the single Writer's NL (natural-language) transaction
-  with the memory's head and lifecycle as its expected head. It writes the memory
-  row only (``lifecycle_state``, ``retired_at``, ``ended``); no revision, link or name
-  changes, so the memory's History is the History it had.
+  with the memory's head and lifecycle as its expected head. It ends the memory
+  and removes the names derived from its active head. Revisions and links stay
+  in the memory's History.
 """
 
 from __future__ import annotations
@@ -45,7 +45,7 @@ from quotemem.core.run_inputs import EntityUpdateKeyV1, MemoryRetireRunInputV1, 
 from quotemem.ingestion.authorization import check_add_grant
 from quotemem.providers.auth import AuthProvider, AuthRequest, PrincipalGrant
 from quotemem.store.domain import DOMAIN_ADAPTERS
-from quotemem.store.entity_ops import ENDED_LIFECYCLE
+from quotemem.store.entity_ops import ENDED_LIFECYCLE, TxnRows, rederive_entity_names
 from quotemem.store.indexed import MAX_PAGE_SIZE, EvidenceRows, IndexedQuery, MemoryTableRows
 from quotemem.store.read_model import StoreReadModel
 from quotemem.store.writer import ExpectedHead, RowWrite, Writer, WriteTicket
@@ -391,13 +391,16 @@ class MemoryRetire:
             return False
         now = self._clock()
         sequence = writer.get_counter("commit_seq") + 1
+        assert ticket.run_id is not None
+        txn = TxnRows(writer, item["scope_kind"], item["scope_id"], sequence, now, ticket.run_id)
+        txn.put("item", {
+            **item, "lifecycle_state": ended, "retired_at": now, "commit_seq": sequence,
+            "ended": None if request.end_at is None else request.end_at.model_dump(mode="json"),
+            "updated_at": now,
+        })
+        rederive_entity_names(txn, request.memory_id, before=item)
         writer.commit_rows(
-            ticket, [RowWrite("item", DOMAIN_ADAPTERS["item"].validate_python({
-                **item, "lifecycle_state": ended, "retired_at": now, "commit_seq": sequence,
-                "ended": None if request.end_at is None
-                else request.end_at.model_dump(mode="json"),
-                "updated_at": now,
-            }))],
+            ticket, txn.row_writes(), deletes=txn.row_deletes(),
             heads=[ExpectedHead(request.memory_id, request.expected_revision_id, "active")],
             updated_at=now,
             publish=lambda committed: self._publisher.publish_commit(writer, committed),

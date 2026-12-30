@@ -75,6 +75,8 @@ function onMessage(event) {
     ready = true;
     if (pending) { post(pending); pending = null; }
     tellShape();
+  } else if (data.type === "assist-chat-failed" && QMPrefs.sample) {
+    QMPrefs.demo().then(demo => demo.chatFailed());
   } else if (data.type === "assist-closed") {
     setOpen(false);
   } else if (data.type === "assist-changed" && host && host.changed) {
@@ -360,8 +362,19 @@ export function assistantSelection() {
   }
 }
 
-export function openAssistant({ memoryId = null, label = null, question = "", saidMs = null, title = "", as = "side", forgot = "" } = {}) {
+export function openAssistant(options = {}) {
   if (!host) { return false; }
+  if (QMPrefs.sample) {
+    QMPrefs.demo().then(demo => {
+      if (!demo.needsChat(() => showAssistant(options))) { showAssistant(options); }
+    });
+    return true;
+  }
+  return showAssistant(options);
+}
+
+function showAssistant({ memoryId = null, label = null, question = "", saidMs = null,
+  title = "", as = "side", forgot = "" }) {
   const message = {
     ...selected(typeof memoryId === "string" ? { memoryId, label, saidMs } : host.selection ? host.selection() : null),
     type: "assist-open", lang: host.lang(), question: typeof question === "string" ? question : "",
@@ -388,14 +401,14 @@ function keepResult() {
   const head = opened && frame?.contentDocument?.querySelector("#overlays .backdrop:not(.out) [data-forgot]");
   if (!head) { return; }
   const kept = { at: Date.now(), user: host.user(), as: floating ? "float" : "side", forgot: head.dataset.forgot };
-  try { window.sessionStorage.setItem(KEPT_KEY, JSON.stringify(kept)); } catch (e) { /* storage may be blocked */ }
+  QMPrefs.tab.setItem(KEPT_KEY, JSON.stringify(kept));
 }
 /* Opens the panel with the result kept for this page, once; `title` names the panel. */
 export function showKeptResult(title) {
   let kept = null;
   try {
-    kept = JSON.parse(window.sessionStorage.getItem(KEPT_KEY));
-    window.sessionStorage.removeItem(KEPT_KEY);
+    kept = JSON.parse(QMPrefs.tab.getItem(KEPT_KEY));
+    QMPrefs.tab.removeItem(KEPT_KEY);
   } catch (e) { kept = null; }
   if (!kept || !host || kept.user !== host.user() || !(Date.now() - kept.at < KEPT_MS)) { return; }
   openAssistant({ as: kept.as, title, forgot: kept.forgot });

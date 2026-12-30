@@ -3,9 +3,11 @@
   "use strict";
   var QM = window.QM;
   var el = QM.el, icon = QM.icon, t = QM.t;
+  var city = "universe/#view=web&wmode=3d&skin=real&intro=0";
   var SECTIONS = ["overview", "agents", "memories", "source", "activity", "cloud", "settings"];
 
   if (QM.phone) { SECTIONS = ["memories", "source"]; }
+  if (QM.sample) { SECTIONS = ["memories", "source", "overview", "activity"]; }
 
   var state = QM.state = {
     section: null,
@@ -95,7 +97,7 @@
       return;
     }
     showScreen(function (card) {
-      card.appendChild(el("img.screen-mark", { src: "logo.svg", alt: "", width: 64, height: 64 }));
+      card.appendChild(el("span.screen-mark", { "aria-hidden": "true" }));
       /* A link used before, or opened after its minute, says so rather than "ended". */
       var link = state.linkRefused;
       card.appendChild(el("h1.screen-title", { text: t(link ? "ended.link_title" : "ended.title") }));
@@ -198,7 +200,7 @@
     var name = section || state.section || "overview";
     document.getElementById("page-title").textContent = t("nav." + name);
     document.getElementById("page-sub").textContent = t("sub." + name);
-    document.title = t("nav." + name) + " · QuoteMem";
+    document.title = t("nav." + name) + (QM.sample ? " · " + t("sample.name") : "") + " · QuoteMem";
   }
 
   /* The picker. A one-user service (the default): its user, the one every app saves under,
@@ -403,6 +405,7 @@
         users.unshift({ user_id: def, "default": true });
       }
       state.users = users;
+      state.demo = data.demo || null;
       state.defaultUser = def;
       state.multiUser = data.multi_user === true;
       function has(list, id) { return !!id && list.some(function (u) { return u.user_id === id; }); }
@@ -487,7 +490,7 @@
   /* A page without a user: the store is still opening, or nobody has saved anything yet. */
   QM.noUser = function (sign, title, line) {
     return starting() ? QM.emptyState("refresh", t("state.starting"), t("memories.starting_line"))
-      : QM.emptyState(sign, title, line);
+      : QM.emptyState(sign, title, line, QM.sampleButton?.());
   };
 
   function renderRail() {
@@ -500,7 +503,7 @@
     if (doc && doc.version) {
       foot.appendChild(el("div.rail-meta", { text: "v" + doc.version + (doc.console && doc.console.url ? " · " + QM.hostOf(doc.console.url) : "") }));
     }
-    if (QM.phone) { return; }
+    if (QM.phone || QM.sample) { return; }
     var badge = document.getElementById("nav-active");
     var active = doc && doc.clients ? doc.clients.active : 0;
     badge.hidden = !(active > 0);
@@ -713,15 +716,27 @@
     if ("scrollRestoration" in history) { history.scrollRestoration = "manual"; }
     window.addEventListener("pagereveal", onPageReveal);
     window.addEventListener("pageshow", onPageShow);
+    if (QM.sample) {
+      var launch = new URLSearchParams(location.hash.slice(1));
+      if (launch.has("city") && codeFromHash()) {
+        QMPrefs.resetSample();
+        if (["setup", "console"].includes(launch.get("from"))) {
+          QMPrefs.tab.setItem("fromTab", launch.get("from"));
+        }
+        var language = launch.get("lang");
+        if (language === "en" || language === "zh") { pref("lang", language); }
+      }
+    }
     QM.i18n.init(pref("lang"));
     applyTheme(pref("theme") || "auto");
-    if (QM.phone) {
-      document.documentElement.classList.add("phone");
+    if (QM.phone || QM.sample) {
+      if (QM.phone) { document.documentElement.classList.add("phone"); }
       document.querySelectorAll(".nav-item").forEach(function (item) {
         if (SECTIONS.indexOf(item.dataset.section) < 0) { item.remove(); }
       });
     }
     QM.loadIcons();
+    QM.bindSamples?.();
     warmShell();
     QM.api.on("session", sessionEnded);
     QM.api.on("storage", function () {
@@ -759,10 +774,28 @@
       state.reopen = state.linkRefused && !!(error.body && error.body.reopen === true);
       return null;
     }) : Promise.resolve(null);
-    redeem.then(function () {
+    if (QM.sample && launch.has("city")) {
+      redeem.then(async function () {
+        history.replaceState(null, "", location.pathname + "#city");
+        if (state.linkRefused || !QM.api.hasKey()) { sessionEnded(); return; }
+        document.title = t("sample.name") + " · QuoteMem";
+        QM.demo = await QMPrefs.demo();
+        await QM.demo.mount(t, function (listener) { QM.on("lang", listener); }, QM.api.demo, true);
+        if (state.ended) { return; }
+        showScreen(function (card) {
+          QM.demo.welcome(card, function () { location.replace(city); });
+        });
+      });
+      return;
+    }
+    redeem.then(async function () {
       if (code) {
         var keep = (location.hash || "").replace(/(^#|&)code=[0-9a-fA-F]+/, "").replace(/^#&?/, "");
         history.replaceState(null, "", location.pathname + location.search + "#" + (keep || "overview"));
+      }
+      if (QM.sample) {
+        QM.demo = await QMPrefs.demo();
+        QM.demo.mount(t, function (listener) { QM.on("lang", listener); }, QM.api.demo);
       }
       if (QM.phone) {
         listing = QM.api.users();
@@ -794,7 +827,7 @@
       if (state.ended) { return; }
       if (error && error.status === 401) { sessionEnded(); return; }
       showScreen(function (card) {
-        card.appendChild(el("img.screen-mark", { src: "logo.svg", alt: "", width: 64, height: 64 }));
+        card.appendChild(el("span.screen-mark", { "aria-hidden": "true" }));
         card.appendChild(el("h1.screen-title", { text: t("state." + (error ? QM.serviceState(null, error).kind : "unreachable")) }));
         card.appendChild(el("p.screen-line", { text: QM.describeError(error) }));
         card.appendChild(el("button.btn.btn-primary", { type: "button", on: { click: function () { location.reload(); } } },

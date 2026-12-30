@@ -36,6 +36,16 @@
 .photo-check { display: flex; gap: 8px; align-items: flex-start; margin: 8px 0; cursor: pointer; }
 .photo-check input { margin-top: 3px; }
 .photo-file { display: none; }
+.photo-progress { flex-basis: 100%; color: var(--qm-ink); font-size: 13px; margin: 0; }
+.photo-progress:not([hidden]) { display: flex; align-items: center; gap: 8px; }
+.photo-progress::before {
+  content: ""; width: 12px; height: 12px; border: 2px solid currentColor;
+  border-right-color: transparent; border-radius: 50%;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .photo-progress:not([hidden])::before { animation: photo-wait .9s linear infinite; }
+}
+@keyframes photo-wait { to { transform: rotate(360deg); } }
 
 /* Memory photos (universe/media.js) -------------------------------------------------------- */
 

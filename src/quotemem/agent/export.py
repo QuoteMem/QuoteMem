@@ -60,7 +60,7 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from functools import cache
 from pathlib import Path
-from typing import Any, Final, Literal, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 from quotemem.agent.exact_values import ExactValues
 from quotemem.agent.journal import (
@@ -72,6 +72,7 @@ from quotemem.agent.journal import (
     JournalAddRefV1,
     JournalAddV1,
     JournalEndV1,
+    JournalFinishedV1,
     JournalHeaderV1,
     JournalHeldV1,
     JournalMessageV1,
@@ -124,6 +125,9 @@ from quotemem.store.owed_adds import opened_request, retry_families
 from quotemem.store.readable_effect import remaining
 from quotemem.store.session_labels import session_labels
 from quotemem.store.withheld_bytes import WithheldSeal, restore
+
+if TYPE_CHECKING:
+    from quotemem.store.finished import SampleMemory
 
 EVIDENCE_TABLE: Final = "agent_memory_evidence"
 CONTROL_TABLE: Final = "agent_memory_control"
@@ -231,6 +235,7 @@ class _Request:
     """By the stored message ordinal, until the export knows which messages it writes."""
     erased: int = 0
     arrived: _Arrival = _Arrival()
+    finished: str | None = None
 
 
 def _arrived(connection: sqlite3.Connection) -> dict[tuple[str, str, str], _Arrival]:
@@ -748,13 +753,49 @@ def _people(
     return merges
 
 
+def _finished(
+    connection: sqlite3.Connection, request: _Request, entry: JournalAddV1,
+    records: dict[str, SampleMemory], mask: Callable[[str], str] | None,
+) -> JournalFinishedV1 | Literal["withdrawn"] | None:
+    """Only original, still readable words may identify a packaged sample fact."""
+    from quotemem.store.finished import bound_id, load_sample
+
+    scope = request.scope_id
+    if not records:
+        records.update((bound_id(scope, 0, m.evidence.object_id), m)
+                       for m in load_sample().memories)
+    memory = records.get(request.finished or "")
+    if not memory or not entry.came_from(memory):
+        return None
+    expected = memory.revision.snapshot
+    if not entry.supports(memory) or mask and mask(expected.statement) != expected.statement:
+        return "withdrawn"
+    row = connection.execute(
+        f'SELECT r.snapshot FROM "{MEMORY_TABLE}" AS i '
+        f'JOIN "{REVISION_TABLE}" AS r ON r.object_id = i.current_revision_id '
+        f'JOIN "{EVIDENCE_TABLE}" AS e ON e.scope_id = i.scope_id '
+        'WHERE i.scope_id = ? AND i.object_id = ? AND e.object_id = ? '
+        "AND i.lifecycle_state != 'erased' AND e.state = 'active'",
+        (scope, bound_id(scope, 0, memory.item.object_id), request.finished)).fetchone()
+    if not row:
+        return "withdrawn"
+    snapshot = forms.stored_object(row[0])
+    if (snapshot.get("statement") != expected.statement
+            or snapshot.get("pipeline_version") != expected.pipeline_version
+            or snapshot.get("quote_spans") != [{
+                "evidence_id": request.finished, "byte_start": 0,
+                "byte_end": len(memory.quote.encode())}]):
+        return None
+    return JournalFinishedV1.capture(memory)
+
+
 def _requests(
     connection: sqlite3.Connection, users: Mapping[str, str], erased: set[str], skips: ExportSkips,
     retired: _Retired, held: _Held, removed: _Removed,
     marked: Callable[[str], ExactValues | None] = _unmarked,
     private: Callable[[str], Callable[[str], str] | None] = _public,
     seal: Callable[[], WithheldSeal] | None = None,
-    forgets: Sequence[Forget] = (),
+    forgets: Sequence[Forget] = (), *, demo: bool = False,
 ) -> tuple[list[JournalAddV1], MergeRequests]:
     wordings: dict[str, set[str]] = {}
     statements: dict[str, list[dict[str, str]]] = {}
@@ -812,6 +853,11 @@ def _requests(
             continue
         # An erased part keeps none of these, so they come from the first part that has them.
         details = cast(dict[str, Any], _json(row.get("source_descriptor")) or {})
+        if demo and details.get("document_id"):
+            from quotemem.store.finished import DOCUMENT_ID
+
+            if details["document_id"] == DOCUMENT_ID:
+                request.finished = row.get("object_id")
         if message.utc_offset_minutes is None:
             offset = details.get("utc_offset_minutes")
             message.utc_offset_minutes = offset if type(offset) is int else None
@@ -859,6 +905,7 @@ def _requests(
             relative.append((span["byte_start"] - start, span["byte_end"] - start))
         message.pieces.append((int(row["part_no"]), start, cast(str, row["text"]), relative))
     entries: list[JournalAddV1] = []
+    records: dict[str, SampleMemory] = {}
     meta: list[tuple[str, int, int]] = []
     locators: dict[_MessageKey, str] = {}
     pending: list[tuple[int, int, int, int, _RetiredSpan]] = []
@@ -932,6 +979,9 @@ def _requests(
                     span.message, span.byte_start, span.byte_end, span.statement,
                     span.fragment, span.history_from or 0)),
             ))
+            if request.finished:
+                prepared = _finished(connection, request, entries[-1], records, shown)
+                entries[-1] = entries[-1].model_copy(update={"finished": prepared})
             meta.append((request.scope_id, request.ingested_commit_seq, request.ingested_at))
     ended: dict[int, set[JournalRetiredV1]] = {}
     for index, message_at, byte_start, byte_end, span in pending:
@@ -1071,6 +1121,8 @@ def hidden_forgets(entries: Sequence[ReplayEntry],
 
 def _store_binding(data_dir: Path) -> JournalStoreV1:
     """The exported store's binding, read leniently from its own files."""
+    from quotemem.agent.demo_control import installation
+
     def read(path: Path) -> dict[str, Any]:
         if not path.exists():
             return {}
@@ -1089,6 +1141,7 @@ def _store_binding(data_dir: Path) -> JournalStoreV1:
     model = agent.get("embedding_model")
     mode = stored.get("add_mode")
     return JournalStoreV1(
+        demo=installation(data_dir) is not None,
         embedding_model=model if isinstance(model, str) else None,
         embedding_dimensions=dimensions if dimensions in (1024, 2048) else None,
         add_mode=mode if isinstance(mode, str) else None,
@@ -1350,6 +1403,7 @@ def read_store(data_dir: Path, environment: Mapping[str, str] | None = None, *,
     """
     workspace = data_dir.expanduser() / "workspace"
     with _settled(data_dir) as connection:
+        binding = _store_binding(data_dir.expanduser())
         rules = Privacy.of_folder(data_dir, environment, position=position)
         seal = cache(lambda: WithheldSeal(LocalKeyring.load(workspace / "tenant.key").digest))
         skips = ExportSkips(waiting_adds=_waiting(connection, seal))
@@ -1360,12 +1414,12 @@ def read_store(data_dir: Path, environment: Mapping[str, str] | None = None, *,
         forgets = _forgets(connection, users, seal)
         adds, merges = _requests(
             connection, users, erased, skips, *_memory_ranges(connection, users, skips),
-            _marked(rules), _masked(rules), seal, forgets)
+            _marked(rules), _masked(rules), seal, forgets, demo=binding.demo)
         entries: list[ReplayEntry] = [
             *(_written(entry, rules) for entry in adds),
             *forgets,
         ]
-    return StoreContent(_store_binding(data_dir.expanduser()), entries, skips, marks, seq,
+    return StoreContent(binding, entries, skips, marks, seq,
                         redacted=rules.leaving().pii, kept=rules.held, merges=merges)
 
 
@@ -1386,12 +1440,28 @@ def export_store(
         QuoteMemError: As ``read_store``; ``operation_conflict`` when ``out`` or its photos
             file exists; ``schema_invalid`` for a short passphrase or an unreadable key file.
     """
+    from quotemem.agent.demo_control import installation, lifecycle, separate
+
+    folder = data_dir.expanduser()
+    if installation(folder):
+        separate(folder, out)
+        with lifecycle(folder, environment):
+            return _write_export(folder, out, passphrase, key, environment, position, temporary)
+    return _write_export(folder, out, passphrase, key, environment, position, temporary)
+
+
+def _write_export(data_dir: Path, out: Path, passphrase: str | None, key: JournalKey | None,
+                  environment: Mapping[str, str] | None, position: str | None,
+                  temporary: bool) -> ExportResult:
     for beside in (Path, sidecar_path):  # a folder, which has no file beside it, ends the first
         path = beside(out)
         if path.exists() or path.is_symlink():
             raise QuoteMemError("operation_conflict",
                                 f"{path.name or path} already exists; name a new journal file")
     content = read_store(data_dir, environment, position=position)
+    if content.store.demo and key is None and passphrase is None:
+        raise QuoteMemError("input_required", "Use --passphrase-env VAR for a demo export. "
+                            "Keep the passphrase to restore after clearing the demo.")
     key_file: Path | None = None
     if key is None:
         if passphrase is not None:

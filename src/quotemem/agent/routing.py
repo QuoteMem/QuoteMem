@@ -98,6 +98,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from quotemem.agent.local_embedding import LocalModel
 from quotemem.agent.pii import Scrubbing
 from quotemem.agent.proxy import provider_options
 from quotemem.agent.secrets import (
@@ -106,13 +107,7 @@ from quotemem.agent.secrets import (
     SecretScrubbing,
     restore_reply,
 )
-from quotemem.agent.settings import (
-    CANONICAL_CHAT_BASE_URL,
-    CANONICAL_EMBEDDING_BASE_URL,
-    ChatEndpoint,
-    EmbeddingEndpoint,
-    RoutedEnvironment,
-)
+from quotemem.agent.settings import ChatEndpoint, EmbeddingEndpoint, RoutedEnvironment
 from quotemem.agent.spend import Asked, CheckSpend, Prices, SpendGuard
 from quotemem.agent.thinking import Control, Thinking
 from quotemem.core.calibration import Calibration
@@ -127,6 +122,7 @@ from quotemem.core.model_identity import (
 )
 from quotemem.core.settings import without_keys
 from quotemem.providers import call_log
+from quotemem.providers.config import CANONICAL_CHAT_BASE_URL, CANONICAL_EMBEDDING_BASE_URL
 
 _CONTROL: Final = "quotemem_thinking_control"
 _COMPARE: Final = "quotemem_thinking_comparison"
@@ -216,6 +212,7 @@ class ProviderHealth:
     """Thread-safe call records of both roles."""
 
     clock_ms: Callable[[], int] = field(default=now_ms)
+    chat_refused: Callable[[ChatEndpoint, httpx.Response], None] | None = None
     _roles: dict[Role, RoleHealth] = field(
         default_factory=lambda: {"chat": RoleHealth(), "embedding": RoleHealth()},
     )
@@ -593,6 +590,12 @@ class ProviderRoutes:
                 outgoing: httpx.Request) -> httpx.Response | None:
         """A local 429 when the spend guard refuses this call, a local 400 for a chat call of a
         strict view with no remaining control, else None."""
+        if role == "chat" and not self.chat.api_key and (
+            isinstance(self.embedding.command, LocalModel)
+            and self.embedding.command.files.cache is not None
+        ):
+            return httpx.Response(401, json={"error": {"code": "chat_required"}},
+                                  request=request)
         if self._uncontrolled(role, outgoing):
             self.finished(role, request, "thinking_refused")
             call_log.refused("thinking_refused")
@@ -732,6 +735,8 @@ class ProviderRoutes:
             self._charge(role, request)
             self.finished(role, request, f"http_{response.status_code}",
                           refused_seconds=_retry_after(response.headers))
+            if role == "chat" and self.health.chat_refused:
+                self.health.chat_refused(self.chat_endpoint(request), response)
             return response
         try:
             raw: object = json.loads(response.content)

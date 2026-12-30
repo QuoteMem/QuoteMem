@@ -4,6 +4,81 @@ All notable changes to QuoteMem are listed here. Dates are UTC.
 
 ## Unreleased
 
+## 0.8.0 - 2026-12-31
+
+**Try QuoteMem with sample memories, then walk through Lyon in the snow.**
+
+### Christmas in Lyon
+
+- From December 1 to February 1, Lyon opens at dusk with a tall Christmas
+  tree on Place Bellecour, warm lights and falling snow. Snow lies on the
+  ground, roofs, trees and parked cars.
+- Switch **Christmas edition** on or off under **Place** at any time of
+  the year. It needs no extra download, and your browser remembers your
+  choice. With reduced motion on, the snow lies still.
+
+### Sample memories
+
+- Demo mode opens 128 fictional memories in a space of their own. Choose
+  **Open demo** in setup, **Demo mode** in Memories or run
+  `quotemem sample`. Your own memories and connected apps stay untouched.
+- Look around without a key. Read the original quotes, walk through
+  Parallel City and forget a memory. Local search downloads about 667 MB
+  once, and you can explore while it does.
+- Add an Alibaba Cloud Model Studio key to ask the assistant. The demo
+  keeps the checked key in its own folder, so you enter it once.
+- **Clear sample data** removes the story, your changes, the key and the
+  downloaded model. It stops if the folder holds anything else.
+
+### Parallel City
+
+- Parallel City now opens in Lyon on computers, with the map included for
+  offline use. Phones and computers with little memory open the lighter
+  waterfront. Its full map is an extra 1.1 MB download under **Place**.
+- Posts, benches, railings, trees and walls stop walkers, bicycles and
+  cars. You can land on a bench or a low wall. The sunken ground around
+  Place Bellecour is repaired.
+- Walk up to a parked car and get in through its door. Bicycles by the
+  roadside can be ridden and left on their stands.
+- Every place now starts with cars and people to match its streets and
+  squares. Distant ones stay in view when you turn, and traffic follows
+  bends and lets people cross. Cars wait while you get in or ride past.
+- Press V or tap **Bring car** to have a car next to you, or a bicycle
+  when **Bicycle** is chosen. The area map shows where you left it.
+- Walking and running coordinate arms, shoulders and feet. Jumps push off
+  and land on bent knees. Press C to crouch and Z to lie down and crawl.
+- Press F, or zoom all the way in, to see the city through your own eyes,
+  on foot, on a bicycle and from the driver's seat. Press F again to
+  step back. Your browser remembers which view you chose.
+- The view stays steady beside walls, under awnings and near trees, and
+  keeps you in the picture.
+- Painted panels and yellow road markings show where each place ends. The
+  area map marks the same line, and cars and bicycles stop before it.
+- When you turn off **Free walk**, everyone walks or runs back at once.
+- W, A, S and D work with a Chinese input method on and no longer write
+  into the last text field.
+
+### More people
+
+- Eight more adults bring the choice to 14, so the people in your
+  memories look different from each other.
+- Four child figures walk with shorter steps. A dated age in your own
+  words chooses one, or pick one on the person's card.
+- The sample story now has a dog, a cat and a child.
+
+### Find memories from the city
+
+- Right-click a figure to find memories you share, by person and by date.
+  This works in every Web look, also during a walk.
+- Add, replace or remove a portrait from a person's or pet's card.
+
+### Quieter and cooler
+
+- The 3D views draw fewer pictures when little happens and rest when you
+  leave them alone. On a laptop with Intel graphics, a quiet view of
+  Lyon used about 1.4 W of graphics power instead of 8.9 W.
+- QuoteMem has a new logo across the console, apps and website.
+
 ## 0.7.3 - 2026-12-29
 
 - Forgetting a place name can keep its city when the quotes separate the

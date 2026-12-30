@@ -1328,7 +1328,8 @@ class SourceReading:
                     shown: list[SourceMessageV1], owner: str | None, capped: bool) -> None:
         """Annotate only this page, and only with facts available at its pin."""
         visible = {index: message for index, message in enumerate(messages)
-                   if shown[index].state == "shown" and shown[index].role == "user"}
+                   if shown[index].state == "shown" and shown[index].role == "user"
+                   and not message.parts[0].published}
         eligible = {part.object_id: index for index, message in visible.items()
                     for part in message.parts if part.withheld_spans and reading.read.p_src(part)
                     and part.object_id not in hiding.unreviewed.parts}

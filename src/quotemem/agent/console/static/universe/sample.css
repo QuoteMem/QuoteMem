@@ -1,0 +1,136 @@
+body.sample-opening {
+  min-height: 100vh; margin: 0; display: grid; place-content: center;
+  gap: 18px; text-align: center; background: #10181c; color: #f4f7f9;
+  font: 18px/1.5 system-ui, sans-serif;
+}
+.sample-opening progress { margin: auto; accent-color: #88bfcf; }
+
+/* The same strip stays above the list, the time bar and a walk. */
+body.has-sample, body.has-sample:has(.is-roaming > .is-touch) {
+  --sample-height: calc(44px + env(safe-area-inset-top));
+  padding-top: var(--sample-height);
+}
+.sample-strip {
+  position: fixed;
+  z-index: 90;
+  inset: 0 0 auto;
+  height: var(--sample-height);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: env(safe-area-inset-top) 18px 0;
+  background: #183e4c;
+  color: #fff;
+  font: 500 14px/1.2 system-ui, sans-serif;
+  border-bottom: 1px solid #30525e;
+}
+.sample-strip div { display: flex; align-items: center; gap: 16px; }
+.sample-strip strong { display: flex; align-items: center; gap: 10px; font-weight: 650; }
+.sample-strip strong::before {
+  content: ""; width: 9px; height: 9px; background: #ffcc70; border-radius: 50%;
+}
+.sample-strip span { color: #cce1e8; font-size: 13px; }
+.sample-strip button, .sample-help button {
+  padding: 0 14px; margin: 0; border: 1px solid #8baab6; border-radius: 20px; height: 34px;
+  font: inherit; font-weight: 600; cursor: pointer; color: white; background: transparent;
+}
+.sample-strip button:first-of-type { margin-left: auto; }
+.sample-strip button[hidden] + button { margin-left: auto; }
+.sample-strip button:last-child, .sample-help button {
+  color: #163b49; background: #e3f1f5; border-color: transparent;
+}
+.sample-strip button:hover, .sample-help button:hover { background: #fff; color: #163b49; }
+.sample-strip button:focus-visible { outline: 2px solid #ffcc70; }
+.sample-strip button:disabled, .sample-help button:disabled { opacity: .8; cursor: progress; }
+.sample-strip button[hidden] { display: none; }
+.sample-strip button { flex: none; }
+.sample-strip div { min-width: 0; }
+.sample-strip strong { flex: none; }
+.sample-strip span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.sample-help {
+  margin: auto; width: min(440px, 94vw); padding: 24px; border: 0; border-radius: 18px;
+  color: #e8f2f4; background: #183e4c; font: 15px/1.55 system-ui, sans-serif;
+}
+.sample-help strong { font-size: 18px; }
+.sample-help::backdrop { background: #04121688; }
+.sample-help p { margin: 10px 0 20px; }
+.sample-help footer { display: flex; flex-wrap: wrap; gap: 8px; justify-content: end; }
+.sample-help footer > button:first-child:not(:only-child) {
+  background: transparent; color: white; border-color: #8baab6;
+}
+.sample-help button.sample-remove { background: #ffcbc4; color: #682e2a; }
+.sample-help button { min-height: 38px; height: auto; padding-block: 6px; }
+.sample-help .sample-label { margin-top: 16px; }
+.sample-help a { color: #ffdc9b; }
+.sample-help .sample-share { margin-bottom: 20px; }
+.sample-label, .sample-actions {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 6px 12px; flex-wrap: wrap;
+}
+.sample-label { font-size: 14px; font-weight: 600; }
+.sample-label a { text-decoration: underline; text-underline-offset: 3px; }
+.sample-label a, .sample-actions button { min-height: 40px; display: flex; align-items: center; }
+.sample-actions { gap: 6px 18px; justify-content: center; }
+.has-sample .screen { min-height: calc(100dvh - var(--sample-height)); }
+.sample-welcome {
+  width: 100%; padding: 14px 20px 20px; background: var(--qm-card); text-align: start;
+  box-shadow: var(--qm-shadow-sm); border: 1px solid var(--qm-line); border-radius: 16px;
+}
+.sample-welcome .sample-share { margin-top: 10px; min-height: 36px; }
+.sample-welcome .input { font-size: 16px; min-height: 44px; }
+.sample-welcome .sample-model { margin-top: 10px; color: var(--qm-muted); font-size: 14px; }
+.sample-welcome ~ p[role="alert"] { color: var(--qm-danger); }
+.sample-help input {
+  display: block; margin-top: 6px; width: 100%; border-radius: 8px; font: inherit;
+  background: #0c2832; color: #fff; padding: 8px 10px; border: 1px solid #a7cbd3;
+}
+.sample-help :focus-visible { outline: 2px solid #ffcc70; outline-offset: 2px; }
+.sample-help p[role="alert"] { color: #ffcec7; }
+.sample-help p:empty { display: none; }
+
+.has-sample .app { min-height: calc(100dvh - var(--sample-height)); }
+.has-sample .app .topbar { top: var(--sample-height); }
+.has-sample .app .mt-wrap.is-scroll {
+  max-height: calc(100dvh - var(--sample-height) - var(--qm-topbar-h) - 24px);
+}
+.has-sample .backdrop { top: var(--sample-height); }
+.has-sample .assist-panel:not(.is-float) { top: var(--sample-height); }
+.has-sample .u-assist:not(.is-float) {
+  top: calc(var(--top-h) + var(--sample-height));
+  height: calc(100% - var(--sample-height) - var(--top-h) - var(--bar-h));
+}
+.has-sample .u-assist.is-float, .has-sample .assist-panel.is-float {
+  clip-path: inset(0 round 16px);
+}
+.has-sample .backdrop .dialog.dialog-frame { max-height: 100%; }
+.has-sample .drawer { max-height: 100%; }
+@media (min-width: 760px) {
+  .has-sample .app .rail {
+    top: var(--sample-height); height: calc(100dvh - var(--sample-height));
+  }
+}
+@media (max-width: 760px) {
+  .has-sample .u-assist:not(.is-float) {
+    top: var(--sample-height); height: calc(100% - var(--sample-height));
+  }
+  .sample-strip { gap: 8px; padding-inline: 10px; font-size: 12px; }
+  .sample-strip strong { gap: 6px; }
+  .sample-strip button { padding: 0 9px; }
+  .sample-strip span { display: none; }
+}
+@media (max-width: 640px) {
+  body.has-sample:has(.sample-strip.has-search) {
+    --sample-height: calc(80px + env(safe-area-inset-top));
+  }
+  .sample-strip.has-search {
+    flex-wrap: wrap; gap: 3px 5px; align-content: center;
+  }
+  .sample-strip .sample-download { order: 1; width: 100%; }
+  .sample-strip .sample-remove { margin-left: auto; }
+}
+@media (max-width: 360px) {
+  .sample-strip { gap: 5px; padding-inline: 5px; }
+  .sample-strip strong::before { display: none; }
+  .sample-strip button { padding: 0 6px; }
+  .sample-strip { font-size: 11px; }
+}

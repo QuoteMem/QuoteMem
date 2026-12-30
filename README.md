@@ -122,6 +122,12 @@ npm install -g quotemem
 quotemem setup
 ```
 
+**Just want to look around?** Choose **Open demo** in setup or run
+`quotemem sample`. It opens 128 sample memories in a space of their own. Read
+the quotes and walk through Parallel City without a key.
+[Clear it all](https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md#sample-memories)
+when you're done.
+
 Then connect the tools you use.
 
 **Claude Code**
@@ -177,7 +183,7 @@ or memories. To turn it off, open **Settings → Service → Automatic updates**
 
 If you start the service yourself, or use 0.6.9 or earlier,
 [update by hand][update] and keep your memory folder where it is. Each tool's
-plugin updates separately. QuoteMem 0.7.3 [opens folders from 0.6.1 onward][folders].
+plugin updates separately. QuoteMem 0.8.0 [opens folders from 0.6.1 onward][folders].
 
 [update]: https://github.com/QuoteMem/QuoteMem/blob/main/docs/agents.md#update-quotemem
 [folders]: https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md#start-fresh

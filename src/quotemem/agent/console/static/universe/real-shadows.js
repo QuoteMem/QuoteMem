@@ -23,6 +23,7 @@ export function createSunShadows(sun, camera, reach) {
   // when, and from where, each cascade was last drawn
   const maps = [0, 1].map(() => ({ since: Infinity, at: new THREE.Vector3(), turn: new THREE.Quaternion() }));
   const at = new THREE.Vector3(); const turn = new THREE.Quaternion(); const scale = new THREE.Vector3(); const lit = new THREE.Vector3();
+  const lens = new THREE.Matrix4();
   let only = -1;      // the one cascade being drawn now, or -1 for both
   let plan = { near: true, far: true };
   let baking = false;
@@ -61,16 +62,21 @@ export function createSunShadows(sun, camera, reach) {
 
   const api = {
     on: true,
-    frame({ moving, walking, still, dist }) {
+    frame({ walking, still, loading, changed }) {
       frames += 1;
       camera.matrixWorld.decompose(at, turn, scale);
       const [n, f] = maps;
       n.since += 1; f.since += 1;
-      if (lit.distanceToSquared(sun.position) > 1e-10) { lit.copy(sun.position); n.since = f.since = Infinity; } // the sun moved
-      const off = (m) => [m.turn.angleTo(turn), m.at.distanceTo(at) / Math.max(1e-6, dist)];
-      const [nearTurn, nearShift] = off(n); const [farTurn, farShift] = off(f);
-      plan = cascadePlan({ sinceNear: n.since, sinceFar: f.since, nearTurn, nearShift, farTurn, farShift, moving, walking, still });
-      if (!shadow.map) { plan = { near: true, far: true }; }
+      const projection = camera.projectionMatrix;
+      const refit = !shadow.map || lit.distanceToSquared(sun.position) > 1e-10 ||
+        !lens.equals(projection);
+      if (refit) { lit.copy(sun.position); lens.copy(projection); }
+      const shift = (m, i) => m.at.distanceTo(at) / Math.max(1e-6, shadow._cascadeData[i].y);
+      plan = cascadePlan({
+        sinceNear: n.since, sinceFar: f.since, walking, still, loading, changed: changed || refit,
+        nearTurn: n.turn.angleTo(turn), farTurn: f.turn.angleTo(turn),
+        nearShift: shift(n, 0), farShift: shift(f, 1),
+      });
     },
     arm() {
       if (!api.on || !(plan.near || plan.far)) { shadow.needsUpdate = false; return; }

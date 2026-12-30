@@ -125,10 +125,14 @@ class _Service:
 
     def __init__(self, options: argparse.Namespace) -> None:
         from quotemem.agent.client import service_url
+        from quotemem.agent.demo_control import DEMO_BACKUP, check_folder, installation
         from quotemem.agent.settings import default_data_dir
 
         self.data_dir = (cast(Path | None, options.data_dir)
                          or default_data_dir(os.environ)).expanduser()
+        if installation(self.data_dir):
+            raise QuoteMemError("workspace_unsafe", DEMO_BACKUP)
+        check_folder(self.data_dir, demo=False)
         self.url = service_url(cast(str | None, options.url), os.environ, self.data_dir)
         self.timeout = cast(float, options.timeout_seconds)
 

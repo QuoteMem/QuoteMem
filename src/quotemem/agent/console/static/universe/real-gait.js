@@ -57,6 +57,12 @@ export function strideStart(gaps) {
    with the speed, and the feet never hurry. */
 export function gaitOf(strides) {
   const slowest = strides[0].natural * SLOW;
+  // A brisk walk can quicken before it turns into a run. Shorten the interval
+  // between footfalls first, keeping the recorded stride and its distance intact.
+  const beats = strides.map((s, i) => {
+    const flight = s.down?.every(([a, b]) => b - a < 0.5);
+    return i && s.down && !flight ? Math.min(s.duration, 0.78) : s.duration;
+  });
   // cycles since this foot stood under the body (-0.5..0.5), and when it comes down (end 0) or lifts (1) there
   const under = (phase, foot) => { const u = phase - foot / 2 + 0.5; return u - Math.floor(u) - 0.5; };
   const edge = (shares, foot, end) => {
@@ -69,9 +75,12 @@ export function gaitOf(strides) {
     shares(v) {
       const out = strides.map(() => 0); const pace = v / LIVELY;
       let i = 0;
-      while (i < strides.length - 1 && pace >= strides[i + 1].natural) { i += 1; }
+      while (i < strides.length - 1 && pace * beats[i + 1] >= strides[i + 1].length) {
+        i += 1;
+      }
       const now = strides[i]; const next = strides[i + 1]; const part = clamp(v / slowest, 0, 1);
-      const more = next ? Math.max(0, (pace * now.duration - now.length) / (next.length - now.length - pace * (next.duration - now.duration))) : 0;
+      const more = next ? Math.max(0, (pace * beats[i] - now.length)
+        / (next.length - now.length - pace * (beats[i + 1] - beats[i]))) : 0;
       out[i] = part * (1 - more); if (more) { out[i + 1] = part * more; }
       return out;
     },

@@ -1,35 +1,80 @@
-/* Browser preferences shared by the console and the universe. */
-globalThis.QMPrefs = Object.freeze({
-  tab: Object.freeze({
+/* The demo service marks its own documents. Its browser state belongs to this tab. */
+(function () {
+  const sample = !!globalThis.document?.documentElement?.hasAttribute?.("data-demo");
+  const prefix = "quotemem.sample.";
+  const tabKey = key => sample ? prefix + key : key;
+  const tab = Object.freeze({
     getItem: function (key) {
-      try { return window.sessionStorage.getItem(key); } catch (error) { return null; }
+      try { return window.sessionStorage.getItem(tabKey(key)); } catch (error) { return null; }
     },
     setItem: function (key, value) {
-      try { window.sessionStorage.setItem(key, value); } catch (error) { /* unavailable */ }
+      try { window.sessionStorage.setItem(tabKey(key), value); } catch (error) { /* unavailable */ }
     },
     removeItem: function (key) {
-      try { window.sessionStorage.removeItem(key); } catch (error) { /* unavailable */ }
+      try { window.sessionStorage.removeItem(tabKey(key)); } catch (error) { /* unavailable */ }
     }
-  }),
-  getItem: function (key, fallback) {
-    try { return window.localStorage.getItem(key); }
-    catch (error) {
-      if (fallback) {
-        return QMPrefs.tab.getItem(key);
+  });
+  globalThis.QMPrefs = Object.freeze({
+    sample, tab,
+    demo: () => import("./sample.js"),
+    async openDemo(t, call) {
+      // Open on the click, before loading the demo controls or starting the local service.
+      const page = window.open("about:blank", "_blank");
+      if (page) {
+        page.opener = null;
+        page.document.documentElement.lang = document.documentElement.lang;
+        page.document.title = t("sample.name");
+        const sheet = document.createElement("link");
+        sheet.rel = "stylesheet";
+        sheet.href = location.origin + "/console/universe/sample.css";
+        page.document.head.appendChild(sheet);
+        const message = document.createElement("strong");
+        message.textContent = t("sample.opening");
+        const progress = document.createElement("progress");
+        progress.setAttribute("aria-label", message.textContent);
+        page.document.body.className = "sample-opening";
+        page.document.body.appendChild(message);
+        page.document.body.appendChild(progress);
       }
-      return null;
-    }
-  },
-  setItem: function (key, value, fallback) {
-    try {
-      if (value === null) { window.localStorage.removeItem(key); }
-      else { window.localStorage.setItem(key, value); }
-      return true;
-    } catch (error) {
-      if (fallback) {
-        QMPrefs.tab.setItem(key, value);
+      try {
+        const demo = await this.demo();
+        await demo.open(t, call, page);
+      } catch (error) {
+        if (page && !page.closed) { page.document.body.textContent = t("sample.open_error"); }
       }
-      return false;
+    },
+    resetSample() {
+      try {
+        const storage = window.sessionStorage;
+        for (let i = storage.length - 1; i >= 0; i--) {
+          const key = storage.key(i);
+          if (key?.startsWith(prefix)) { storage.removeItem(key); }
+        }
+      } catch (error) { /* no changes are kept when storage is blocked */ }
+    },
+    getItem: function (key, fallback) {
+      if (sample) {
+        const value = tab.getItem(key);
+        if (value !== null) { return value; }
+        if (key === "quotemem.universe.skin") { return "real"; }
+        return null;
+      }
+      try { return window.localStorage.getItem(key); }
+      catch (error) { return fallback ? tab.getItem(key) : null; }
+    },
+    setItem: function (key, value, fallback) {
+      if (sample) {
+        if (value === null) { tab.removeItem(key); } else { tab.setItem(key, value); }
+        return tab.getItem(key) === value;
+      }
+      try {
+        if (value === null) { window.localStorage.removeItem(key); }
+        else { window.localStorage.setItem(key, value); }
+        return true;
+      } catch (error) {
+        if (fallback) { tab.setItem(key, value); }
+        return false;
+      }
     }
-  }
-});
+  });
+})();

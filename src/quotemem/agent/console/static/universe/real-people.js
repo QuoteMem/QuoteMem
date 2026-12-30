@@ -1,6 +1,6 @@
 /* The real skin's people and animals.
 
-   The rigged characters arrive with Phong materials (blind to image-based light). Each becomes a
+   Each indexed skin has a cloth tag per vertex. Each material becomes a
    physically based material: its colour and normal maps, a roughness read from its own specular
    map (shiny eyes and lips, matte cloth), skin found by its colour and lit with a soft wrap of
    warm light (light scattering under the skin), hair and lashes cut by their alpha with smooth
@@ -10,6 +10,7 @@
    crowd.update(subjects, dt) decides per frame who casts shadows and who animates at full rate. */
 
 import * as THREE from "./three.js";
+import { ADULTS } from "./figure-cast.js";
 import { SUN_ALL, SUN_FACING } from "./real-light.js";
 
 const SKIN_WRAP = new THREE.Color(1.0, 0.42, 0.3);   // the colour light takes under skin
@@ -32,82 +33,18 @@ function sunCapturingLights() {
 // on every silhouette
 export const SUN_SIDE = { value: 0 };
 
-// Each body map packs separate UV islands for the garments, shoes and exposed skin.
-// Mark the top (1) and trousers (2), leaving skin and accessories at zero. The hoodie (3),
-// tweed (4) and denim (5) have additional details to keep in the fragment shader.
-// Coordinates run from the top and the nearer side of the atlas on a 512-unit grid.
-// The shoes share space with sleeves on the men's maps. Height in the bind pose separates them.
-function garment(name, x, y, z) {
-  switch (name) {
-    case "f001_body": // shirt, rolled sleeves and jeans
-      if (y > 290 && x < 160) { return 2; }
-      if (x > 242 && y > 235 && y < 268 && z < 139 && x > 0.45 * y + 132) { return 0; }
-      return (x > 114 && y > 135) || x > 162 || (x < 14 && y > 137) ? 1 : 0;
-    case "f011_body": // knit dress, leaving the belt and neckline alone
-      if (x > 240 && y > 258 && y < 302 && z < 139) { return 0; }
-      return x > 163 || y > 201 && y < 313 ? 1 : 0;
-    case "f017_body": // cardigan and jeans
-      if (y > 285 && x < 158) { return 2; }
-      if ((x > 240 && y > 218 && y < 268 && x > y - 13) || (y > 490 && z < 100)) { return 0; }
-      return x > 158 || y > 142 && y < 260 ? 1 : 0;
-    case "m004_body": // tweed jacket over a red shirt
-      if (x < 160 && y < 222) { return 2; }
-      if (x > 130 && x < 178 && z > 145) { return 0; }
-      return z > 75 && (x > 175 || y < 425) && y < 480 ? 4 : 0;
-    case "m007_body": // denim jacket over a white T-shirt
-      if (x < 150 && y < 223) { return 2; }
-      return z > 80 && y > 45 && (x > 140 || y < 425) ? 5 : 0;
-    case "m022_body": // only the blue panels of the hoodie
-      if (x < 150 && y < 223) { return 2; }
-      return z > 80 && (x > 145 || y < 430) ? 3 : 0;
-    default: return 0;
-  }
-}
-
-// One byte per vertex on the shared, unindexed FBX mesh. Mark whole triangles at their
-// UV centres so filtering, mip levels and animated poses cannot move a garment edge.
-function markCloth(geometry, materials) {
-  if (geometry.hasAttribute("cloth")) { return; }
-  const { uv, position } = geometry.attributes;
-  const tags = new Uint8Array(position.count);
-  for (const { start, count, materialIndex } of geometry.groups) {
-    const name = materials[materialIndex].name;
-    if (!name.endsWith("_body")) { continue; }
-    for (let i = start; i < start + count; i += 3) {
-      const x = (uv.getX(i) + uv.getX(i + 1) + uv.getX(i + 2)) * 512 / 3;
-      const y = 512 - (uv.getY(i) + uv.getY(i + 1) + uv.getY(i + 2)) * 512 / 3;
-      const z = (position.getZ(i) + position.getZ(i + 1) + position.getZ(i + 2)) / 3;
-      tags.fill(garment(name, Math.min(x, 512 - x), y, z), i, i + 3);
-    }
-  }
-  geometry.setAttribute("cloth", new THREE.BufferAttribute(tags, 1));
-
-  // The FBX alternates body and head in up to eighteen runs. Index the same triangles once
-  // per material so each person needs only two or three draws, including in the shadow pass.
-  const groups = geometry.groups.slice();
-  const order = new Uint16Array(position.count);
-  let at = 0;
-  geometry.clearGroups();
-  materials.forEach((_, index) => {
-    const first = at;
-    for (const group of groups) {
-      if (group.materialIndex !== index) { continue; }
-      for (let i = 0; i < group.count; i++) { order[at++] = group.start + i; }
-    }
-    if (at > first) { geometry.addGroup(first, at - first, index); }
-  });
-  geometry.setIndex(new THREE.BufferAttribute(order, 1));
-}
-
 // The colour of a cloth with this tag in these fabrics; a top of zero leaves it as it was.
 export const DYED = /* glsl */ `
   vec3 qmDyed(vec3 original, float cloth, vec3 top, vec3 legs) {
     if (cloth < 0.5 || top.r <= 0.0) { return original; }
-    vec3 dye = abs(cloth - 2.0) < 0.5 ? legs : top;
+    vec3 dye = (abs(cloth - 2.0) < 0.5 || cloth > 6.5) ? legs : top;
     // Preserve the brass buttons, red shirt and the hoodie's black and white bands.
     vec3 sc = sqrt(max(original, 0.0));
     float amount = 0.94;
-    if (cloth > 4.5) { amount *= 1.0 - smoothstep(0.0, 0.08, sc.r - sc.b); }
+    // Denim below the belt, red panels between the white stripes.
+    if (cloth > 6.5) { amount *= smoothstep(0.01, 0.05, sc.b - sc.r); }
+    else if (cloth > 5.5) { amount *= smoothstep(0.06, 0.19, sc.r - sc.g); }
+    else if (cloth > 4.5) { amount *= 1.0 - smoothstep(0.0, 0.08, sc.r - sc.b); }
     else if (cloth > 3.5) { amount *= 1.0 - smoothstep(0.04, 0.10, sc.r - sc.g); }
     else if (cloth > 2.5) { amount = smoothstep(0.06, 0.22, sc.b - sc.r); }
     float weave = dot(original, vec3(0.213, 0.715, 0.072));
@@ -124,8 +61,9 @@ function personShader(std, spec, outfit) {
     sh.uniforms.uWrap = { value: SKIN_WRAP };
     sh.uniforms.uSunSide = SUN_SIDE;
     sh.vertexShader = sh.vertexShader
-      .replace("#include <common>", "#include <common>\nattribute float cloth; varying float vCloth;")
-      .replace("#include <begin_vertex>", "#include <begin_vertex>\nvCloth = cloth;");
+      .replace("#include <common>",
+        "#include <common>\nattribute float _cloth; varying float vCloth;")
+      .replace("#include <begin_vertex>", "#include <begin_vertex>\nvCloth = _cloth;");
     sh.fragmentShader = sh.fragmentShader
       .replace("#include <common>", `#include <common>
         uniform sampler2D uSpec; uniform vec3 uTop, uLegs, uWrap; uniform float uSunSide;
@@ -184,12 +122,9 @@ function hairMaterial(m) {
     sheen: 0.6, sheenRoughness: 0.35, sheenColor: new THREE.Color(0.55, 0.42, 0.3),
     anisotropy: 0.7, anisotropyRotation: Math.PI / 2, specularIntensity: 0.6,
   });
-  // The grey crop is painted in full on the head. The extra cards sit flush
-  // against its sides and show their rectangular edges in grazing light.
-  if (m.name === "m004_opacity") { hair.visible = false; }
   // These cards add curls and loose strands over already lit hair. A second
   // highlight traces their edges, especially on the back of the bun.
-  if (m.name === "f011_opacity" || m.name === "f017_opacity") {
+  if (/^(f011|f014|f017|f018|m009)_opacity$/.test(m.name)) {
     hair.sheen = 0;
     hair.anisotropy = 0;
     hair.specularIntensity = 0;
@@ -215,7 +150,6 @@ export function dressPerson(root, outfit = ORIGINAL) {
     }
     o.frustumCulled = Boolean(o.boundingSphere && o.boundingSphere.radius > 0);
     const list = Array.isArray(o.material) ? o.material : [o.material];
-    markCloth(o.geometry, list);
     const out = list.map((m) => {
       const name = (m.name || "") + " " + ((m.map && m.map.name) || "");
       const cut = Boolean(m.alphaMap) || /opacity|lash|hair/i.test(name);
@@ -265,6 +199,14 @@ const SCARF_FIT = {
   f011: [0.25, 0.7, 0.82, 0.87, 1],
   f017: [0.4, 0.9, 0.94, 0.74, 1.1],
   m004: [0.55, 0.2, 1.05, 1, 1.01],
+  f009: [0.42, 0.74, 0.91, 0.83, 0.99],
+  f014: [0.64, 1.25, 0.88, 0.86, 0.96],
+  f015: [1, 1, 0.95, 0.91, 1.01],
+  f018: [0.5, 0.81, 0.94, 0.85, 0.99],
+  m006: [1.1, 1.45, 0.83, 0.96, 0.89],
+  m018: [0.58, 0.35, 1, 0.96, 1.05],
+  m024: [1.5, 0.82, 0.93, 0.95, 1.02],
+  m009: [0.6, 0.5, 1.1, 0.96, 1.06],
   m022: [2, 1.75, 0.72, 1, 0.83],
 };
 
@@ -365,7 +307,8 @@ export function personContact(inner, person, mats) {
   const v = new THREE.Vector3();
   return {
     meshes: [hip, ...feet.map(([, m]) => m)],
-    update() {
+    update(prone = 0) {
+      hip.scale.z = hip.scale.x + prone * 1.2;
       if (bones.hip) { bones.hip.getWorldPosition(v); inner.worldToLocal(v); hip.position.set(v.x, 0.011, v.z); }
       for (const [b, m] of feet) {
         if (!b) { m.visible = false; continue; }
@@ -394,10 +337,12 @@ export function postureRig(person, h) {
   // frame's offset pose, so the offset goes on the pose the clip gave, never on top of itself
   const state = offsets.map(([b, off]) => ({ b, off, base: b.quaternion.clone(), out: new THREE.Quaternion(), set: false }));
   return {
-    apply() {
+    apply(rest = 1) {
       for (const s of state) {
         if (!s.set || !s.b.quaternion.equals(s.out)) { s.base.copy(s.b.quaternion); }
-        s.b.quaternion.copy(s.out.copy(s.base).multiply(s.off));
+        s.out.copy(s.base);
+        if (rest > 0) { s.out.multiply(q.identity().slerp(s.off, rest)); }
+        s.b.quaternion.copy(s.out);
         s.set = true;
       }
     },
@@ -441,6 +386,18 @@ const FABRICS = [
   [0.064, 0.011, [0x333e4e, 0x302b28], [0x77563e, 0x1d2229], [0x374a3b, 0x282324]], // tweed
   [0.055, 0.14, [0x694139, 0x39424a], [0x404d3c, 0x484f59], [0x967e5d, 0x333539]], // denim
   [0.035, 0.036, [0x12615b, 0x292e39], [0x5b4070, 0x394555], [0x84352e, 0x3f3834]], // hoodie
+  [0.48, 0.045, [0x987645, 0x3c4650], [0x576071, 0x433427], [0x944d38, 0x352f29]], // vest
+  [0.029, 0.011, [0x33505c, 0x252830], [0x6b4535, 0x362e29], [0x4f3b52, 0x242733]], // blazer
+  [0.019, 0.054, [0x67452c, 0x313d51], [0x234354, 0x55483c], [0x52323d, 0x272b31]], // leather
+  [0.117, 0.006, [0x416263, 0x202535], [0x875147, 0x363036], [0x486188, 0x201f20]], // coat
+  [0.71, 0.117, [0xa7c5d8, 0x3f4c64], [0xd2bfac, 0x36434a], [0xc3cfb1, 0x544c40]], // tie
+  [0.011, 0.009, [0x283445, 0x283445], [0x493438, 0x493438], [0x36423b, 0x36423b]], // suit
+  [0.058, 0.021, [0x205a76, 0x243244], [0x406644, 0x352e30], [0xa06828, 0x303239]], // track
+  [0.092, 0.009, [0x795670, 0x2d242a], [0x5e7866, 0x35312d], [0x8c644b, 0x232c38]], // skirt
+  [0.126, 0.43, [0x27788a, 0x7e96ae], [0xb64b38, 0x616779], [0x7351a9, 0x88a1b0]], // tee
+  [0.131, 0.04, [0x206a84, 0x383a58], [0xb33937, 0x484038], [0x459365, 0x455070]], // jersey
+  [0.071, 0.035, [0x284565, 0x333042], [0x774756, 0x363d55], [0x406d70, 0x304648]], // tunic
+  [0.117, 0.26, [0x3a835e, 0x4d5661], [0xbd6039, 0x637690], [0x81528a, 0x5c819c]], // jumper
 ];
 const COLOURS = FABRICS[0].length - 1;
 
@@ -456,12 +413,47 @@ function colour(outfit, slot) {
   [outfit.top.value, outfit.legs.value] = fabric(outfit.pick, slot);
 }
 
-// The user's figure first, then first mention and id. Count what is actually worn, including
-// choices. Only the current listing is needed: a later arrival never changes an earlier pick.
-export function createWardrobe(people, { avatars, userAvatar, words, figure, hash }) {
+// The nearest walkers get first choice of faces and colours absent among the memories.
+export function streetOutfits(neighbours, turn, count = ADULTS.length) {
+  const scores = ADULTS.map((_, pick) => ({
+    pick, rank: (pick + turn) % ADULTS.length, slots: Array(COLOURS).fill(0),
+  }));
+  for (const { pick, slot, distance } of neighbours) {
+    if (!scores[pick]) { continue; }
+    scores[pick].rank += ADULTS.length * (1 + 20 / (1 + distance));
+    scores[pick].slots[slot]++;
+  }
+  scores.sort((a, b) => a.rank - b.rank);
+  return scores.slice(0, count).map(({ pick, slots }) => {
+    let slot = (turn + pick) % COLOURS;
+    const fewest = Math.min(...slots);
+    while (slots[slot] !== fewest) { slot = (slot + 1) % COLOURS; }
+    return { pick, slot };
+  });
+}
+
+// The user's figure first, then first mention and id. Reserve saved choices before free picks.
+export function createWardrobe(people, { avatars, userAvatar, preference, figure, hash }) {
   const outfits = new Map();
   const used = avatars.map(() => 0);
+  const saved = avatars.map(() => 0);
   const slots = avatars.map(() => Array.from({ length: COLOURS }, () => new Set()));
+  const waiting = { true: 0, false: 0 };
+
+  function reserve({ pick, female, child } = {}, count) {
+    if (pick != null) { saved[pick] += count; }
+    else if (!child && female !== undefined) { waiting[female] += count; }
+  }
+
+  // A free pick can take either side unless only one has room after the known people.
+  function spare() {
+    const left = { true: 0, false: 0 };
+    avatars.forEach(({ female, child }, i) => {
+      if (!child && !used[i] && !saved[i]) { left[female] += 1; }
+    });
+    const women = left.true > waiting.true, men = left.false > waiting.false;
+    return women === men ? undefined : women;
+  }
 
   // Only the user always wears the original fabric. Make room by moving one
   // other wearer to an available colour, keeping their figure and uniforms.
@@ -472,10 +464,11 @@ export function createWardrobe(people, { avatars, userAvatar, words, figure, has
     colour(other, slot);
   }
 
+  const adultCount = avatars.filter(a => !a.child).length;
   function wear(id, outfit, pick) {
     const rack = slots[pick];
     const least = Math.min(...rack.map((s) => s.size));
-    let slot = id === "user" ? 0 : hash(id, avatars.length) % COLOURS;
+    let slot = id === "user" || avatars[pick].child ? 0 : hash(id, adultCount) % COLOURS;
     while (rack[slot].size > least) { slot = (slot + 1) % COLOURS; }
     if (id === "user" && slot !== 0) {
       recolour(rack, rack[0], slot);
@@ -490,29 +483,36 @@ export function createWardrobe(people, { avatars, userAvatar, words, figure, has
     colour(outfit, slot);
   }
 
-  function place(id) {
+  function place(id, pref) {
     if (outfits.has(id)) { return outfits.get(id); }
     const outfit = {};
     outfits.set(id, outfit);
     if (id === "user") {
       outfit.auto = userAvatar;
     } else {
-      const she = words(id);
+      pref ??= preference?.(id);
+      const she = pref?.female ?? spare();
       let best = Infinity;
       avatars.forEach((a, i) => {
-        if (she !== undefined && she !== a.female) { return; }
-        const score = used[i] + hash(id, i) / 4294967296;
+        if (a.child || (she !== undefined && she !== a.female)) { return; }
+        // Fewest wearers first, then avoid a later saved pick. The hash breaks ties.
+        const score = 2 * used[i] + Number(saved[i] > 0) + hash(id, i) / 4294967296;
         if (score < best) { best = score; outfit.auto = i; }
       });
     }
-    wear(id, outfit, figure(id, outfit.auto));
+    wear(id, outfit, figure(id, outfit.auto, pref));
     return outfit;
   }
 
   place("user");
-  people.filter((p) => p.type === "person" && Number.isFinite(p.first))
+  const line = people.filter((p) => p.type === "person" && Number.isFinite(p.first))
     .sort((a, b) => a.first - b.first || (a.id < b.id ? -1 : 1))
-    .forEach((p) => place(p.id));
+    .map(({ id }) => ({ id, pref: preference?.(id) }));
+  for (const { pref } of line) { reserve(pref, 1); }
+  for (const { id, pref } of line) {
+    reserve(pref, -1);
+    place(id, pref);
+  }
 
   // A card changes just its person. If a colour opens up in an overcrowded group, give it
   // to the last person sharing the busiest colour, without changing anyone else's figure.

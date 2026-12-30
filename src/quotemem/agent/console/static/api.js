@@ -7,14 +7,20 @@
   "use strict";
   var QM = window.QM = window.QM || {};
   QM.phone = window.location?.protocol === "https:";
+  QM.sample = !!globalThis.QMPrefs?.sample;
   var BASE = "api/";
   var KEY_STORE = "quotemem.console.key";
   var key = null;
-  try { key = (QM.phone ? window.localStorage : window.sessionStorage).getItem(KEY_STORE); } catch (e) { key = null; }
+  function pageStore() {
+    if (QM.sample) { return QMPrefs.tab; }
+    return QM.phone ? window.localStorage : window.sessionStorage;
+  }
+  function addStore() { return QM.sample ? QMPrefs.tab : window.localStorage; }
+  try { key = pageStore().getItem(KEY_STORE); } catch (e) { key = null; }
   function setKey(value) {
     key = typeof value === "string" && /^[0-9a-f]{64}$/.test(value) ? value : null;
     try {
-      if (key) { (QM.phone ? window.localStorage : window.sessionStorage).setItem(KEY_STORE, key); } else { (QM.phone ? window.localStorage : window.sessionStorage).removeItem(KEY_STORE); }
+      if (key) { pageStore().setItem(KEY_STORE, key); } else { pageStore().removeItem(KEY_STORE); }
     } catch (e) { /* storage may be unavailable: the key stays in memory */ }
   }
 
@@ -69,6 +75,7 @@
         error.retryAfter = Number(response.headers?.get("Retry-After")) || (code === "photos_settling" ? 1 : 0);
         if (response.status === 401 && route !== "session") { emit("session", error); }
         if (error.starting) { emit("starting", error); }
+        if (route === "add" || route === "forget/prepare") { QM.demo?.chatFailed(); }
         if (code === "storage_failed" || code === "storage_full" || code === "disk_full") {
           emit("storage", error);
         }
@@ -136,7 +143,7 @@
      memory universe page (in another tab of this browser) reloads: it listens for a change of this key. Only a time is stored. */
   var CHANGED_STORE = "quotemem.console.changed";
   function changed(data) {
-    try { window.localStorage.setItem(CHANGED_STORE, String(Date.now())); } catch (e) { /* storage may be unavailable */ }
+    try { addStore().setItem(CHANGED_STORE, String(Date.now())); } catch (e) { /* unavailable */ }
     return data;
   }
 
@@ -182,7 +189,7 @@
 
   function keptAdds() {
     try {
-      var kept = JSON.parse(window.localStorage.getItem(ADDS_STORE));
+      var kept = JSON.parse(addStore().getItem(ADDS_STORE));
       return (Array.isArray(kept) ? kept : []).filter(function (k) {
         return k && k.body && typeof k.body.request_id === "string" && typeof k.body.text === "string";
       });
@@ -195,7 +202,8 @@
     var kept = keptAdds().filter(function (k) { return k.body.request_id !== add.body.request_id; });
     if (keep) { kept.push({ at: add.at, saved: add.saved, body: add.body }); }
     try {
-      if (kept.length) { window.localStorage.setItem(ADDS_STORE, JSON.stringify(kept)); } else { window.localStorage.removeItem(ADDS_STORE); }
+      if (kept.length) { addStore().setItem(ADDS_STORE, JSON.stringify(kept)); }
+      else { addStore().removeItem(ADDS_STORE); }
     } catch (e) { /* storage may be unavailable: this page still follows the Add */ }
     add.kept = keep && isKept(add);
   }
@@ -355,7 +363,7 @@
        next neither reads nor sends it. */
     logout: function () {
       afterWrite = null;
-      try { window.localStorage.removeItem(ADDS_STORE); } catch (e) { /* storage may be unavailable */ }
+      try { addStore().removeItem(ADDS_STORE); } catch (e) { /* storage may be unavailable */ }
       drop(adds.slice());
       return request("POST", "logout", {}).then(function (data) { setKey(null); return data; });
     },
@@ -372,6 +380,7 @@
         "&limit=" + encodeURIComponent(String(limit || 500)));
     },
     users: function () { return read("users"); },
+    demo: function (body) { return request(body ? "POST" : "GET", "demo", body); },
     /* {name, text}: a report file about what the service did and what failed. */
     report: function () { return read("report"); },
     /* {faults: [...]}: the last faults, from the same log. */

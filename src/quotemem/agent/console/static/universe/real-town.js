@@ -31,6 +31,7 @@ import * as THREE from "./three.js";
 import { LAYER, TILE, LAYERS, townTextureData, railingData } from "./real-town-tex.js";
 import * as G from "./real-town-glsl.js";
 import { lane } from "./real-life.js";
+import { kerbSlots } from "./real-streets.js";
 
 const now = () => (typeof performance !== "undefined" ? performance : Date).now();
 export function townHash(str, salt = 0) {
@@ -1088,6 +1089,7 @@ function buildTown(plan, { signCount = SIGNS.length } = {}) {
     solid.poly(blk.inner.map(([x, z]) => [x, KY + 0.005, z]), blk.inner.map(([x, z]) => [x, z]), 0.6, [0, 1, 0]);
   }
   // lane marks and zebra crossings: near and middle streets only
+  const crossings = [];
   setM(solid, LAYER.paint, 0, 0.3, SOLID_FLAG.paint); solid.col = [0.8, 0.79, 0.76];
   const warp = plan.warp;
   const mark = (x0, z0, x1, z1, w) => {
@@ -1105,6 +1107,9 @@ function buildTown(plan, { signCount = SIGNS.length } = {}) {
       if (Math.abs(x) < parkX && z1 < parkZ + 1) { continue; }
       if (Math.hypot(x, (z0 + z1) / 2) > reach) { continue; }
       for (let z = z0 + 6.5; z < z1 - 6.5; z += 6) { mark(x, z, x, z + 3, 0.13); }
+      if (Math.hypot(x, z0) < 330) {
+        crossings.push([-1, 1].map(side => warp(x + side * (R / 2 + 1), z0 + 2.3)));
+      }
       if (Math.hypot(x, z0) < 330) { for (let s = -R / 2 + 1; s < R / 2 - 0.6; s += 1.1) { mark(x + s, z0 + 0.8, x + s, z0 + 3.8, 0.55); } }
     }
   }
@@ -1115,6 +1120,9 @@ function buildTown(plan, { signCount = SIGNS.length } = {}) {
       if (x1 > -parkX && x0 < parkX && z < parkZ) { continue; }
       if (Math.hypot((x0 + x1) / 2, z) > reach) { continue; }
       for (let x = x0 + 6.5; x < x1 - 6.5; x += 6) { mark(x, z, x + 3, z, 0.13); }
+      if (Math.hypot(x0, z) < 330) {
+        crossings.push([-1, 1].map(side => warp(x0 + 2.3, z + side * (R / 2 + 1))));
+      }
       if (Math.hypot(x0, z) < 330) { for (let s = -R / 2 + 1; s < R / 2 - 0.6; s += 1.1) { mark(x0 + 0.8, z + s, x0 + 3.8, z + s, 0.55); } }
     }
   }
@@ -1167,10 +1175,9 @@ function buildTown(plan, { signCount = SIGNS.length } = {}) {
       const a = c[i]; const b = c[(i + 1) % 4]; const L = Math.hypot(b[0] - a[0], b[1] - a[1]);
       const ux = (b[0] - a[0]) / L; const uz = (b[1] - a[1]) / L;
       let nx = -uz; let nz = ux; if ((a[0] - bx) * nx + (a[1] - bz) * nz < 0) { nx = -nx; nz = -nz; }
-      for (let s = 7.5; s < L - 7.5; s += 5.4 + rr() * 0.8) {
-        if (rr() < 0.38) { continue; }
+      kerbSlots(L, rr, s => {
         cars.push([a[0] + ux * s + nx * 1.15, a[1] + uz * s + nz * 1.15, Math.atan2(-uz, ux) + (rr() - 0.5) * 0.05, rr()]);
-      }
+      });
     }
   }
   /* the two landmarks: a brick bell tower with a clock and a belfry, a stone church with a dome */
@@ -1267,7 +1274,8 @@ function buildTown(plan, { signCount = SIGNS.length } = {}) {
     }
   }
 
-  return { solid, facade, glass, rail, sign, far: plan.far, lamps, bollards, cafes, umbrellas, benches, boats, cars, counts };
+  return { solid, facade, glass, rail, sign, far: plan.far, lamps, bollards, cafes, umbrellas,
+    benches, boats, cars, crossings, counts };
 }
 
 // the wall of a facade between u0..u1 and v0..v1, cut by rectangular openings, split at breaks
@@ -1568,7 +1576,10 @@ export function townKit(opts) {
   const streets = plan.blocks.filter(b => b.minD < Math.max(plan.frame.parkX, plan.frame.parkZ) * 1.5 + 320)
     .map(b => ({ corners: b.corners, walls: b.kind === "park" ? null : b.outer || b.corners,
       yard: b.inner, roofs: roofs.get(b) || [] }));
-  return { streets, frame: plan.frame, nearR: plan.nearR, midR: plan.midR, treeSpots: plan.treeSpots, counts: built.counts, boats: built.boats, cars: built.cars, surfaces, copies, textures, ms: { plan: plan.ms, build, textures: now() - tTex } };
+  return { streets, crossings: built.crossings, frame: plan.frame, nearR: plan.nearR,
+    midR: plan.midR, treeSpots: plan.treeSpots, counts: built.counts, boats: built.boats,
+    cars: built.cars, surfaces, copies, textures,
+    ms: { plan: plan.ms, build, textures: now() - tTex } };
 }
 
 // the scene's lights, the sun's own cut to qmSun by what `code` says of it

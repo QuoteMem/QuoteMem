@@ -13,14 +13,13 @@
    the cars in its streets real-cars.js.
    Without the files the scene still draws, with a plain warm sky.
 
-   createAssets() → assets: fbx(file), gltf(file), model(file), hdr(file), texture(file, srgb),
+   createAssets() → assets: avatar(name), gltf(file), model(file), hdr(file), texture(file, srgb),
    material(name, opts), ready, base.
    createEnvironment(ctx) → env: sun, sunDir, span, fog, makeThing(type, h), box(...), stone,
    frame(dt, t, reduced, walking), ready, coreReady (the place is in), arrivals (real-grow.js), post (the
    frame after the scene), lineupLight(at), dispose(). */
 
 import * as THREE from "./three.js";
-import { FBXLoader } from "./three-fbx-loader.js";
 import { GLTFLoader } from "./three-gltf-loader.js";
 import { HDRLoader } from "./three-hdr-loader.js";
 import * as SkeletonUtils from "./three-skeleton-utils.js";
@@ -30,10 +29,11 @@ import { SunLight } from "./three-sun-light.js";
 import { LightProbeGridWebGL } from "./three-light-probe-grid-webgl.js";
 import { createRealPost } from "./real-post.js";
 import { mappedCity, waterfront } from "./real-city.js";
+import { createBikes } from "./real-bikes.js";
 import { createTown, unitBench } from "./real-town.js";
 import { createFleet } from "./real-cars.js";
 import { loadDrivers } from "./real-seat.js";
-import { createCuller } from "./real-cull.js";
+import { createCuller, keepTransforms } from "./real-cull.js";
 import { createGrower, createArrivals, slices } from "./real-grow.js";
 import { createSunShadows } from "./real-shadows.js";
 import { createBakePace } from "./real-budget.js";
@@ -41,16 +41,16 @@ import { patchLights, createPacker, gridOff } from "./real-light.js";
 
 patchLights(); // before any of this look's materials compiles
 
-// the shipped files sit flat beside this module (real-*.glb, .fbx, .webp, .hdr and real-avatars.json:
+// the shipped files sit flat beside this module (real-*.glb, .webp, .hdr and real-avatars.json:
 // the people, their clips, the pets, the props, the scanned surfaces and the sky)
 export const SHIPPED = new URL("./", import.meta.url).href;
-const BLANK = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==";
 const UP = new THREE.Vector3(0, 1, 0);
 export const SKY = Object.freeze({
   hdr: "real-sky.hdr",                    // light and reflections (a sky-only panorama, 512 x 256)
   plate: "real-sky-plate.webp",           // the backdrop (4096 x 2048)
   plateSmall: "real-sky-plate-small.webp", // the backdrop on the low tier and on light devices (2048 x 1024)
 });
+const EVEN_LIGHT = 2.16; // ten of the old lamps: the pictures the look was judged by had ten people
 const SUN_MIN_ELEVATION = THREE.MathUtils.degToRad(9);
 export const EXPOSURE = 0.92;
 
@@ -76,28 +76,46 @@ function canvasTexture(c, srgb = true) {
 
 /* Assets: one loader set for the shipped files beside this module ---- */
 export function createAssets() {
-  const texMap = {};
-  const manager = new THREE.LoadingManager();
-  manager.setURLModifier((url) => {
-    if (!/\.tga$/i.test(url)) { return url; }
-    const name = url.split(/[\\/]/).pop();
-    for (const who in texMap) { if (texMap[who][name]) { return SHIPPED + texMap[who][name]; } }
-    return BLANK; // a map the build does not carry: a plain pixel, never a failed request
-  });
-  manager.addHandler(/\.tga$/i, new THREE.TextureLoader(manager));
-  const fbx = new FBXLoader(manager);
   const gltf = new GLTFLoader();
   const textures = new THREE.TextureLoader();
   const cache = new Map();
-  // real-avatars.json: {avatar: {"name.tga": "real-avatar-name.webp"}}: the maps each person's FBX names
-  async function maps() {
-    try { const r = await fetch(SHIPPED + "real-avatars.json"); if (r.ok) { Object.assign(texMap, await r.json()); } } catch (e) { /* plain pixels */ }
+  const maps = fetch(SHIPPED + "real-avatars.json").then(r => r.json()).catch(() => ({}));
+
+  // One indexed skin, with a contiguous run for each material. Only worn figures need maps.
+  function surface(name) {
+    const load = kind => textures.load(SHIPPED + `real-avatar-${name}_${kind}.webp`);
+    const m = new THREE.MeshStandardMaterial({ name, map: load("color") });
+    if (!name.endsWith("_opacity")) {
+      m.normalMap = load("normal");
+      m.specularMap = load("specular");
+    }
+    return m;
   }
   function once(key, make) { if (!cache.has(key)) { cache.set(key, make().catch(() => null)); } return cache.get(key); }
   return {
-    ready: maps(),
-    fbx(file) { return once(file, () => fbx.loadAsync(SHIPPED + file)); },
-    gltf(file) { return once(file, async () => (await gltf.loadAsync(SHIPPED + file)).scene); },
+    ready: maps,
+    avatar(name) {
+      return once(name, async () => {
+        const file = `real-avatar-${name}.glb`;
+        const [base, groups] = await Promise.all([this.gltf(file), maps]);
+        const mesh = base.getObjectByProperty("isSkinnedMesh", true);
+        const g = mesh.geometry;
+        let start = 0;
+        mesh.material = groups[name].map(([part, count], i) => {
+          g.addGroup(start, count, i);
+          start += count;
+          return surface(part);
+        });
+        // The inverse binds restore the centimetres of the quantized points.
+        g.boundingSphere.center.multiplyScalar(200);
+        g.boundingSphere.radius *= 200;
+        return base;
+      });
+    },
+    gltf(file, base = SHIPPED) {
+      const url = base + file;
+      return once(url, async () => (await gltf.loadAsync(url)).scene);
+    },
     // a shipped model with its animations (scene.animations), a bump map named in a material's extras
     model(file) {
       return once("model:" + file, async () => {
@@ -294,11 +312,15 @@ function withSkyBehind(mat) {
 }
 
 // a material's own shader hook and the aerial fog, chained
-function withAir(mat, key) {
+function withAir(mat, key, season) {
   const own = mat.onBeforeCompile;
-  mat.onBeforeCompile = (sh, r) => { if (own && own !== THREE.Material.prototype.onBeforeCompile) { own(sh, r); } aerial(sh); };
+  mat.onBeforeCompile = (sh, r) => {
+    if (own && own !== THREE.Material.prototype.onBeforeCompile) { own(sh, r); }
+    season?.surface(sh);
+    aerial(sh);
+  };
   const ownKey = mat.customProgramCacheKey.bind(mat);
-  mat.customProgramCacheKey = () => ownKey() + "|air|" + key;
+  mat.customProgramCacheKey = () => ownKey() + "|air|" + key + (season ? "|snow" : "");
   return mat;
 }
 
@@ -354,7 +376,8 @@ export function buildFarShore({ site, keep, quayZ, distance = 1450, air }) {
   return { buildings: list.length };
 }
 /* The environment ---- */
-export function createEnvironment({ stage, assets, site, M, plazaR, awayDir, rightDir, flat, keep, disposed, bakeHidden = [], figures = [], vegetation, twin = null }) {
+export function createEnvironment({ stage, assets, site, M, plazaR, awayDir, rightDir, flat, keep,
+  disposed, bakeHidden = [], figures = [], waterfrontProps, vegetation, twin = null }) {
   const { scene, renderer, camera } = stage;
   const culler = createCuller(camera); // copies of plants, lamps and benches out of view are not drawn
   const tierAtLoad = stage.detail || "high";
@@ -367,7 +390,7 @@ export function createEnvironment({ stage, assets, site, M, plazaR, awayDir, rig
   const townGrown = twin ? Promise.resolve({ treeSpots: [] }) : grower.run("town", { plazaR, quayZ: -(plazaR + 4), quality: tierAtLoad, seed: 1 });
   const carsGrown = grower.run("cars")
     .catch((e) => { console.warn("real skin: no cars", e && e.message); return null; });
-  const driversReady = twin ? null : loadDrivers(assets, figures) // nobody else drives in a real place
+  const driversReady = loadDrivers(assets, figures)
     .then((got) => { if (got) { keep(got.map); } return got; })
     .catch((e) => { console.warn("real skin: no drivers", e && e.message); return null; });
   const parts = [];
@@ -375,8 +398,10 @@ export function createEnvironment({ stage, assets, site, M, plazaR, awayDir, rig
   // a real place (real-twin.js, only with ?twin=<site>): its chunks, ground and trees in place of the
   // procedural plaza, quay, water, town and far shore, and the sun where it really stands now
   const local = Boolean(twin?.pack);
-  const place = twin ? twin.create({ twin, site, renderer, keep, bakeHidden, arrivals,
-    air: local ? undefined : withAir, stone: () => stone, toneExposure: EXPOSURE }) : null;
+  const season = twin?.edition?.createSeason({ site, stage, M, keep, plazaR, bakeHidden });
+  const air = season ? (mat, key) => withAir(mat, key, season) : undefined;
+  const place = twin ? twin.create({ twin, site, renderer, keep, bakeHidden, arrivals, season,
+    air: local ? undefined : air || withAir, stone: () => stone, toneExposure: EXPOSURE }) : null;
   // the procedural ground: in the site, or held back for the twin (its paving put back if the pack cannot load)
   const land = place ? new THREE.Group() : site;
 
@@ -390,7 +415,7 @@ export function createEnvironment({ stage, assets, site, M, plazaR, awayDir, rig
   const sunDir = awayDir.clone().multiplyScalar(0.95).addScaledVector(rightDir, -0.22).normalize();
   sunDir.multiplyScalar(Math.cos(SUN_MIN_ELEVATION)).setY(Math.sin(SUN_MIN_ELEVATION)).normalize();
   // the sun: cascaded soft shadows fitted to the view (two cascades out to 160 m), shining from the
-  // panorama's own sun; no fill light: the rest is the sky and what the stone bounces (the probe grid)
+  // panorama's own sun; the rest is the sky, what the stone bounces (the probe grid) and the even light below
   const sun = new SunLight(0xffb070, 2.7);
   const span = plazaR * M * 1.08;
   sun.position.copy(sunDir);
@@ -402,8 +427,13 @@ export function createEnvironment({ stage, assets, site, M, plazaR, awayDir, rig
   sun.shadow.radius = local ? 1.1 : 2.6;
   const sunShadows = createSunShadows(sun, camera, (plazaR + 30) * M); // each cascade drawn only as often as it needs
   add(sun);
-  const fill = local ? new THREE.HemisphereLight(0xc3ddff, 0xffddbd, 0) : null;
+  const fill = local || season ? new THREE.HemisphereLight(0xc3ddff, 0xffddbd, 0) : null;
   if (fill) { add(fill); }
+  // Winter's sky and snow already supply the scene's even light.
+  if (!season) {
+    const even = new THREE.AmbientLight(0xffffff, EVEN_LIGHT);
+    add(even); bakeHidden.push(even);
+  }
   // the twin's sun: its real place in the sky for the site and the clock, its colour and strength
   // there (the site frame turned into the world: the root only scales); its sky: the panorama's light
   // and the backdrop set to the twin's one exposure model (real-twin.js), each by its own measured
@@ -413,13 +443,14 @@ export function createEnvironment({ stage, assets, site, M, plazaR, awayDir, rig
   let twinSky = 0; // the sky's horizontal irradiance in the scene's units
   const skyOwn = { hdr: 0, plate: 0 }; // the panorama's and the backdrop's own (at intensity 1), once read
   const day = place ? place.createDaySky({ rotation: SKY_BEHIND.uSkyRot, local }) : null; // the computed sky that takes over by day
+  if (season) { season.overcast(day.dome); }
   let sunU = 0.5; let panorama = null; // the photographed panorama's own sun (0..1 across), and the panorama
   const dayFog = new THREE.Color(); const lensEdge = stage.lens.uniforms.uVignette.value; // the stage lens's own
   function twinLight() {
     place.sunSite(twinDir).applyQuaternion(site.quaternion);
     const lit = place.light();
     sun.color.setRGB(lit.color[0], lit.color[1], lit.color[2]);
-    sun.intensity = lit.intensity;
+    sun.intensity = season ? season.illumination(lit, fill) : lit.intensity;
     twinSky = lit.sky;
     if (twinDir.distanceToSquared(sunDir) > 1e-10) { aimSun(twinDir); }
     day.toward(sunDir);
@@ -443,8 +474,9 @@ export function createEnvironment({ stage, assets, site, M, plazaR, awayDir, rig
     // the air: the evening's or the night's haze, the day's own horizon instead as it takes over
     dayFog.setRGB(day.horizon[0], day.horizon[1], day.horizon[2]).multiplyScalar(twinSky * place.DAY_SKY.shown);
     fog.color.copy(day.air).lerp(dayFog, w);
+    season?.light(place.light(), fog);
     if (fill) {
-      fill.intensity = 0.42 * w;
+      if (!season) { fill.intensity = 0.42 * w; }
       fog.color.lerp(new THREE.Color(0xb3c8df), 0.72 * w);
     }
     haze.material.uniforms.uDay.value = w;
@@ -747,7 +779,11 @@ export function createEnvironment({ stage, assets, site, M, plazaR, awayDir, rig
   // the planar reflection (the quay, the lamps, the trees and the people mirrored in the water, rendered
   // each frame from a camera mirrored under the water line) takes over from the panorama's reflection
   // as the view grazes the surface (Fresnel), rippled by the same small waves
-  const mirror = { target: keep(new THREE.WebGLRenderTarget(2, 2, { type: THREE.HalfFloatType })), matrix: new THREE.Matrix4(), on: 0, tick: 0, stale: true, last: new THREE.Matrix4().makeScale(0, 0, 0), fov: 0 };
+  const mirror = {
+    target: keep(new THREE.WebGLRenderTarget(2, 2, { type: THREE.HalfFloatType })),
+    matrix: new THREE.Matrix4(), on: 0, tick: Infinity, visible: false,
+    last: new THREE.Matrix4(), lens: new THREE.Matrix4(),
+  };
   mirror.target.texture.colorSpace = THREE.LinearSRGBColorSpace;
   waterMat.onBeforeCompile = (sh) => {
     sh.uniforms.uMirror = { value: mirror.target.texture };
@@ -862,6 +898,12 @@ export function createEnvironment({ stage, assets, site, M, plazaR, awayDir, rig
   const farShore = place ? { buildings: 0 } : buildFarShore({ site: shore, keep, quayZ, distance: Math.min(1300, (HAZE_R / M) * 0.78), air: withAir });
   // street furniture: every copy of one model drawn as one instanced mesh per part
   const props = new Map();
+  const extra = new Set();
+  function extraProp(name, ...placement) {
+    if (!waterfrontProps || place) { return; }
+    extra.add(name);
+    placeProp(name, ...placement);
+  }
   function placeProp(name, x, z, yaw, scale = 1) { if (place) { return; } if (!props.has(name)) { props.set(name, []); } props.get(name).push({ x, z, yaw, scale }); }
   for (let i = 0; i < 8; i++) {
     const a = (i / 8) * Math.PI * 2 + 0.2;
@@ -870,17 +912,32 @@ export function createEnvironment({ stage, assets, site, M, plazaR, awayDir, rig
     placeProp("painted_wooden_bench", Math.cos(a) * d, Math.sin(a) * d, -a - Math.PI / 2);
     placeProp("street_lamp_01", Math.cos(a + 0.32) * (d + 0.4), Math.sin(a + 0.32) * (d + 0.4), -a);
     // a bin beside every other bench
-    if (i % 2 === 0) { placeProp("metal_trash_can", Math.cos(a - 0.12) * (d + 0.2), Math.sin(a - 0.12) * (d + 0.2), -a); }
+    if (i % 2 === 0) {
+      extraProp("metal_trash_can", Math.cos(a - 0.12) * (d + 0.2),
+        Math.sin(a - 0.12) * (d + 0.2), -a);
+    }
   }
   for (let i = 0; i < 6; i++) { const a = (i / 6) * Math.PI * 2 + 0.55; vegPlanters.push({ x: Math.cos(a) * (plazaR - 2.1), z: Math.sin(a) * (plazaR - 2.1), yaw: a + Math.PI / 2 }); }
   for (let i = 0; i < 9; i++) { const x = -26 + i * 6.5; placeProp("street_lamp_01", x, quayZ - 1.3, 0); }
   // drains in the paving, a cafe corner and modern seating on the far side, potted plants by the quay
-  for (let i = 0; i < 5; i++) { const a = (i / 5) * Math.PI * 2 + 1.1; const d = plazaR * (0.45 + 0.35 * hash01("drain" + i)); placeProp("water_manhole_cover", Math.cos(a) * d, Math.sin(a) * d, a); }
-  for (let i = 0; i < 3; i++) { const x = -plazaR * 0.55 + i * 2.6; placeProp("outdoor_table_chair_set_01", x, quayZ + 2.6, 0.3 * i); }
-  for (let i = 0; i < 2; i++) { placeProp("modular_street_seating", plazaR * 0.35 + i * 4.2, quayZ + 2.8, Math.PI); }
-  for (let i = 0; i < 4; i++) { const x = -plazaR + i * (plazaR * 0.6); placeProp("potted_plant_02", x + 1.2, quayZ - 1.0, i); }
-  placeProp("CoffeeCart_01", -plazaR * 0.55 - 2.4, quayZ + 3.4, 0.4);
-  placeProp("utility_box_02", plazaR * 1.02, quayZ + 4.2, -Math.PI / 2);
+  for (let i = 0; i < 5; i++) {
+    const a = (i / 5) * Math.PI * 2 + 1.1;
+    const d = plazaR * (0.45 + 0.35 * hash01("drain" + i));
+    extraProp("water_manhole_cover", Math.cos(a) * d, Math.sin(a) * d, a);
+  }
+  for (let i = 0; i < 3; i++) {
+    const x = -plazaR * 0.55 + i * 2.6;
+    extraProp("outdoor_table_chair_set_01", x, quayZ + 2.6, 0.3 * i);
+  }
+  for (let i = 0; i < 2; i++) {
+    extraProp("modular_street_seating", plazaR * 0.35 + i * 4.2, quayZ + 2.8, Math.PI);
+  }
+  for (let i = 0; i < 4; i++) {
+    const x = -plazaR + i * (plazaR * 0.6);
+    extraProp("potted_plant_02", x + 1.2, quayZ - 1.0, i);
+  }
+  extraProp("CoffeeCart_01", -plazaR * 0.55 - 2.4, quayZ + 3.4, 0.4);
+  extraProp("utility_box_02", plazaR * 1.02, quayZ + 4.2, -Math.PI / 2);
   // low shrubs between the trees at the sides
   for (let i = 0; i < 12; i++) {
     const a = (i / 12) * Math.PI * 2 + 0.13;
@@ -893,9 +950,12 @@ export function createEnvironment({ stage, assets, site, M, plazaR, awayDir, rig
     const x = sx * (parkX - 1.4); const zm = (zc + parkZ) / 2;
     vegHedges.push({ x0: x, z0: zc + 2.5, x1: x, z1: zm - 2.5 }, { x0: x, z0: zm + 2.5, x1: x, z1: parkZ - 2.5 });
   }
+  const walkEye = new THREE.Vector2(0, 1 / M);
   const veg = (place ? place.grow : vegetation)({
+    walkEye,
     renderer, camera, parent: site, scene, sun, quality: tierAtLoad, keep, culler,
     grower, arrivals, seed: 7, onTree: (...args) => city.grow(...args),
+    onSolid: mesh => city.stonework.mesh(mesh),
   });
   const townReady = townGrown.then(async (kit) => {
     if (place || disposed()) { return; }
@@ -909,7 +969,7 @@ export function createEnvironment({ stage, assets, site, M, plazaR, awayDir, rig
     if (cars) { fleet.build(cars, town.sunlit, drivers); }
     await coreReady;
     await arrivals.bring([town.group, fleet.group]);
-    if (!disposed()) { city.town(kit, town.meshes); }
+    if (!disposed()) { await city.town(kit, town.meshes, slices); }
     if (!disposed()) { await outOfTheHaze([...town.meshes, ...fleet.group.children]); }
   }).catch((e) => { if (city) { city.failed = true; } console.warn("real skin: no town", e && e.message); });
   const vegReady = townGrown.then((kit) => kit.treeSpots, () => []).then(async (spots) => {
@@ -933,7 +993,8 @@ export function createEnvironment({ stage, assets, site, M, plazaR, awayDir, rig
   // left out of the probe captures: too slight to change the light there, and most of a capture's draws and vertices
   const SLIGHT = /street_lamp|manhole|trash_can|utility_box|connectors|supports|armrests|mugs|_props/; const slight = [];
   const propsReady = Promise.all([...props.entries()].map(async ([name, list]) => {
-    const base = await assets.gltf("real-prop-" + name + ".glb");
+    const folder = extra.has(name) && waterfrontProps !== "shipped" ? waterfrontProps : SHIPPED;
+    const base = await assets.gltf("real-prop-" + name + ".glb", folder);
     if (!base || disposed()) { return; }
     const mine = []; const put = (o) => { o.visible = false; fixtures.add(o); mine.push(o); };
     base.updateMatrixWorld(true);
@@ -941,7 +1002,10 @@ export function createEnvironment({ stage, assets, site, M, plazaR, awayDir, rig
     const place = new THREE.Matrix4(); const q = new THREE.Quaternion(); const p = new THREE.Vector3(); const s = new THREE.Vector3();
     for (const part of meshes) {
       const im = new THREE.InstancedMesh(part.geometry, part.material, list.length);
-      culler.watch(im).set(list.map((it) => place.compose(p.set(it.x, 0, it.z), q.setFromAxisAngle(UP, it.yaw), s.setScalar(it.scale)).clone().multiply(part.matrixWorld)));
+      const copies = list.map(it => place.compose(p.set(it.x, 0, it.z),
+        q.setFromAxisAngle(UP, it.yaw), s.setScalar(it.scale)).clone().multiply(part.matrixWorld));
+      culler.watch(im).set(copies);
+      city.stonework.mesh(im, { copies });
       im.castShadow = !/manhole|potted/.test(name); im.receiveShadow = true; im.matrixAutoUpdate = false; // small leafy props cast no shadow: the shadow pass's triangle budget goes to people
       if (/potted/.test(name)) { bakeHidden.push(im); } else if (SLIGHT.test(name + " " + part.material.name)) { slight.push(im); }
       put(im);
@@ -986,12 +1050,15 @@ export function createEnvironment({ stage, assets, site, M, plazaR, awayDir, rig
     return best || new THREE.Vector2(0, -plazaR * 0.6);
   })();
   const stone = keep(assets.material("brushed_concrete", { repeat: 2, color: 0xcabfae }));
-  const fountain = makeFountain(stone, wn2);
-  fountain.position.set(fountainAt.x, 0, fountainAt.y);
-  land.add(fountain);
+  const fountain = place ? null : makeFountain(stone, wn2);
+  if (fountain) {
+    fountain.position.set(fountainAt.x, 0, fountainAt.y);
+    land.add(fountain);
+  }
 
   // the place itself (the ground, the quay, the water, the sky) comes first, whole: its shaders wait for
   // the panorama, which lights everything
+  air?.(stone, "stone");
   const core = [...site.children].filter((o) => o !== townHeld && o !== veg.group && o !== fixtures && !(place && o === place.group));
   [...core, haze].forEach((o) => { o.visible = false; });
   // (the twin: its sky, then its own near chunks; without its pack, the look's own paving)
@@ -1039,19 +1106,24 @@ export function createEnvironment({ stage, assets, site, M, plazaR, awayDir, rig
   }
   // every car in the streets, on the square or under the visitor (real-cars.js); left out of the bake
   // and the water's mirror, like the town they stand in
-  const fleet = createFleet({ parent: place ? site : townHeld, camera });
+  const fleet = createFleet({ parent: place ? site : townHeld, camera, air });
   bakeHidden.push(fleet.group);
-  const carsReady = !place ? townReady : Promise.all([carsGrown, coreReady]).then(([kit]) => {
-    if (kit && !disposed()) { fleet.build(kit); return arrivals.bring(fleet.group); }
+  const carsReady = !place ? townReady : Promise.all([carsGrown, driversReady, coreReady])
+    .then(([kit, drivers]) => {
+    if (kit && !disposed()) { fleet.build(kit, null, drivers); return arrivals.bring(fleet.group); }
   });
   const city = place ? mappedCity(site, place, fleet, unitBench, contactMat) : waterfront({
     site, fleet, shade: contactMat, angle: site.rotation.y, props, trees: vegTrees,
-    planters: vegPlanters, hedges: vegHedges,
+    hedges: vegHedges,
     fountain: { x: fountainAt.x, z: fountainAt.y, r: 2.45 }, plazaR, parkX, parkZ, quayZ,
   });
+  const bikes = createBikes(place ? site : townHeld, camera, city, contactMat);
+  bakeHidden.push(bikes.group);
   // Two reading rooms on opposite lawns. The illuminated book and clock are
   // visible even when the page language changes. No user text goes on a sign.
   if (!place) {
+    city.stonework.mesh(fountain);
+    city.stonework.mesh(rails);
     const gold = keep(new THREE.MeshStandardMaterial({ color: 0xffcf80, emissive: 0xcd7e38, emissiveIntensity: 0.8 }));
     const glass = keep(new THREE.MeshStandardMaterial({ color: 0x203e44, metalness: 0.3, roughness: 0.19 }));
     for (const side of [-1, 1]) {
@@ -1087,6 +1159,7 @@ export function createEnvironment({ stage, assets, site, M, plazaR, awayDir, rig
         hall.add(dial, box(0.055, 0.35, 0.04, gold, 0, 3.47, 2.44), box(0.24, 0.055, 0.04, gold, 0.1, 3.32, 2.44));
       }
       site.add(hall);
+      city.stonework.mesh(hall);
       city.add(side > 0 ? "library" : "clock", x, z, yaw, 2.88, 2.14);
     }
   }
@@ -1208,21 +1281,22 @@ export function createEnvironment({ stage, assets, site, M, plazaR, awayDir, rig
     const geo = new THREE.BufferGeometry();
     geo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
     const drops = new THREE.Points(geo, new THREE.PointsMaterial({ color: 0xdfeef5, size: 0.03, transparent: true, opacity: 0.45, depthWrite: false }));
-    drops.frustumCulled = false;
+    geo.boundingSphere = new THREE.Sphere(new THREE.Vector3(0, 1, 0), 1.6);
     f.add(drops);
-    f.userData.drops = { pos, seed, geo };
+    const x = seed.map(s => Math.cos(s * 97));
+    const z = seed.map(s => Math.sin(s * 97));
+    f.userData.spray = { pos, seed, geo, drops, x, z };
     return f;
   }
   function animateFountain(t) {
-    const d = fountain.userData.drops;
+    const d = fountain.userData.spray;
     for (let i = 0; i < d.seed.length; i++) {
       const s = d.seed[i];
       const ph = (t * 0.55 + s * 7.3) % 1;
-      const a = s * 97.0;
       const r = 0.82 + ph * 0.55;
-      d.pos[i * 3] = Math.cos(a) * r;
+      d.pos[i * 3] = d.x[i] * r;
       d.pos[i * 3 + 1] = 1.5 - ph * ph * 1.08;
-      d.pos[i * 3 + 2] = Math.sin(a) * r;
+      d.pos[i * 3 + 2] = d.z[i] * r;
     }
     d.geo.attributes.position.needsUpdate = true;
   }
@@ -1249,7 +1323,7 @@ export function createEnvironment({ stage, assets, site, M, plazaR, awayDir, rig
     post.setAO(shown && stage.quality.name !== "low");
     mirror.on = shown && !place && stage.quality.name !== "low" ? 1 : 0; // (the twin has no water of ours to mirror in)
     if (shown) {
-      mirror.tick = 30;
+      mirror.tick = Infinity;
     } else {
       releaseSunShadow();
       if (town) { town.releaseShadows(); }
@@ -1265,7 +1339,7 @@ export function createEnvironment({ stage, assets, site, M, plazaR, awayDir, rig
     if (scene.environment) { setSkyTier(q.name); }
     post.setAO(shown && full && !aloft);
     mirror.on = shown && full && !place ? 1 : 0;
-    if (mirror.on) { mirror.tick = 30; } else { mirror.target.dispose(); }
+    if (mirror.on) { mirror.tick = Infinity; } else { mirror.target.dispose(); }
     post.setSamples(local || full ? 4 : 2);
     const shadowSize = full ? 2048 : 1024;
     if (sun.shadow.mapSize.x !== shadowSize) {
@@ -1361,8 +1435,9 @@ export function createEnvironment({ stage, assets, site, M, plazaR, awayDir, rig
   let gridOn = true;
   const look = new THREE.Vector3();
   const closeNear = camera.near;
-  function frame(dt, t, reduced, walking = false) {
+  function frame(dt, t, reduced, walking = false, streetView = false) {
     const dist = camera.position.distanceTo(stage.controls.target);
+    walkEye.x = streetView ? dist : 0;
     camera.getWorldDirection(look);
     // From far overhead the lawn and its lowest grass shells can round to the same
     // depth, exposing triangles of the darker layer. The ground is far enough
@@ -1398,8 +1473,6 @@ export function createEnvironment({ stage, assets, site, M, plazaR, awayDir, rig
     haze.position.copy(camera.position);
     wn.offset.set(t * 0.0035, t * 0.002);
     wn2.offset.set(-t * 0.006, t * 0.0045);
-    if (!reduced) { animateFountain(t); }
-    if (!reduced) { birds.forEach((mx) => mx.update(dt)); }
     if (place) { // the real sun on the clock: the light, the panorama and the grade follow; the grid is baked again
       const high = place.aloft((camera.position.y - stage.controls.target.y) / M, fog.color);
       if (high !== aloft) { aloft = high; post.setAO(shown && !aloft && stage.quality.name !== "low"); }
@@ -1412,25 +1485,57 @@ export function createEnvironment({ stage, assets, site, M, plazaR, awayDir, rig
     if (bakeAt >= 0) { const n = bakePace.due(performance.now()); if (n) { bakeStep(n); } }
     if (town) { town.frame(camera, reduced); } // the window rooms face the camera; the town's own sun shadows when the sun moves; boats still under reduced motion
     veg.frame(dt, t, reduced); // wind and the plants' level of detail
-    tick = { walking, reduced, dist, dt: tick.dt + dt };
+    tick = { walking, reduced, t, dt: tick.dt + dt };
   }
   // just before the scene is drawn, the camera where it will be: what is in view, which shadow maps are
   // drawn again, the water's mirror
-  let tick = { walking: false, reduced: false, dist: 1, dt: 0 };
+  let tick = { walking: false, reduced: false, t: 0, dt: 0 };
+  let loading = true, disturbed = 0, falling = false;
+  function reflect(dt) {
+    mirror.tick += dt;
+    if (dt && mirror.tick + 0.0005 < 1 / 20) { return; }
+    // The ripples move in the water shader. A subpixel turn can reuse the same reflection.
+    const moved = !mirror.lens.equals(camera.projectionMatrix) ||
+      mirror.last.elements.some((v, i) =>
+        Math.abs(v - camera.matrixWorld.elements[i]) > (i < 12 ? 0.001 : 0.02 * M));
+    if (moved || mirror.tick === Infinity) {
+      mirror.last.copy(camera.matrixWorld);
+      mirror.lens.copy(camera.projectionMatrix);
+      mirror.visible = waterInView();
+    } else if (mirror.tick < 0.5 || (tick.reduced && !loading)) { return; }
+    mirror.tick = 0;
+    if (mirror.visible) { renderMirror(); }
+  }
   const offRender = stage.onRender(() => {
     camera.updateMatrixWorld();
-    const moved = !mirror.last.equals(camera.matrixWorld) || mirror.fov !== camera.fov;
-    if (moved) { mirror.last.copy(camera.matrixWorld); mirror.fov = camera.fov; mirror.stale = true; }
     culler.update();
-    if (shown) { fleet.update(tick.dt); }
+    if (shown) { fleet.update(tick.dt); bikes.update(stage.quality.name); }
+    season?.frame(tick.t, tick.reduced, fleet.seen);
+    const { count, changed } = city.bodies;
+    if (disturbed !== changed || (falling && !count)) { mirror.tick = Infinity; }
+    sunShadows.frame({
+      walking: tick.walking, still: tick.reduced && !stage.moving, loading,
+      changed: count > 0 || falling || disturbed !== changed,
+    });
+    disturbed = changed;
+    falling = count > 0;
+    if (mirror.on) { reflect(tick.dt); }
+    if (fountain || (!loading && birds.length)) {
+      lampView.setFromProjectionMatrix(
+        lampM.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse));
+      if (fountain && !tick.reduced && lampView.intersectsObject(fountain.userData.spray.drops)) {
+        animateFountain(tick.t);
+      }
+    }
+    if (!loading) {
+      for (const mixer of birds) {
+        const bird = mixer.getRoot();
+        bird.getWorldPosition(lampAt);
+        bird.visible = lampView.planes.every(p => p.distanceToPoint(lampAt) > -0.35 * M);
+        if (bird.visible && !tick.reduced) { mixer.update(tick.dt); }
+      }
+    }
     tick.dt = 0;
-    const moving = tick.walking || city.bodies.count > 0;
-    sunShadows.frame({ moving: moved, walking: moving, still: tick.reduced && !moving,
-      dist: tick.dist });
-    // the mirrored world is still but for the boats: redrawn when the view has moved, every second frame at
-    // most, else twice a second; not at all while no water is in view
-    mirror.tick += 1;
-    if (mirror.on && (mirror.tick >= 30 || (mirror.stale && mirror.tick >= 2)) && waterInView()) { mirror.tick = 0; mirror.stale = false; renderMirror(); }
   });
 
   // the sun follows a lineup row so its shadows fall on it
@@ -1443,6 +1548,7 @@ export function createEnvironment({ stage, assets, site, M, plazaR, awayDir, rig
     if (town) { town.dispose(); }
     if (place) { place.dispose(); day.dispose(); AERIAL.uGlow.value.copy(EVENING_GLOW); }
     fleet.dispose();
+    bikes.dispose();
     veg.dispose();
     post.dispose();
     parts.forEach((o) => scene.remove(o));
@@ -1454,7 +1560,18 @@ export function createEnvironment({ stage, assets, site, M, plazaR, awayDir, rig
 
   return {
     city, sun, sunDir, span, fog, metal, stone, quayZ, fountainAt, overlays, makeThing, box, frame, lineupLight, setVisible, dispose, twin: place,
-    ready: Promise.all([skyReady, propsReady, birdsReady, probesReady, vegReady, townReady, carsReady, ...(place ? [place.ready] : [])]).then((x) => { grower.stop(); stage.holdTier(false); return x; }), coreReady, arrivals,
+    ready: Promise.all([skyReady, propsReady, birdsReady, probesReady, vegReady, townReady,
+      carsReady, ...(place ? [place.ready] : [])]).then(x => {
+      grower.stop();
+      if (!disposed()) {
+        loading = false;
+        keepTransforms(town?.group, place?.group, veg.group);
+        sunShadows.reset();
+        mirror.tick = Infinity;
+        stage.holdTier(false);
+      }
+      return x;
+    }), coreReady, arrivals,
     post, skyReady,
     debug: { grid, sun, sunShadows, culler, fleet, post, mirror, camera, composer: stage.composer },
     stats() { return { props: props.size, ao: post.ao, post: post.stats(), skyWidth: skyPlate?.image.width || 0, shadows: Boolean(sun.shadow.map), city: cityCount, town: Boolean(town && town.group.visible), cars: fleet.stats(), veg: veg.stats(), farShore: farShore.buildings, probes: packed ? probeTotal : 0, baking: bakeAt >= 0 ? bakePass + ":" + bakeAt : "" }; },

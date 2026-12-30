@@ -6,7 +6,8 @@ release opens or a journal this release wrote: a journal another release wrote (
 (``export.require_store_release``) is refused before anything is written, as is a folder in
 which a forget has not ended (``export.require_exportable``). The rebuild
 replays what the user said through the current code into a new data directory, so every
-derived record (memories, vectors, judge records, indexes) is made again by this release:
+derived record (memories, vectors, judge records, indexes) is made again by this release.
+Finished demo records are restored together from their journal locators and stored vectors.
 
 What nobody names on the command line stays as the old folder has it: the privacy setting and
 what it kept, the review, the Add mode, the vector size, the main user and the datasets, which
@@ -103,11 +104,15 @@ unfinished rebuild.
 from __future__ import annotations
 
 import asyncio
+import getpass
 import os
 import shutil
+import sys
 import time
+import warnings
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass, field
 from functools import partial
 from pathlib import Path
@@ -134,6 +139,7 @@ from quotemem.agent.journal import (
     Forget,
     Journal,
     JournalAddV1,
+    JournalFinishedV1,
     JournalMessageV1,
     JournalStoreV1,
     ReplayEntry,
@@ -146,7 +152,7 @@ from quotemem.agent.person_replay import MissedPersonV1
 from quotemem.agent.photo_transfer import read_sidecar, sidecar_path
 from quotemem.agent.photos import PHOTOS_FILE, SubjectPhotos
 from quotemem.agent.privacy import refuse_unfinished
-from quotemem.agent.probe import probe_providers
+from quotemem.agent.probe import probe_embedding, probe_providers
 from quotemem.agent.rebuild_folder import GoesAlong, goes_along
 from quotemem.agent.routing import RoutedAsyncClient, RoutedClient
 from quotemem.agent.secret_registry import store_key
@@ -195,7 +201,7 @@ from quotemem.core.settings import (
     carry,
     read_start,
 )
-from quotemem.core.terminal import notice
+from quotemem.core.terminal import notice, say, stream
 from quotemem.core.time_zone import in_calendar
 from quotemem.providers.config import AGENT_JOB_ID, DEFAULT_ADD_MODE, ProviderConfig
 from quotemem.service.listener import UvicornListener
@@ -252,6 +258,7 @@ class RebuildMadeV1(StrictModel):
     not_carried_over: list[str]
     source_seq: int | None = None
     source_store: str | None = None
+    demo: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class _Checkpoint(StrictModel):
@@ -297,11 +304,15 @@ class RebuildPlan:
     texts: Mapping[str, str] | None = field(default=None, repr=False)
     """What the old store's listing shows of ``source_removed``; None without that store."""
 
+    finished: int = 0
+    finished_bytes: int = 0
+
     def estimate(self) -> dict[str, object]:
         """The plan as a JSON document: counts, call estimates, what the new folder is made
         with, what goes along of the old one and what does not, and the memories at risk,
         with their text where the old store is at hand. A journal holds none."""
         remaining = self.total - self.resume_at
+        ordinary = self.adds - self.finished
         lost: dict[str, object] = {} if not self.source_removed else {
             "source_removed_note": NO_TEXTS} if self.texts is None else {
             "source_removed_memories": [
@@ -322,10 +333,13 @@ class RebuildPlan:
                            "Only the words left can support a new reading."}
                if self.source_removed else {}),
             **lost,
-            "estimated_chat_calls": self.adds * CHAT_CALLS_PER_ADD
-            + self.forget_statements * CALLS_PER_FORGET_STATEMENT,
-            "estimated_embedding_calls": self.adds * EMBEDDING_CALLS_PER_ADD,
-            "estimated_input_tokens": self.content_bytes // 4 * CHAT_CALLS_PER_ADD,
+            **({"finished_records": self.finished} if self.finished else {}),
+            "estimated_chat_calls": 0 if self.made.demo and not ordinary else (
+                ordinary * CHAT_CALLS_PER_ADD
+                + self.forget_statements * CALLS_PER_FORGET_STATEMENT),
+            "estimated_embedding_calls": ordinary * EMBEDDING_CALLS_PER_ADD,
+            "estimated_input_tokens": (self.content_bytes - self.finished_bytes) // 4
+            * CHAT_CALLS_PER_ADD,
             "note": "Estimates assume about two chat calls per Add; resumed records are "
                     "answered from the new store without new calls",
         }
@@ -430,6 +444,8 @@ def _checkpoint(target: Path) -> _Checkpoint | None:
 
 def _target_state(target: Path) -> RebuildStateV1 | None:
     """Only a current store with a recorded plan can continue a rebuild."""
+    from quotemem.agent.demo_control import installation
+
     state = _checkpoint(target)
     if state is None:
         return None
@@ -437,6 +453,8 @@ def _target_state(target: Path) -> RebuildStateV1 | None:
         if state.complete:
             raise QuoteMemError("operation_conflict", "This rebuild has already completed.")
         raise _unfinished(target, resumable=True)
+    if state.made.demo != bool(installation(target)) and not can_restore_demo(target):
+        raise QuoteMemError("binding_mismatch", "The rebuild folder belongs to another mode")
     try:
         check_store_release(target, resuming=True)
     except QuoteMemError as error:
@@ -444,6 +462,25 @@ def _target_state(target: Path) -> RebuildStateV1 | None:
             raise
         raise QuoteMemError("workspace_locked", TARGET_IN_USE) from None
     return state
+
+
+def can_restore_demo(folder: Path) -> bool:
+    """Only a pristine, verified demo plan may receive a new demo marker."""
+    if folder.is_symlink() or folder.is_junction():
+        return False
+    for path in folder.rglob("*"):
+        if path.is_symlink() or path.is_junction():
+            return False
+        if path == _rebuild_dir(folder) and path.is_dir():
+            continue
+        if not path.is_file() or path.relative_to(folder) not in _WRITTEN:
+            return False
+    state = _checkpoint(folder)
+    if (not isinstance(state, RebuildStateV1) or not state.made.demo
+            or state.next or state.complete):
+        return False
+    journal = read_journal(_rebuild_dir(folder) / "journal.jsonl")
+    return journal.header.store.demo and journal.sha256 == state.journal_sha256
 
 
 def _copy(target: Path) -> list[Path]:
@@ -584,7 +621,8 @@ def marker_ranges(
     found: dict[str, set[QuotedRange]] = {}
     marker = WITHHELD_MARKER.encode()
     for entry in entries:
-        if isinstance(entry, Forget) or not any(message.markers for message in entry.messages):
+        if (isinstance(entry, Forget) or entry.finished
+                or not any(message.markers for message in entry.messages)):
             continue
         contents = _replay_contents(entry, hide)
         for ordinal, message in enumerate(entry.messages):
@@ -847,6 +885,7 @@ def _copy_beside(source: Path, path: Path) -> None:
 
 def prepare(
     options: RebuildOptions, environment: Mapping[str, str], keys: KeySource | None = None,
+    *, owners: ExitStack | None = None,
 ) -> tuple[Journal, tuple[ReplayEntry, ...], RebuildStateV1]:
     """Start or resume a rebuild: the verified journal, its opened records and the state. A
     new one takes the settings and the main user of the old folder into the new one.
@@ -866,6 +905,14 @@ def prepare(
             and ``schema_mismatch`` for a store of another release, before anything is
             written; the export's and journal's refusals, and those of `made_with`.
     """
+    from quotemem.agent.demo_control import check_folder, lifecycle
+
+    def admit(demo: bool) -> None:
+        if demo and owners is not None:
+            owners.enter_context(lifecycle(target, environment))
+        else:
+            check_folder(target, demo=demo, environment=environment)
+
     keys = keys or KeySource()
     source, target = options.source.expanduser(), options.target.expanduser()
     if _same_place(source, target):
@@ -873,15 +920,16 @@ def prepare(
     state = _target_state(target) if target.is_dir() else None
     journal_path = _rebuild_dir(target) / "journal.jsonl"
     if state is not None:
+        admit(state.made.demo)
         if not _is_of(source, state):
             raise QuoteMemError("operation_conflict", "--to holds the rebuild of another folder "
                                 "or journal than --from. Name a new directory")
         if state.complete:
-            raise QuoteMemError("operation_conflict", "This rebuild has already completed. Serve "
-                                "it with: quotemem serve --data-dir <the --to directory>")
+            raise QuoteMemError(
+                "operation_conflict", f"This rebuild has already completed. {_serve_hint(state)}")
         journal = read_journal(journal_path)
         require_release(journal.header)
-        if journal.sha256 != state.journal_sha256:
+        if journal.sha256 != state.journal_sha256 or state.made.demo != journal.header.store.demo:
             raise QuoteMemError("parity_mismatch", "The rebuild's journal copy changed")
         _same_words(options, state.made)
         return journal, _open(journal, keys, target), _going_on(source, state)
@@ -902,9 +950,20 @@ def prepare(
         copied = read_journal(source)
         require_release(copied.header)
         opened = _open(copied, keys)
+        demo = copied.header.store.demo
     else:
+        from quotemem.agent.demo_control import installation
+
         require_exportable(folder)
         refuse_unfinished(folder)
+        demo = installation(folder) is not None
+    admit(demo)
+    if demo:
+        from quotemem.store.sample_vectors import DIMENSIONS
+
+        environment = {}
+        if options.dimensions not in (None, DIMENSIONS):
+            raise QuoteMemError("binding_mismatch", "The demo uses its local embedding model")
     config = made_with(options, environment, None if copied is None else copied.header.store)
     main_user = None if folder is None else saved_main_user(folder)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -927,7 +986,7 @@ def prepare(
                                 position=OFF if options.removes else KEEP)
         notice({"status": "exported", "skipped": asdict(exported.skips)})
     journal = read_journal(journal_path)
-    if copied is not None and copied.sha256 != journal.sha256:
+    if demo != journal.header.store.demo or (copied and copied.sha256 != journal.sha256):
         raise QuoteMemError("parity_mismatch", "The journal changed while it was copied")
     if opened is None:
         opened = _open(journal, keys, target)
@@ -946,7 +1005,8 @@ def prepare(
     state = RebuildStateV1(
         journal_sha256=journal.sha256, total=len(journal.entries), next=0,
         started_at_ms=at, updated_at_ms=at, made=RebuildMadeV1(
-            dimensions=config.embedding_dimensions, add_mode=config.add_mode or DEFAULT_ADD_MODE,
+            demo=demo, dimensions=config.embedding_dimensions,
+            add_mode=config.add_mode or DEFAULT_ADD_MODE,
             review=config.review_mode, privacy_data=options.privacy_data,
             carried_over=said.carried, not_carried_over=said.left,
             source_seq=None if exported is None else exported.change_seq,
@@ -963,6 +1023,7 @@ def plan(journal: Journal, state: RebuildStateV1,
     """The rebuild plan of ``journal`` from ``state``. ``texts`` reads what the old store shows
     of the memories at risk; ``settings`` says those of the new folder."""
     counts = journal.end.counts
+    finished = [e for e in journal.entries if isinstance(e, JournalAddV1) and e.finished]
     removed = tuple(sorted({
         memory.memory_id for entry in journal.entries if isinstance(entry, JournalAddV1)
         for memory in entry.source_removed}))
@@ -970,6 +1031,8 @@ def plan(journal: Journal, state: RebuildStateV1,
         adds=counts.adds, forget_statements=counts.forget_statements,
         messages=counts.messages, content_bytes=counts.content_bytes,
         resume_at=state.next, total=state.total, made=state.made, settings=tuple(settings),
+        finished=len(finished),
+        finished_bytes=sum(len(m.content.encode()) for e in finished for m in e.messages),
         source_removed=removed, texts=texts(removed) if removed else None,
     )
 
@@ -1218,6 +1281,27 @@ def _retire(service: AgentService, retiring: list[Retirement]) -> int:
                    grouped.items(), key=lambda entry: entry[0]))
 
 
+def _restore_finished(store: AgentStore, entries: tuple[ReplayEntry, ...],
+                      hide: SecretMatcher | None) -> None:
+    """Restore only the finished rows still covered by the journal's exact visible words."""
+    from quotemem.store.finished import load_sample
+
+    data = load_sample()
+    records = {m.item.object_id: m for m in data.memories}
+    selected: set[str] = set()
+    for entry in entries:
+        if not isinstance(entry, JournalAddV1) or not isinstance(entry.finished, JournalFinishedV1):
+            continue
+        finished = entry.finished
+        row = records.get(finished.local_id)
+        if (not row or finished.local_id in selected or not entry.supports(row)
+                or finished != JournalFinishedV1.capture(row)
+                or _replay_contents(entry, hide) != [entry.messages[0].content]):
+            raise QuoteMemError("parity_mismatch", "The sample journal message does not match")
+        selected.add(finished.local_id)
+    store.load_sample(data, selected=frozenset(selected))
+
+
 async def replay(
     service: AgentService, client: httpx.Client, entries: tuple[ReplayEntry, ...],
     state: RebuildStateV1,
@@ -1269,6 +1353,8 @@ async def replay(
         await listener.start(time.monotonic() + 30)
         runtime.activate()
         service.store.attach(runtime.lifetime)
+        if state.made.demo and state.next == 0:
+            await asyncio.to_thread(_restore_finished, service.store, entries, hide)
         async with httpx.AsyncClient(
             base_url=f"http://127.0.0.1:{listener.port}", trust_env=False,
             timeout=service.options.request_timeout_seconds + 30,
@@ -1280,17 +1366,18 @@ async def replay(
                 entry = entries[state.next]
                 if isinstance(entry, JournalAddV1):
                     service.gateway.privacy = privacy.replaying(entry.privacy_data)
-                    with service.store.replaying(entry):
-                        prompts = [m for m in entry.messages if m.role != "assistant"]
-                        seen = prompts[0].after_write_ms if len(prompts) == 1 else None
-                        if seen is not None and 0 < seen <= entry.ingested_at_ms:
-                            key = (entry.user_id, entry.session_id, entry.request_id)
-                            service.gateway.replayed_note = key, seen
-                        try:
-                            await _post(http, "/memory/add", add_body(entry, hide=hide),
-                                        record=state.next)
-                        finally:
-                            service.gateway.replayed_note = None
+                    if not entry.finished:
+                        with service.store.replaying(entry):
+                            prompts = [m for m in entry.messages if m.role != "assistant"]
+                            seen = prompts[0].after_write_ms if len(prompts) == 1 else None
+                            if seen is not None and 0 < seen <= entry.ingested_at_ms:
+                                key = (entry.user_id, entry.session_id, entry.request_id)
+                                service.gateway.replayed_note = key, seen
+                            try:
+                                await _post(http, "/memory/add", add_body(entry, hide=hide),
+                                            record=state.next)
+                            finally:
+                                service.gateway.replayed_note = None
                     alone = frozenset(span.ordinal for span in entry.withheld
                                       if span.reason == FORGOTTEN_MESSAGE)
                     whole = any(span.reason == FORGOTTEN_CONVERSATION for span in entry.withheld)
@@ -1387,6 +1474,38 @@ async def replay(
     return state
 
 
+def _demo_chat_key(entries: tuple[ReplayEntry, ...]) -> str | None:
+    """Only messages added by the visitor need a chat model."""
+    from quotemem.core.model_identity import DEFAULT_CHAT_MODEL
+
+    count = sum(len(e.messages) for e in entries if isinstance(e, JournalAddV1) and not e.finished)
+    if not count:
+        return None
+    required = "Rebuilding added demo messages needs an interactive terminal and a chat key."
+    terminal = stream(error=True)
+    if not sys.stdin or not sys.stdin.isatty() or not terminal or not terminal.isatty():
+        raise QuoteMemError("input_required", required)
+    messages = "message" if count == 1 else "messages"
+    try:
+        if not say(
+            f"Rebuilding sends {count} extra chat {messages} to "
+            f"{DEFAULT_CHAT_MODEL} on Alibaba Cloud Model Studio and may incur charges. "
+            "It also downloads about 665 MB for local search if needed. Continue? [y/N]",
+            error=True):
+            raise QuoteMemError("input_required", required)
+        if sys.stdin.readline().strip().lower() not in {"y", "yes"}:
+            raise QuoteMemError("input_required", "Rebuild cancelled. No messages were sent.")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            key = getpass.getpass("Model Studio key for this rebuild only: ",
+                                  stream=terminal).strip()
+    except (EOFError, OSError, getpass.GetPassWarning):
+        raise QuoteMemError("input_required", required) from None
+    if not key:
+        raise QuoteMemError("input_required", required)
+    return key
+
+
 def run_rebuild(
     options: RebuildOptions, environment: Mapping[str, str], *,
     keys: KeySource | None = None,
@@ -1404,12 +1523,31 @@ def run_rebuild(
         async_transport: Its asynchronous counterpart.
         progress: Called after each record (tests).
     """
+    with ExitStack() as owners:
+        return _run_rebuild(options, environment, keys, transport, async_transport,
+                            progress, owners)
+
+
+def _run_rebuild(
+    options: RebuildOptions, environment: Mapping[str, str], keys: KeySource | None,
+    transport: httpx.BaseTransport | None, async_transport: httpx.AsyncBaseTransport | None,
+    progress: Progress | None, owners: ExitStack,
+) -> int:
     source, target = options.source.expanduser(), options.target.expanduser()
     ended = _target_state(target) if target.is_dir() and not options.dry_run else None
-    if ended is not None and ended.complete and _is_of(source, ended) and drop_copy(target):
+    if ended is not None and ended.complete and _is_of(source, ended) and _copy(target):
+        from quotemem.agent.demo_control import check_folder, lifecycle
+
         # It ended after its last record and before it could say so.
+        if ended.made.demo:
+            owners.enter_context(lifecycle(target, environment))
+        else:
+            check_folder(target, demo=False)
+        drop_copy(target)
         return _rebuilt(options, ended)
-    journal, entries, state = prepare(options, environment, keys)
+    journal, entries, state = prepare(options, environment, keys, owners=owners)
+    if state.made.demo:
+        environment = {}
     # The new folder alone says what becomes of privacy data, also when a rebuild goes on: no
     # flag and no variable does. The models and the caps are those a start would have now.
     others = {name: value for name, value in environment.items()
@@ -1421,26 +1559,51 @@ def run_rebuild(
     if options.dry_run:
         notice({"status": "dry_run", "resume_with": "the same command without --dry-run"})
         return 0
+    demo = state.made.demo
+    chat_key = _demo_chat_key(entries) if demo else None
+    opening = AgentServeOptions(
+        data_dir=target, port=0, dimensions=state.made.dimensions,
+        add_mode=state.made.add_mode, review=state.made.review,
+        request_timeout_seconds=options.request_timeout_seconds,
+    )
     try:
-        service = compose(AgentServeOptions(
-            data_dir=target, port=0, dimensions=state.made.dimensions,
-            add_mode=state.made.add_mode, review=state.made.review,
-            request_timeout_seconds=options.request_timeout_seconds,
-        ), environment, settings)
+        if demo:
+            from quotemem.agent.sample import create_demo
+
+            service = create_demo(target, settings=settings, owned=True, options=opening)
+        else:
+            service = compose(opening, environment, settings)
     except QuoteMemError as error:
         if error.code != "workspace_locked":
             raise
         # compose names serve's --data-dir; the rebuild's store is its --to directory.
         raise QuoteMemError("workspace_locked", TARGET_IN_USE) from None
-    # The replay is no tool of the user's: it has no console, records no client and no
-    # memory source.
-    service.gateway.console = None
-    service.gateway.sources = None
-    service.gateway.photos = None
-    if service.gateway.utterances is not None:
-        service.gateway.utterances.replaying = True
-    with RoutedClient(service.routes, transport=transport) as client:
-        probed = probe_providers(client, service.routes)
+    with ExitStack() as cleanup:
+        gateway = service.gateway
+        if demo:
+            from quotemem.agent.demo_control import DemoControl
+
+            assert gateway.console is not None and isinstance(gateway.console.demo, DemoControl)
+            control = gateway.console.demo
+            cleanup.callback(control.close)
+            cleanup.callback(service.close_files)
+            if chat_key is not None:
+                if not control.connect(chat_key):
+                    raise QuoteMemError("provider_unavailable", "Check the Model Studio key")
+                assert control.local is not None
+                control.local.prepare()
+            if gateway.sources is not None:
+                cleanup.callback(gateway.sources.close)
+            if gateway.photos is not None:
+                cleanup.callback(gateway.photos.close)
+        # Replay records no client or memory source and has no console.
+        gateway.console = None
+        gateway.sources = None
+        gateway.photos = None
+        if gateway.utterances is not None:
+            gateway.utterances.replaying = True
+        client = cleanup.enter_context(RoutedClient(service.routes, transport=transport))
+        probed = (probe_embedding if demo else probe_providers)(client, service.routes)
         service.state.probed(probed)
         if not probed.ok:
             raise QuoteMemError(
@@ -1481,6 +1644,11 @@ def missed_people(folder: Path, url: str, environment: Mapping[str, str]) -> Non
         notice({"people_unmatched": len(decisions), "decisions": decisions})
 
 
+def _serve_hint(state: RebuildStateV1) -> str:
+    command = "sample" if state.made.demo else "serve"
+    return f"Serve it with: quotemem {command} --data-dir <the --to directory>"
+
+
 def _rebuilt(options: RebuildOptions, state: RebuildStateV1) -> int:
     from quotemem.agent.memories import as_served, collect, read_offline
     from quotemem.agent.privacy import Privacy
@@ -1497,7 +1665,7 @@ def _rebuilt(options: RebuildOptions, state: RebuildStateV1) -> int:
             "data_dir": str(options.target.expanduser()),
             **({"not_carried_over": [TOLD_SINCE]}
                if _used_since(options.source.expanduser(), state.made) else {}),
-            "next": "Serve it with: quotemem serve --data-dir <the --to directory>"})
+            "next": _serve_hint(state)})
     return 0
 
 

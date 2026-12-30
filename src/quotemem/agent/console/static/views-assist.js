@@ -137,9 +137,11 @@
 
   /* Transcripts: per user, with the forget mark they were made under. */
   function storeKey(user) { return TRANSCRIPT_PREFIX + user; }
+  function transcripts() { return QM.sample ? QMPrefs.tab : window.localStorage; }
   function load(user) {
     var data = null;
-    try { data = JSON.parse(window.localStorage.getItem(storeKey(user)) || "null"); } catch (e) { data = null; }
+    try { data = JSON.parse(transcripts().getItem(storeKey(user)) || "null"); }
+    catch (e) { data = null; }
     if (!data || typeof data !== "object" || !Array.isArray(data.turns)) { data = { mark: null, turns: [] }; }
     data.turns = whole(data.turns);
     return data;
@@ -168,7 +170,8 @@
     s.data.turns = s.data.turns.slice(-MAX_TURNS * 2);
     if (QM.phone) { return; }
     var stored = { mark: s.data.mark, turns: whole(s.data.turns) };
-    try { window.localStorage.setItem(storeKey(s.user), JSON.stringify(stored)); } catch (e) { /* storage may be full or off */ }
+    try { transcripts().setItem(storeKey(s.user), JSON.stringify(stored)); }
+    catch (e) { /* storage may be full or off */ }
   }
   function clearTranscript(notice) {
     dismissPreview();
@@ -221,7 +224,7 @@
      mark has moved, as `checkMark` does. */
   function drop(user, checked, moved) {
     if (load(user).mark !== checked) { return; }
-    try { window.localStorage.removeItem(storeKey(user)); } catch (e) { /* storage may be off */ }
+    try { transcripts().removeItem(storeKey(user)); } catch (e) { /* storage may be off */ }
     if (user === s.user) {
       var had = !!s.data && s.data.turns.length > 0;
       dismissPreview();
@@ -231,6 +234,7 @@
     }
   }
   function sweep() {
+    if (QM.sample) { return; }
     if (!QM.api || !QM.api.hasKey()) { return; }
     swept = true;
     var keys = [];
@@ -772,7 +776,8 @@
       var unread = status.error && !status.error.starting, starting = status.error || status.reason === "starting";
       dom.gate.appendChild(el("div.assist-gate",
         el("p", { text: unread ? QM.describeError(status.error) : t(starting ? "assist.starting" : "assist.no_provider") }),
-        starting ? null : el("a.btn.btn-secondary", { href: QM.assistEmbed ? "./#settings" : "#settings",
+        starting || QM.sample ? null : el("a.btn.btn-secondary", {
+          href: QM.assistEmbed ? "./#settings" : "#settings",
           target: QM.assistEmbed ? "_top" : null, on: { click: close } },
           icon("settings"), el("span", { text: t("assist.open_settings") }))));
       return;
@@ -940,6 +945,7 @@
   }
 
   function open(options, as) {
+    if (QM.demo?.needsChat(function () { open(options, as); })) { return; }
     build();
     useUser();
     if (options && (options.memoryId || options.subjects)) {
@@ -1129,6 +1135,7 @@
         save();
         if (meta.status === "choose") { return checkMark(); }
       }).then(null, function (error) {
+        if (QM.sample) { (QM.demo || QM.assistEmbed)?.chatFailed(); }
         if (choice && stillCurrent()) { retryChoice(); return; }
         if (stillCurrent()) {
           s.data.turns.splice(s.data.turns.indexOf(asked), 1);
@@ -1189,7 +1196,7 @@
   window.addEventListener("resize", function () { if (s.open) { shape(s.want); } });
   /* A deleted user's transcript goes at once (the sweep would also find its mark changed). */
   QM.assistDrop = function (user) {
-    try { window.localStorage.removeItem(storeKey(user)); } catch (e) { /* storage may be off */ }
+    try { transcripts().removeItem(storeKey(user)); } catch (e) { /* storage may be off */ }
     if (user === s.user) { s.data = { mark: null, turns: [] }; renderTranscript(); }
   };
 })();

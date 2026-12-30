@@ -18,8 +18,8 @@
 // from the page's own origin. Keys are taken only from a POST body: never
 // from the command line, never printed, never sent back to the page. The
 // server stops after the console opens, after an uninstall, when the page
-// is closed with "Close", or after 15 minutes without a request. A check or
-// save is never idle time, however long it downloads a local model. "Close"
+// is closed with "Close", or after 15 minutes without a request. A demo,
+// check or save is never idle time, even during a long model download. "Close"
 // also works while one runs: a check is ended with every process it started;
 // a service that is starting goes on starting.
 import { execFile, spawn } from 'node:child_process';
@@ -38,7 +38,7 @@ import {
   CHAT_REASONING, DASHSCOPE_URL, DEFAULT_REVIEW, MODEL_STUDIO_CONSOLE, PRESETS, REVIEWS,
   addressOf, dropModels, fitsStore, keptLines, losesBudget, needsKey, nonKeys, useLocal,
   checkProblem, lastReport, presetOf, reviewOf, sameHost,
-  savedKey, serialize, serviceSays, storeReview, validUrl, writeServiceEnv,
+  runServiceCommand, savedKey, serialize, serviceSays, storeReview, validUrl, writeServiceEnv,
 } from './service.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -72,8 +72,9 @@ const STATIC = {
   '/': ['index.html', 'text/html; charset=utf-8'],
   '/setup.js': ['setup.js', 'text/javascript; charset=utf-8'],
   '/setup.css': ['setup.css', 'text/css; charset=utf-8'],
+  '/logo.svg': ['logo.svg', 'image/svg+xml'],
 };
-/** The page stops after this long without a request, counted from the last answer. */
+/** Idle time starts at the last answer or the end of the demo, whichever comes later. */
 export const IDLE_MS = 15 * 60_000;
 /**
  * How long a key check may take (the first one starts the bundled Python). While it downloads the
@@ -96,11 +97,13 @@ export const SETUP_UI_USAGE = `usage: quotemem setup --ui [--no-open]
 Opens the QuoteMem setup page in a window: the models and the key, a key
 check, the apps to connect (WorkBuddy, Claude Desktop, Cursor; Cherry Studio
 gets an entry to paste), and whether QuoteMem starts when you sign in (desktop
-app only). Save writes ~/.quotemem/service.env, connects the ticked apps,
+app only). Demo mode opens sample memories in a separate window and folder.
+Save writes ~/.quotemem/service.env, connects the ticked apps,
 starts the memory service and opens the console. In the desktop app the
 page also has an Uninstall button (\`quotemem uninstall\` on a Mac; Uninstall
 QuoteMem.exe on Windows). The page listens on 127.0.0.1 only and stops after
-15 minutes without use. It exits 0 even if you close it without saving or
+15 minutes without use. Time in the demo counts as use.
+It exits 0 even if you close it without saving or
 let it time out.
 --no-open prints the page's link instead of opening a window (use it on this
 computer; it works once). When no window opens and the output is not a
@@ -396,6 +399,45 @@ export function runCheck(values, {
   });
 }
 
+/** The demo gives setup one link through a pipe. Closing the other pipe ends it. */
+export async function runSample({ env, release, signal, onClose, port = 0 }) {
+  const { child } = await runServiceCommand('sample', ['--from-setup', '--port', String(port)], {
+    env, release, stdio: ['pipe', 'pipe', 'ignore'],
+  });
+  if (!child) return null;
+  return new Promise((resolve) => {
+    let answer = '';
+    const stop = () => child.stdin.end();
+    const fail = () => {
+      clearTimeout(timer);
+      stop();
+      resolve(null);
+    };
+    const timer = setTimeout(fail, CHECK_MS);
+    child.once('error', fail);
+    child.stdin.on('error', () => {}); // the process has already ended
+    child.once('close', () => {
+      signal.removeEventListener('abort', fail);
+      clearTimeout(timer);
+      onClose();
+      resolve(null);
+    });
+    child.stdout.on('data', (chunk) => {
+      answer += chunk.toString('utf8');
+      if (answer.length > 256) return fail();
+      if (!answer.includes('\n')) return;
+      const url = answer.trim();
+      const link = /^http:\/\/127\.0\.0\.1:(\d{1,5})\/console\/#city&code=[0-9a-f]{64}$/;
+      const match = link.exec(url);
+      if (!match || !Number(match[1]) || Number(match[1]) > 65535) return fail();
+      clearTimeout(timer);
+      resolve(url);
+    });
+    if (signal.aborted) fail();
+    else signal.addEventListener('abort', fail, { once: true });
+  });
+}
+
 /** A writable stream that keeps what is written (for the start and open messages). */
 function collector() {
   const chunks = [];
@@ -519,6 +561,7 @@ const SECURITY_HEADERS = {
 export async function startSetupServer({
   env = process.env, release, node = nodePath(), idleMs = IDLE_MS, port: wantedPort = 0, autostart = {},
   open = cmdOpen, start = cmdStart, check = runCheck, uninstall = uninstallDesktop, launch = launchDetached,
+  sample = runSample,
 } = {}) {
   const code = crypto.randomBytes(32).toString('hex');
   const session = crypto.randomBytes(32).toString('hex');
@@ -529,6 +572,7 @@ export async function startSetupServer({
   let failed = false;
   let busy = false;
   let opening = null;
+  let preview = null;
   const progress = (text) => { opening = text; };
   let closed = false;
   const closing = new AbortController(); // ends a check that still runs
@@ -538,6 +582,7 @@ export async function startSetupServer({
   const server = http.createServer();
   const close = () => {
     closed = true;
+    preview?.abort();
     closing.abort();
     clearTimeout(idle);
     server.close();
@@ -546,7 +591,7 @@ export async function startSetupServer({
   };
   const touch = () => {
     clearTimeout(idle);
-    if (busy || closed) return; // armed again when the step it runs has answered
+    if (busy || preview || closed) return;
     idle = setTimeout(close, idleMs);
     idle.unref?.();
   };
@@ -616,6 +661,28 @@ export async function startSetupServer({
       touch();
       try {
         const body = await readBody(req);
+        if (!closed && pathname === '/api/sample') {
+          if (!body || typeof body !== 'object' || Array.isArray(body)
+              || Object.keys(body).length) {
+            return send(res, 400, { error: 'body' });
+          }
+          preview?.abort();
+          const current = new AbortController();
+          preview = current;
+          // The demo watches its page's status requests and exits when they stop.
+          const onClose = () => {
+            if (preview !== current) return;
+            preview = null;
+            touch();
+          };
+          let url;
+          try {
+            url = await sample({ env, release, signal: current.signal, onClose });
+          } finally {
+            if (!url) onClose();
+          }
+          return url ? send(res, 200, { url }) : send(res, 503, { error: 'sample' });
+        }
         if (pathname === '/api/check') {
           const previous = auto.readServiceEnv(env) ?? {};
           const result = formValues(body?.form ?? {}, previous);

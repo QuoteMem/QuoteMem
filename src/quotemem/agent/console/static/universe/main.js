@@ -3,12 +3,16 @@ import "./prefs.js";
    the top bar, the time bar, the card panel, the hover label and the URL hash, and hands
    the state to the three views. */
 
+import { createFrameLoop } from "./frames.js";
 import { t, tn, applyLang, getLang, onLang, formatDate, number } from "./i18n.js";
 import { graphicsSupport, DAY, PALETTE, PICK_MAX, PLAY_DAYS_PER_SECOND } from "./common.js";
 import { renderCard, createCardHistory } from "./card.js";
 import { wireSound } from "./sound.js";
+import { editing, guardText, shortcut } from "./keys.js";
 import { createFigures } from "./figures.js";
+import { createPortraits } from "./portraits.js";
 import { onChoice, dropChoices, syncChoices, retryChoices } from "./figure-choice.js";
+import { demoRequest } from "./data.js";
 import { countPhotos, readForgets, readMark, graphDigest, readNeighbourhood, LoadError, followConsoleLinks, onGraphBusy, onSessionOver } from "./data.js";
 import { createTogether } from "./together.js";
 import { graph, changedBefore } from "./early.js";
@@ -84,6 +88,11 @@ function indexData(raw) {
   for (const m of memories) {
     for (const id of anchors(m)) { byEntity.get(id).push(m); }
   }
+  const subjects = entities.slice().sort((a, b) => {
+    if (a.id === "user") { return -1; }
+    if (b.id === "user") { return 1; }
+    return byEntity.get(b.id).length - byEntity.get(a.id).length;
+  });
   function anchors(m) { return [m.entity_id, ...m.about_entity_ids]; }
   function primaryEntry(e) { return e.names.find((n) => n.kind === "name") || e.names[0] || null; }
   function primaryText(e) { const n = primaryEntry(e); return n ? n.name : null; }
@@ -99,7 +108,7 @@ function indexData(raw) {
       const text = e.id === "user" ? t("entity.you") : name !== null ? name : t(UNNAMED[e.type] || "entity.unnamed.other");
       base.set(e.id, text);
       if (e.id === "user") { return; }
-      const key = text.normalize("NFC").toLowerCase();
+      const key = nameKey(text);
       if (!groups.has(key)) { groups.set(key, []); }
       const mine = byEntity.get(e.id);
       groups.get(key).push({ id: e.id, k, first: mine.length ? mine[0].created_at_ms : Infinity });
@@ -146,22 +155,30 @@ function indexData(raw) {
     }
     return out;
   }
+  function nameKey(text) { return text.normalize("NFC").toLowerCase(); }
+  function named(e, match) { return e.names.some(n => match(nameKey(n.name))); }
+  function subjectsMatching(text) {
+    const key = nameKey(text.trim());
+    if (!key) { return subjects; }
+    const match = name => name.includes(key);
+    return subjects.filter(e => match(nameKey(fullName(e.id))) || named(e, match));
+  }
   function findEntity(text) {
     if (!text) { return null; }
     if (entityById.has(text)) { return text; }
-    const norm = text.trim().toLowerCase();
-    const hit = entities.find((e) => e.names.some((n) => n.name.toLowerCase() === norm));
+    const norm = nameKey(text.trim());
+    const hit = entities.find(e => named(e, name => name === norm));
     return hit ? hit.id : null;
   }
   return {
-    raw, entities, memories,
+    raw, entities, subjects, memories,
     range: { from: raw.range.from_ms, to: raw.range.to_ms },
     now: raw.now_ms,
     entity: (id) => entityById.get(id) || null,
     memory: (id) => memoryById.get(id) || null,
     anchors,
     memoriesOf: (id) => byEntity.get(id) || [],
-    displayName, primaryName, primaryText, fullName, partners, findEntity,
+    displayName, primaryName, primaryText, fullName, partners, findEntity, subjectsMatching,
   };
 }
 
@@ -180,6 +197,7 @@ function createState(data) {
     granularity: "day",
     moment: null,
     selection: null,
+    recall: null,
     picks: [],          // planets picked in sequence, oldest first: [{id, slot}] (slot: its colour, PALETTE.pick)
     figures: null,      // figures for people and animals (figures.js)
     voiceHints: { get: (id) => (state.figures ? state.figures.hint(id) : null) }, // subject id -> {female, age, species} or null: a voice for that figure (sound-voices.js)
@@ -403,7 +421,9 @@ function markLegend(view = document.body.dataset.view) {
 let titleView = "web";
 function updateTitle(view) {
   if (view) { titleView = view; }
-  document.title = `QuoteMem · ${t(Object.hasOwn(VIEW_MODULES, titleView) ? "view." + titleView : "view.universe")}`;
+  const name = Object.hasOwn(VIEW_MODULES, titleView) ? titleView : "universe";
+  const viewName = t("view." + name);
+  document.title = (QMPrefs.sample ? t("sample.name") + " · " : "") + "QuoteMem · " + viewName;
 }
 
 /* The full-screen states instead of the views: no memories yet, signed out, or a failed load
@@ -415,7 +435,7 @@ function showState(kind, error) {
   const sub = $("screen-sub");
   const link = $("screen-link");
   const keys = {
-    empty: ["empty.title", "empty.line"],
+    empty: ["empty.title", QMPrefs.sample ? "empty.sample_line" : "empty.line"],
     data: ["error.data", error?.status === 0 ? "error.connection" : null],
     session: [null, error?.missingKey ? "error.storage" : null],
   }[kind];
@@ -436,6 +456,7 @@ function showState(kind, error) {
   sub.hidden = !keys[1];
   if (keys[1]) { sub.dataset.i18n = keys[1]; sub.textContent = t(keys[1]); }
   link.hidden = kind === "session";
+  $("screen-sample").hidden = kind !== "empty" || QMPrefs.sample;
   screen.classList.toggle("is-error", kind !== "empty");
   screen.hidden = false;
   document.body.dataset.state = kind;
@@ -486,9 +507,11 @@ function wireNotices(loaded) {
    next page cannot show again (assistantAtWork). */
 const PANEL_LOOK_MS = 200;
 let reloading = false;
+let portraits;
 function clearAndReload() {
   if (reloading) { return; }
   reloading = true;
+  portraits?.drop();
   const atWork = assistantAtWork();
   // first: the framed panel shows memory text above the loading screen
   if (!atWork) { dropAssistant(); }
@@ -502,6 +525,7 @@ function clearAndReload() {
   empty($("picks"));
   $("picks").hidden = true;
   empty($("entity-select"));
+  document.querySelectorAll(".recall-panel").forEach((node) => node.remove());
   document.querySelectorAll(".gesture-hint").forEach((node) => node.remove());
   showLoading();
   if (!atWork) { window.location.reload(); return; }
@@ -518,6 +542,7 @@ function showLoading() {
   line.dataset.i18n = "app.loading";
   line.textContent = t("app.loading");
   $("screen-sub").hidden = true;
+  $("screen-sample").hidden = true;
   $("screen-link").hidden = true;
   $("screen").classList.remove("is-error");
   $("screen").hidden = false;
@@ -555,6 +580,7 @@ function watchChanges(loaded) {
     const long = hiddenAt > 0 && Date.now() - hiddenAt >= LONG_HIDDEN_MS;
     hiddenAt = 0;
     const now = await readForgets(loaded.user);
+    if (!reloading) { portraits?.mark(now); }
     $("connection-status").hidden = !!now || reloading;
     if (now) { setPending(window.QMUniverse.pendingForget(now)); } // the emptied page says it too
     if (reloading) { return; }
@@ -568,6 +594,7 @@ function watchChanges(loaded) {
   const look = window.QMUniverse.watchMark(check);
   onSessionOver(clearAndReload);
   window.addEventListener("storage", (ev) => {
+    if (QMPrefs.sample) { return; }
     if (ev.key === null || (ev.key === CHANGED_KEY && ev.newValue !== atLoad)) { clearAndReload(); }
   });
   window.addEventListener("pageshow", (ev) => { if (ev.persisted) { look(); } });
@@ -641,6 +668,13 @@ async function boot() {
   selectTab(titleView);
   followConsoleLinks(); // framed over the console: its links close the frame (data.js)
   wireBack();
+  if (QMPrefs.sample) {
+    (await QMPrefs.demo()).mount(t, onLang, demoRequest);
+  } else {
+    $("screen-sample").addEventListener("click", () => {
+      QMPrefs.openDemo(t, demoRequest);
+    });
+  }
   // The web also imports the menu when building the scene. A missing module
   // goes through buildView's normal retry path.
   const places = REAL && titleView === "web" ? await import("./real-places.js").catch(() => null) : null;
@@ -684,6 +718,7 @@ async function boot() {
     if (!reloading && document.visibilityState === "visible") { refreshChoices(); }
   });
   state.photoUser = loaded.user;
+  portraits = state.portraits = createPortraits(state);
   countPhotos(loaded.user, data.memories).catch(() => { /* Cards can still read their own index. */ });
   // Local squares live only in this tab's running scene. Release the old
   // canvas and its render targets before building the next web.
@@ -934,10 +969,10 @@ async function serviceAnswers() {
 /* A module that does not load though the service answers: the service was updated while this page
    stood open, and its files have new addresses. The page loads itself again, once per set of files. */
 function reloadForFiles() {
-  let before = null;
-  try { before = window.sessionStorage.getItem(RELOADED_KEY); } catch (e) { before = import.meta.url; } // storage may be blocked: no loop
+  const before = QMPrefs.tab.getItem(RELOADED_KEY);
   if (before === import.meta.url) { showState("data"); return; }
-  try { window.sessionStorage.setItem(RELOADED_KEY, import.meta.url); } catch (e) { showState("data"); return; }
+  QMPrefs.tab.setItem(RELOADED_KEY, import.meta.url);
+  if (QMPrefs.tab.getItem(RELOADED_KEY) !== import.meta.url) { showState("data"); return; }
   clearAndReload();
 }
 
@@ -1195,12 +1230,7 @@ function wireTopbar(state) {
   const select = $("entity-select");
   function fill() {
     while (select.firstChild) { select.removeChild(select.firstChild); }
-    const sorted = data.entities.slice().sort((a, b) => {
-      if (a.id === "user") { return -1; }
-      if (b.id === "user") { return 1; }
-      return data.memoriesOf(b.id).length - data.memoriesOf(a.id).length;
-    });
-    for (const e of sorted) {
+    for (const e of data.subjects) {
       const option = document.createElement("option");
       option.value = e.id;
       if (e.id === "user") {
@@ -1345,7 +1375,7 @@ function wireTimebar(state) {
   sync();
 }
 
-let playRaf = 0;
+let playLoop;
 function startPlay(state) {
   const { data } = state;
   if (state.time >= data.range.to - DAY) { state.setTime(data.range.from); }
@@ -1355,20 +1385,22 @@ function startPlay(state) {
   document.body.classList.add("is-playing");
   let last = performance.now();
   const tick = (now) => {
-    const dt = Math.min(0.1, (now - last) / 1000);
+    const dt = Math.max(0, Math.min(0.1, (now - last) / 1000));
     last = now;
     state.setTime(state.time + dt * PLAY_DAYS_PER_SECOND * DAY);
     if (state.time >= data.range.to) { stopPlay(state); return; }
-    playRaf = window.requestAnimationFrame(tick);
   };
-  playRaf = window.requestAnimationFrame(tick);
+  playLoop = createFrameLoop(tick, {
+    playback: true, resume: () => { last = performance.now(); },
+  });
+  playLoop.start();
   state.emit("play", true);
 }
 
 function stopPlay(state) {
   if (!state.playing) { return; }
   state.playing = false;
-  window.cancelAnimationFrame(playRaf);
+  playLoop.dispose();
   $("play").setAttribute("aria-pressed", "false");
   $("play").setAttribute("aria-label", t("time.play"));
   document.body.classList.remove("is-playing");
@@ -1429,8 +1461,7 @@ function wireCard(state) {
   document.addEventListener("keydown", (ev) => {
     if (!state.selection || !history.depth || ev.defaultPrevented || ev.metaKey || ev.ctrlKey || ev.shiftKey) { return; }
     const target = ev.target;
-    const tag = (target && target.tagName) || "";
-    const typing = ["INPUT", "SELECT", "TEXTAREA"].includes(tag) || Boolean(target && target.isContentEditable);
+    const typing = editing(ev);
     const altLeft = ev.altKey && ev.key === "ArrowLeft";
     const backspace = !ev.altKey && ev.key === "Backspace" && panel.contains(target) && !typing;
     if ((altLeft && !typing) || backspace) { ev.preventDefault(); history.back(); }
@@ -1511,37 +1542,51 @@ function wirePicks(state) {
   }
   ["picks", "select", "lang"].forEach((ev) => state.on(ev, render));
   render();
+  // What stands under the row starts below its last line, however many lines the chips take.
+  new ResizeObserver(() => {
+    row.parentElement.style.setProperty("--picks-high", `${row.offsetHeight}px`);
+  }).observe(row);
 }
 
 /* Keyboard: Space play/pause · ←/→ step (Shift: a month) · 1/2/3 views · M sound · Esc close. */
 function wireKeys(state) {
+  document.addEventListener("focusin", ev => {
+    if (ev.target.matches(".view")) { window.getSelection()?.removeAllRanges(); }
+  });
+  for (const event of ["compositionstart", "beforeinput"]) {
+    document.addEventListener(event, guardText, true);
+  }
   document.addEventListener("keydown", (ev) => {
-    const tag = (ev.target && ev.target.tagName) || "";
-    const typing = ["INPUT", "SELECT", "TEXTAREA"].includes(tag) && !(tag === "INPUT" && ev.target.type === "range" && ev.key === " ");
-    if (ev.key === "Escape") {
+    const tag = ev.target?.tagName;
+    const play = tag === "INPUT" && ev.target.type === "range" && ev.key === " ";
+    const key = play && !ev.metaKey && !ev.ctrlKey && !ev.altKey ? " " : shortcut(ev);
+    if (key === "Escape") {
       if (state.selection || state.picks.length) { state.select(null); state.clearPicks(); ev.preventDefault(); return; }
       if (!$("legend").hidden) { state.emit("legend", false); ev.preventDefault(); }
       return;
     }
-    if (typing || ev.metaKey || ev.ctrlKey || ev.altKey) { return; }
-    if (ev.key === " " && tag !== "BUTTON") {
+    if (key === " " && tag !== "BUTTON") {
       ev.preventDefault();
       if (state.playing) { stopPlay(state); } else { startPlay(state); }
-    } else if ((ev.key === "ArrowLeft" || ev.key === "ArrowRight") && tag !== "BUTTON") {
+    } else if ((key === "ArrowLeft" || key === "ArrowRight") && tag !== "BUTTON") {
       ev.preventDefault();
       stopPlay(state);
-      const sign = ev.key === "ArrowLeft" ? -1 : 1;
+      const sign = key === "ArrowLeft" ? -1 : 1;
       let stepDays = ev.shiftKey ? 30 : 1;
       if (state.view === "web") { stepDays = state.granularity === "year" ? 365 : state.granularity === "month" ? 30.5 : stepDays; }
       state.setTime(state.time + sign * stepDays * DAY);
-    } else if (ev.key === "1") {
+    } else if (key === "1") {
       state.setView("web");
-    } else if (ev.key === "2") {
+      ev.preventDefault();
+    } else if (key === "2") {
       state.setView("universe");
-    } else if (ev.key === "3") {
+      ev.preventDefault();
+    } else if (key === "3") {
       state.setView("transit");
-    } else if ((ev.key === "m" || ev.key === "M") && sound && !ev.repeat) {
-      sound.toggle();
+      ev.preventDefault();
+    } else if (key === "m" && sound) {
+      ev.preventDefault();
+      if (!ev.repeat) { sound.toggle(); }
     }
   });
 }

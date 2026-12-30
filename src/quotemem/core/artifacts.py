@@ -223,6 +223,12 @@ class SessionProviderFailureResultIndexV1(StrictModel):
     outage: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
+class FinishedSetResultV1(StrictModel):
+    """A finished edition's provenance, with no invented model decisions."""
+
+    finished_set: Integrity
+
+
 class ReceiptResultIndexV1(StrictModel):
     """Select the verified scoped receipt of one ingestion cleanup."""
 
@@ -401,6 +407,7 @@ ARTIFACT_MODELS: dict[str, type[StrictModel]] = {
     "llm_output": StoredInferenceOutput,
     "decision_set:judge_call": JudgeCallManifestV1,
     "result_index:judge": JudgeResultIndexV8,
+    "result_index:finished": FinishedSetResultV1,
     "semantic_embedding": StatementEmbeddingV1,
     "proposal_snapshot": ProposalV2,
     "result_index:erasure_receipt": ErasureReceiptResultIndexV1,
@@ -465,6 +472,7 @@ MARKER_KEYS: dict[str, dict[str, str]] = {
     },
     "result_index": {
         "result_index:judge": "member_input_digest",
+        "result_index:finished": "finished_set",
         "result_index:erasure_receipt": "erasure_receipt_ref",
         "result_index:source_labels": "source_labels",
         "result_index:extraction_refusal": "extraction_refusal",
@@ -632,7 +640,8 @@ def placement_refusal(
         return f"A {kind} requires an exact creator scope"
     if kind == "erasure_plan" and security_level != "restricted":
         return "Erasure plans require restricted security"
-    if isinstance(parsed, ReceiptResultIndexV1 | JudgeResultIndexV8) and scope_id is None:
+    if isinstance(parsed, ReceiptResultIndexV1 | JudgeResultIndexV8 | FinishedSetResultV1
+                  ) and scope_id is None:
         return "Ingestion receipt results require an exact creator scope"
     if kind in {"policy_config", "policy_release"} and scope_id is not None:
         return f"A {kind} must belong to a global creator"

@@ -5,16 +5,15 @@
      window, for a large one]; between the two, one for each CSS pixel.
    canvasRatio(width, height, dpr) → the canvas's pixels per CSS pixel, on every tier: what the memory
      cards are drawn at.
-   sceneScale(width, height, ratio, tier) → the scene's size as a share of the canvas (0 to 1): a
+   sceneScale(width, height, ratio, tier, moving) → scene size as a share of the canvas (0 to 1): a
      window small enough is drawn one to one, a large one within the tier's pixels and scaled up by
      the last pass, so a 5K window costs what a laptop's does.
-   cascadePlan(state) → {near, far}: which of the sun's two shadow cascades are drawn this frame. The
-     near one every second frame (every frame while someone walks), the far one every eighth (every
-     fourth while the camera moves), both about twice a second when nothing moves; never both in one
-     frame unless a view leaves what they cover.
+   cascadePlan(state) -> which sun shadows need redrawing. The far map belongs to the
+     scenery. Only nearby figures need a moving shadow.
    createBakePace() → {due(now), done(now, took)}: how many light probes a frame bakes while the place loads.
    createTierChooser() → {sample(dt, tier), reset()}: the automatic tier, from the frame intervals. */
 
+export const SNOW = Object.freeze({ high: 48000, medium: 17000, low: 6000 });
 export const PIXELS = Object.freeze({ high: [4.5e6, 4.5e6], medium: [2.3e6, 2.5e6], low: [1.8e6, 1.8e6] });
 
 // the canvas itself: as fine as the screen (twice the CSS pixels at most), but no more than a 4K screen's
@@ -23,25 +22,30 @@ const CANVAS = 3840 * 2160;
 export function canvasRatio(width, height, dpr) {
   return Math.min(Math.max(1, dpr || 1), 2, Math.max(1, Math.sqrt(CANVAS / (Math.max(1, width) * Math.max(1, height)))));
 }
-export function sceneScale(width, height, ratio, tier) {
-  const css = Math.max(1, width) * Math.max(1, height); const [least, most] = PIXELS[tier] || PIXELS.medium;
-  return Math.min(1, Math.sqrt(Math.min(most, Math.max(least, css)) / (css * ratio * ratio)));
+// Density and total pixels during movement. Cards always use the canvas.
+const MOTION = { high: [1.625, 2.3e6], medium: [1.35, 1.65e6], low: [1.15, 1.1e6] };
+export function sceneScale(width, height, ratio, tier, moving = false) {
+  const css = Math.max(1, width) * Math.max(1, height);
+  const [least, most] = PIXELS[tier] || PIXELS.medium;
+  const [density, limit] = MOTION[tier] || MOTION.medium;
+  const pixels = moving ? Math.min(limit, css * density ** 2) :
+    Math.min(most, Math.max(least, css));
+  return Math.min(1, Math.sqrt(pixels / css) / ratio);
 }
 
-/* The sun's cascades are fitted to a slightly wider view than the camera's (COVER), so a map drawn a
-   few frames ago still covers what is in view. `turn` (radians) and `shift` (a share of the view's
-   distance) are how far the camera has moved since that map was drawn. */
+// Each map covers a wider frustum. Measure translation relative to its own depth.
 export const COVER = Object.freeze({ widen: 1.12, turn: 0.05, shift: 0.05 });
-export function cascadePlan({ sinceNear, sinceFar, nearTurn = 0, nearShift = 0, farTurn = 0, farShift = 0, moving = false, walking = false, still = false }) {
+export function cascadePlan({
+  sinceNear, sinceFar, nearTurn = 0, nearShift = 0, farTurn = 0, farShift = 0,
+  walking = false, still = false, loading = false, changed = false,
+}) {
+  if (changed || !Number.isFinite(sinceNear) || !Number.isFinite(sinceFar)) {
+    return { near: true, far: true };
+  }
   const lost = (turn, shift) => turn > COVER.turn || shift > COVER.shift;
-  if (!Number.isFinite(sinceNear) || !Number.isFinite(sinceFar)) { return { near: true, far: true }; }
-  const rest = still && !moving; // nothing moves: only what has just finished loading can change a shadow
-  const far = lost(farTurn, farShift) || sinceFar >= (rest ? 45 : moving ? 4 : 8);
-  const nearLost = lost(nearTurn, nearShift);
-  const near = nearLost || (walking ? sinceNear >= 1 : sinceNear >= (rest ? 30 : 2));
-  // the two take turns: the far one waits for a frame without the near one, which then waits a frame
-  if (near && far && !nearLost && !lost(farTurn, farShift) && !walking) { return sinceNear >= (rest ? 31 : 3) ? { near: true, far: false } : { near: false, far: true }; }
-  return { near, far };
+  const far = lost(farTurn, farShift) || (loading && sinceFar >= 8);
+  const idle = (loading || !still) && sinceNear >= (far ? 4 : 3);
+  return { near: walking || lost(nearTurn, nearShift) || idle, far };
 }
 
 /* The automatic tier, for a page whose scene costs the GPU about what its pixels do. It judges short

@@ -7,6 +7,7 @@
   <meta name="referrer" content="no-referrer">
   <title>QuoteMem</title>
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="apple-touch-icon.png">
   <link rel="stylesheet" href="app.css">
   <link rel="stylesheet" href="cloud.css">
   <link rel="stylesheet" href="photos.css">
@@ -18,6 +19,7 @@
   <script src="i18n-photos.js" defer></script>
   <script src="util.js" defer></script>
   <script src="api.js" defer></script>
+  <script src="views-sample.js" defer></script>
   <script src="views-photos.js" defer></script>
   <script src="universe/media.js" defer></script>
   <script src="universe/diary.js" defer></script>
@@ -43,7 +45,7 @@
   <div id="app" class="app" hidden>
     <aside class="rail">
       <div class="brand">
-        <img class="brand-mark" src="logo.svg" alt="" width="36" height="36">
+        <img class="brand-mark" src="logo-dark.svg" alt="" width="36" height="36">
         <div class="brand-text">
           <span class="brand-name">QuoteMem</span>
           <span class="brand-sub" data-i18n="brand.sub">Memory console</span>
@@ -87,7 +89,7 @@
 
     <div class="main-col">
       <header class="topbar">
-        <img class="topbar-mark" src="logo.svg" alt="" width="28" height="28">
+        <span class="topbar-mark" aria-hidden="true"></span>
         <div class="topbar-titles">
           <h1 id="page-title">QuoteMem</h1>
           <p id="page-sub" class="page-sub"></p>
@@ -119,7 +121,7 @@
 
   <div id="screen" class="screen">
     <div class="screen-card">
-      <img class="screen-mark" src="logo.svg" alt="" width="64" height="64">
+      <span class="screen-mark" aria-hidden="true"></span>
       <div class="screen-spinner" aria-hidden="true"></div>
       <p class="screen-line" data-i18n="boot.opening">Opening QuoteMem…</p>
     </div>

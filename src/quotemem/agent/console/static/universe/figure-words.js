@@ -1,4 +1,4 @@
-/* QuoteMem memory universe: whether the user's own words call a person a woman or a man.
+/* QuoteMem memory universe: what the user's words say about a person's figure.
 
    The looks draw a person as one of a few figures, and the greeting speaks in a voice of its own
    (figure-choice.js, sound-voices.js). Which one is a free choice, except where the user has said it:
@@ -17,9 +17,9 @@
    itself never says anything, in any language, nor does a job, a hobby or a subject's type; nor the
    assistant's words, another speaker's, the statement the model wrote, or a memory later corrected.
 
-   No DOM, no storage: wordsOf(data) → Map(person id → true for a woman, false for a man), undecided
-   people left out. It is read from the listing each time, so it forgets with it, and from all the
-   memories listed, so moving the time line changes nobody. */
+   wordsOf(data, children) returns a map from person id to true for a woman or false for a man.
+   The optional set collects ids still under thirteen. Both read the entire listing afresh,
+   so moving the time line changes nobody. */
 
 /* Each kind of word becomes one mark, so that a pattern reads the same in both languages. */
 const SHE = "♀"; // a woman's relation or title
@@ -160,11 +160,95 @@ function nameFinder(names) {
   };
 }
 
+/* A stated age belongs to the name next to it, or a lone subject's pronoun. */
+const YEARS = "zero one two three four five six seven eight nine ten eleven twelve".split(" ");
+const DIGITS = "零一二三四五六七八九十";
+const AGE = "(\\d{1,3}|" + YEARS.join("|") + ")";
+const TURN = new RegExp("● (?:just )?turned " + AGE
+  + "(?=\\s*(?:$|[.,!?;]|(?:today|yesterday|this|at)\\b))", "giu");
+const IS = new RegExp("●(?: is|['’]s) (?:now )?" + AGE + " years? old\\b", "giu");
+const ONLY = new RegExp("^(?:my|our|her|his|their) " + AGE
+  + "-year-old(?: ([♀♂]))?(?=\\s*(?:$|[.,!?;]|(?:is|has|was|went|came)\\b))", "iu");
+const AFTER = new RegExp("●(?:,| is) (?:my|our|her|his|their|a|an) " + AGE
+  + "-year-old(?=\\s*(?:$|[.,!?;]))", "giu");
+const FAMILY = new RegExp("^(?:my|our) ([♀♂])(?= (?:just )?(?:is|turned) (?:now )?" + AGE
+  + "(?: years? old)?(?:[.,!?;]|$))", "iu");
+const BEFORE = new RegExp("(?<![\\p{L}\\d-])" + AGE + "[- ]years?[- ]old ●", "giu");
+const ZH_AGE = /●(?:今年|现在)?(?:刚刚?|才|已经)?(?:满|过了)?([0-9]{1,3}|十[一二]|[零一二两三四五六七八九十])岁/gu;
+const ZH_BEFORE = /(?<![\d一二三四五六七八九十百])([0-9]{1,3}|十[一二]|[一二两三四五六七八九十])岁的?●/gu;
+
+function years(value) {
+  if (/^\d/.test(value)) { return Number(value); }
+  if (value === "两") { return 2; }
+  if (value.length === 1) { return DIGITS.indexOf(value); }
+  if (value.startsWith("十")) { return 10 + DIGITS.indexOf(value[1]); }
+  return YEARS.indexOf(value.toLowerCase());
+}
+
+// Read calendar days in UTC, like the anniversary below. Reject dates JS would roll forward.
+const MONTHS = ("january february march april may june july august september october november "
+  + "december").split(" ");
+const MONTH = "(?:" + MONTHS.join("|") + ")";
+const MONTH_NAME = new RegExp(MONTH);
+const DAY = "\\d{1,2}(?:st|nd|rd|th)?";
+const CALENDAR = new RegExp(
+  "(?:\\b(?:on|in)\\s+|[在于])?(?<!\\d)(" +
+  "\\d{4}(?:-\\d{1,2}-\\d{1,2}|/\\d{1,2}/\\d{1,2}|年\\d{1,2}月\\d{1,2}[日号]?)|" +
+  "\\b(?:" + MONTH + " " + DAY + "|" + DAY + " " + MONTH + "),? \\d{4}" +
+  ")(?!\\d)", "giu");
+
+function calendarDay(words) {
+  const [a, b, c] = words.match(/\d+/g).map(Number);
+  const name = words.toLowerCase().match(MONTH_NAME)?.[0];
+  const [year, month, day] = name ? [b, MONTHS.indexOf(name) + 1, a] : [a, b, c];
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1
+    && date.getUTCDate() === day ? date.getTime() : NaN;
+}
+
+// Only a current statement can borrow the date of the quote. A time clause or an
+// incomplete past date gives no starting day, even if the words were spoken today.
+const EN_PAST = /\b(?:when|while|then|ago|last|formerly|previously|once|back in|\d{4}s?)\b/iu;
+const ZH_PAST = /[那当彼上去前旧\d]个?(?:时|年|天|月|世纪)|[年月天周代]前|岁(?:的?时|那)|曾经|以前|过去/u;
+
+function readAge(text, date, now, vote) {
+  if (!Number.isFinite(date) || !Number.isFinite(now) || date > now) { return; }
+  if (!text.includes(WHO)) { return; }
+  for (const clause of text.split(/[.!?;。！？；…\n]|\b(?:and|but)\b/iu)) {
+    if (!clause.includes(WHO)) { continue; }
+    const dates = [...clause.matchAll(CALENDAR)];
+    if (dates.length > 1) { continue; }
+    let at = date;
+    if (dates.length) {
+      at = calendarDay(dates[0][1]);
+      if (!Number.isFinite(at) || at > date) { continue; }
+    } else if (EN_PAST.test(clause) || ZH_PAST.test(clause)) {
+      continue;
+    } else if (/\byesterday\b|昨天/iu.test(clause)) {
+      at -= 86400000;
+    }
+    readStatement(clause.replace(CALENDAR, ""), at, now, vote);
+  }
+}
+
+function readStatement(text, date, now, vote) {
+  for (const pattern of [TURN, IS, BEFORE, ZH_AGE, ZH_BEFORE]) {
+    for (const match of text.matchAll(pattern)) {
+      if (/\b(?:if|whether|unless) $/iu.test(text.slice(0, match.index))) { continue; }
+      const age = years(match[1]);
+      const birthday = new Date(date);
+      birthday.setUTCFullYear(birthday.getUTCFullYear() + 13 - age);
+      if (age >= 13 || birthday.getTime() <= now) { vote.older = true; }
+      else { vote.young = true; }
+    }
+  }
+}
+
 /* ---- The decision -------------------------------------------------------------------------------- */
 const ownWords = (q) => q.role === "user" && !q.speaker;
 
 /* data: { entities, memories } as data.js adapts them (or main.js indexes them). */
-export function wordsOf({ entities, memories }) {
+export function wordsOf({ entities, memories, now_ms, now = now_ms }, children = new Set()) {
   const kind = new Map(entities.map((e) => [e.id, e.type]));
   const living = (id) => kind.get(id) === "person" || kind.get(id) === "pet";
   const proper = (e) => e.names.filter((n) => n.kind !== "descriptive").map((n) => n.name.trim()).filter(Boolean);
@@ -193,17 +277,33 @@ export function wordsOf({ entities, memories }) {
     if (next === "correct" || next === "retract") { continue; } // taken back by the user
     const anchors = new Set([m.entity_id, ...m.about_entity_ids]);
     const here = [...anchors].filter(living);
-    const texts = m.quotes.filter(ownWords).map((q) => q.text.replace(MARKS, " "));
+    const quotes = m.quotes.filter(ownWords);
     for (const id of here) {
       if (kind.get(id) !== "person") { continue; }
       const mine = (ids) => (ids.has(id) && !here.some((o) => o !== id && ids.has(o)) ? WHO : ELSE);
       const vote = { she: false, he: false, weak: false, they: 0 };
-      for (const raw of texts) {
-        let text = find(raw, mine);
+      for (const q of quotes) {
+        let text = find(q.text.replace(MARKS, " "), mine);
+        // An age beside a named boy or girl identifies both, in either language.
+        text = text.replace(/(?<=-year-old )(girl|boy)(?= ●)|(?<=岁的?)(女孩|男孩)(?=●)/giu,
+          (_, en, zh) => /^(girl|女孩)$/iu.test(en || zh) ? SHE : HE);
         text = marked(text.replace(AFTER_NAME, (w, she) => { of(id).ties.add(she ? SHE : HE); return WHO; }));
         for (const tie of TIES) {
           text = text.replace(tie, (w, sex) => { of(id).ties.add(sex); return WHO; });
         }
+        if (here.length === 1 && !/[●○]/u.test(text)) {
+          // In "her nine-year-old son", "her" describes the parent.
+          text = text.replace(ONLY, (_, age, sex) => {
+            if (sex) { of(id).ties.add(sex); }
+            return age + "-year-old ●";
+          }).replace(FAMILY, (_, sex) => { of(id).ties.add(sex); return WHO; });
+        }
+        text = text.replace(AFTER, "$1-year-old ●");
+        let subject = text;
+        if (here.length === 1 && !/[♀♂☺○]/u.test(text)) {
+          subject = text.replace(/(^|[.!?。！？]\s*)(?:she\b|he\b|她|他)/giu, "$1●");
+        }
+        readAge(subject, q.said_at_ms ?? m.told_at_ms, now, of(id));
         if (here.length > 1) { continue; }
         if (OUTRIGHT.test(text)) { of(id).outright = true; }
         const p = pronouns(text);
@@ -218,6 +318,7 @@ export function wordsOf({ entities, memories }) {
 
   const out = new Map();
   said.forEach((v, id) => {
+    if (v.young && !v.older) { children.add(id); }
     if (v.outright) { return; }
     if (v.ties.size) { if (v.ties.size === 1) { out.set(id, v.ties.has(SHE)); } return; }
     const he = v.he + (v.she ? 0 : v.weak);

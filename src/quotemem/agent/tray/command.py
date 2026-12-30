@@ -91,26 +91,37 @@ def open_console(
         OSError: When the window cannot be started.
     """
     from quotemem.agent.client import is_local, service_token
-    from quotemem.core.terminal import notice
 
-    report = say or notice
     if not is_local(url):
         raise QuoteMemError("schema_invalid", "The memory console opens only for a service on "
                             "this computer (localhost, 127.0.0.1 or [::1])")
     token = service_token(url, data_dir, environment)
     link = console_link(url, token, folder=data_dir, timeout_seconds=timeout_seconds,
                         transport=transport)
+    show_console_link(link, environment=environment, window=window, launch=launch, say=say,
+                      platform=platform)
+    return 0
+
+
+def show_console_link(
+    link: str, *, environment: Mapping[str, str], window: bool,
+    launch: Callable[[Sequence[str]], None] | None = None,
+    say: Callable[[dict[str, object]], None] | None = None, platform: str | None = None,
+) -> None:
+    """Present a one-time console link for the normal or demo service."""
+    from quotemem.core.terminal import notice
+
+    report = say or notice
     console = link.split("#", 1)[0]
     if not window:
         print(link, flush=True)
-        return 0
+        return
     argv = open_app_window(link, environment, platform=platform) \
         if can_show_window(environment, platform=platform) else None
     if argv is None:
         print(link, flush=True)
         report({"status": "no_opener", "console": console,
                 "message": "Open the printed link in a browser within a minute"})
-        return 0
+        return
     (launch or launch_detached)(argv)
     report({"status": "opened", "console": console})
-    return 0

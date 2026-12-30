@@ -1,9 +1,17 @@
 /* Collision, directions and actions share site-local metres. Only the
    terrain boundary and the player use the graph's rotated axes. */
-import { FREE, streetLife, directions, trail } from "./real-life.js";
-import { VEHICLE, WOOD, contact, motion, flight, TAKEOFF, createBodies } from "./real-bodies.js";
+import { FREE, lane, streetLife, directions, trail } from "./real-life.js";
+import { kerbSlots, survey } from "./real-streets.js";
+import { VEHICLE, WOOD, contact, motion, flight, TAKEOFF, createBodies,
+  PUSH_OFF } from "./real-bodies.js";
 import { brokenTrunk } from "./real-trunk.js";
+import { HEAD, STEP, STREET_VIEW, sightLimit, surfaces } from "./real-solid.js";
+import { boundary, markEdge } from "./real-edge.js";
 import { CAR, carTop, lookOf } from "./real-cars.js";
+import { passage } from "./real-ride.js";
+import { pickup } from "./real-pickup.js";
+import { BIKE, makeBike, parkBikes, bikeFrame } from "./real-bikes.js";
+import { pedal } from "./real-cycle.js";
 import * as THREE from "./three.js";
 
 function rotate(x, z, yaw) {
@@ -11,6 +19,7 @@ function rotate(x, z, yaw) {
   return { x: x * c + z * s, z: z * c - x * s };
 }
 function distance(x, z, item) {
+  if (item.instance) { return Math.hypot(x - item.x, z - item.z) - item.w; }
   const p = rotate(x - item.x, z - item.z, -item.yaw);
   return Math.hypot(Math.max(0, Math.abs(p.x) - item.w), Math.max(0, Math.abs(p.z) - item.d));
 }
@@ -59,12 +68,12 @@ function neighbourhood(from, clear, step = 1, most = 3200) {
   return cells;
 }
 
-function layout(home, ground, surface, add, people) {
+function layout(home, ground, surface, add, people, plan, strikes) {
   // People need room at each spot but can move out of the way on the walk there.
   const cells = neighbourhood(home, ground);
   const clear = (x, z, r) => ground(x, z, r) &&
     !people.some(p => Math.hypot(x - p.x, z - p.z) < r + 0.35);
-  const cars = [], seats = [], spots = [];
+  const cars = [], seats = [];
   const gap = (a, b) => Math.hypot(a.x - b.x, a.z - b.z);
   const facing = p => Math.atan2(home.x - p.x, home.z - p.z);
   // Try the preferred distance first, then closer on compact squares.
@@ -79,7 +88,32 @@ function layout(home, ground, surface, add, people) {
       }
     }
   }
-  place(cars, 3, 26, 11, 3.8, p => {
+  const streets = plan?.grid ? survey(plan, home, clear, lane)
+    : { routes: [], kerbs: [], ground: cells, area: 1 };
+  const arc = {};
+  const onLane = (x, z, r) => streets.routes.some(path => {
+    path.beside(x, z, arc);
+    return arc.off < r;
+  });
+  function park(p, yaw) {
+    for (const along of chassis) {
+      const x = p.x + Math.cos(yaw) * along, z = p.z - Math.sin(yaw) * along;
+      if (!clear(x, z, 1.1) || onLane(x, z, 1.25)) { return; }
+    }
+    if (strikes({ ...p, yaw, w: CAR.long, d: CAR.wide }, p.x, p.z, yaw)) { return; }
+    const y = surface(p.x, p.z);
+    if (Number.isFinite(y)) { return add("car", p.x, p.z, yaw, CAR.long, CAR.wide, { y }); }
+  }
+  let seed = 604;
+  const random = () => (seed = Math.imul(seed, 1664525) + 1013904223 >>> 0) / 4294967296;
+  for (const kerb of streets.kerbs) {
+    kerbSlots(kerb.length, random, u => {
+      const car = park(kerb.at(u), kerb.yaw);
+      if (car) { cars.push(car); }
+    });
+  }
+  // A compact place with no usable kerb can still have a car on its open paving.
+  if (!cars.length) { place(cars, 1, 0, 11, 3.8, p => {
     if (!clear(p.x, p.z, 1.1)) { return; }
     for (let i = 0; i < 8; i++) {
       const yaw = facing(p) + i * Math.PI / 4;
@@ -90,13 +124,12 @@ function layout(home, ground, surface, add, people) {
       // Keep room to pull forward and to walk up to a door on either side.
       if (!chassis.every(a => free(a, 0, 1.08)) || !free(2.8, 0, 1.08) || !free(4, 0, 1.08) ||
           !free(0, 1.65, 0.55) || !free(0, -1.65, 0.55)) { continue; }
-      const y = surface(p.x, p.z);
-      if (!Number.isFinite(y)) { return; }
-      return add("car", p.x, p.z, yaw, CAR.long, CAR.wide, { y });
+      const car = park(p, yaw);
+      if (car) { return car; }
     }
-  });
+  }); }
   place(seats, 6, 15, 6, 1.8, p => {
-    if (!clear(p.x, p.z, 1.2)) { return; }
+    if (!clear(p.x, p.z, 1.2) || onLane(p.x, p.z, 1.6)) { return; }
     for (const car of cars) {
       const q = rotate(p.x - car.x, p.z - car.z, -car.yaw);
       if (q.x > -3 && q.x < 6 && Math.abs(q.z) < 3) { return; }
@@ -106,19 +139,28 @@ function layout(home, ground, surface, add, people) {
       return add("seat", p.x, p.z, facing(p), 0.95, 0.29, { y, height: y + 0.47 });
     }
   });
-  place(spots, 14, 8, 4, 1.4, p => {
-    if (clear(p.x, p.z, 0.65)) { return { ...p, yaw: facing(p) + Math.PI / 2 }; }
-  });
-  return { cars, seats, spots };
+  return { cars, seats, streets };
 }
 
-function district({ site, shade, angle, props = [], trees = [], planters = [], hedges = [],
+function district({ site, shade, angle, props = [], trees = [], hedges = [],
   fountain, plazaR, parkX, parkZ, quayZ, terrain, fleet, unitBench }) {
   const local = (x, z) => rotate(x, z, -angle);
   const world = (x, z) => rotate(x, z, angle);
+  const stonework = terrain?.stonework ?? surfaces();
   const items = [], crowns = [], districts = new Map();
   const home = { kind: "home", x: 0, z: 0 };
   const range = 176;
+  function townBounds(extra) {
+    return [-parkX - extra, quayZ - 1.6, parkX + extra, parkZ + extra];
+  }
+  let perimeter = terrain ? null : boundary({ bounds: townBounds(range) });
+  function edge() {
+    if (!perimeter && terrain.gridReady) {
+      const plan = terrain.ground;
+      if (plan?.grid || plan?.limits) { perimeter = boundary(plan); }
+    }
+    return perimeter;
+  }
   let loaded = false, life = null, blocks = [], chart = null;
   const course = { to: null, path: null };
   const marks = site ? trail(site) : null;
@@ -140,7 +182,9 @@ function district({ site, shade, angle, props = [], trees = [], planters = [], h
     });
   }
   function add(kind, x, z, yaw, w, d, extra) {
-    const item = { kind, x, z, yaw, w, d, ...extra };
+    // Vehicles move, so they block by their own frame. A bench blocks by its drawn faces.
+    const marker = Boolean(kind) && kind !== "car" && kind !== "bike";
+    const item = { kind, x, z, yaw, w, d, marker, ...extra };
     index(item, true);
     if (kind) { items.push(item); }
     return item;
@@ -154,35 +198,37 @@ function district({ site, shade, angle, props = [], trees = [], planters = [], h
       } else if (name === "outdoor_table_chair_set_01") {
         table(x, z, yaw, 0.55, 0.44);
       } else if (name === "CoffeeCart_01") { add("coffee", x, z, yaw, 0.85, 0.55); }
-      else if (!name.includes("manhole")) { add(null, x, z, yaw, 0.26, 0.26); }
     }
   }
   function table(x, z, yaw, gap, height) {
-    add(null, x, z, yaw, 0.34, 0.34);
     for (const side of [-1, 1]) {
       const p = rotate(0, side * gap, yaw);
       add("seat", x + p.x, z + p.z, side > 0 ? yaw + Math.PI : yaw, 0.22, 0.22, { height });
     }
   }
-  for (const p of planters) { add(null, p.x, p.z, p.yaw, 0.77, 0.38); }
   const roots = new WeakMap();
-  function trunk(p) {
-    if (!roots.has(p)) {
-      const o = add(null, p.x, p.z, 0, 0.22, 0.22);
-      roots.set(p, o);
-      crowns.push(o);
-    }
-    return roots.get(p);
-  }
-  // Both growers give the district the instance they actually draw.
+  // Use the trunk section of the actual bark, without roots, branches or leaves.
   function grow(p, instance, height) {
-    if (!terrain && !inRange(p.x, p.z, -1)) { return; }
-    return Object.assign(trunk(p), { instance, height, material: WOOD });
+    if ((!terrain && !inRange(p.x, p.z, -1)) || roots.has(p)) { return roots.get(p); }
+    const pos = instance.tp.lods?.[0].bark.attributes.position;
+    const v = new THREE.Vector3();
+    let radius = 0;
+    if (pos) {
+      for (let i = 0; i < pos.count; i++) {
+        v.fromBufferAttribute(pos, i).applyMatrix4(instance.m);
+        const y = v.y - instance.y;
+        if (y > 0.05 && y < 1) { radius = Math.max(radius, Math.hypot(v.x - p.x, v.z - p.z)); }
+      }
+    }
+    radius ||= Math.min(0.24, height * 0.024);
+    const tree = add(null, p.x, p.z, 0, radius, radius, { instance, height, material: WOOD });
+    roots.set(p, tree);
+    crowns.push(tree);
+    return tree;
   }
-  trees.forEach(trunk);
-  for (const h of hedges) { add(null, h.x0, (h.z0 + h.z1) / 2, 0, 0.38, (h.z1 - h.z0) / 2); }
   function inRange(x, z, r) {
-    return Math.abs(x) < parkX + range - r && z < parkZ + range - r && z > quayZ - 1.6 + r;
+    const outline = edge();
+    return !outline || outline.distance(x, z, r) > 0;
   }
   // Every car is one of the fleet's (real-cars.js), which reads where the item stands.
   function show(car, seed, look) {
@@ -192,39 +238,92 @@ function district({ site, shade, angle, props = [], trees = [], planters = [], h
     car.body = fleet?.add(car, { ...style, ground: terrain && ground, ...look });
     return car;
   }
+  const supportAt = terrain ? surface : ground;
+  function bikeAt(x, z, yaw, bike) {
+    return makeBike(bike ? (kind, x, z, yaw, w, d, pose) => {
+      index(bike, false);
+      Object.assign(bike, { x, z, yaw }, pose);
+      index(bike, true);
+      return bike;
+    } : add, supportAt, x, z, yaw);
+  }
+  function parking(people) {
+    const beside = (x, z, r) => clear(x, z, r) && !life?.onRoad(x, z, r + 0.1);
+    const bikes = parkBikes({ items, add, ground: supportAt, strikes,
+      clear: beside, home, terrain, people, things });
+    if (bikes.length) { goals?.push("bike"); }
+  }
   // Twin grids arrive asynchronously. Build once at the first walk (also
   // after restoring a saved walk), then keep cars where the player parks.
   const furniture = [], square = [];
+  let personal = null, bicycle = null, requested = null;
   let laid = 0, wanted = 0; // the square's own cars and benches: how much of them shows, and is to
   const goals = terrain ? [] : null, matrix = new THREE.Matrix4();
-  function prepare(walk, people = [], memories = []) {
-    things = memories;
-    if (bodies.changed) {
-      bodies.restore();
-      // Someone can end a walk on the patch vacated by a car or a tree.
-      if (walk.put && !walkable(walk.x, walk.z)) {
-        const p = local(walk.x, walk.z);
-        for (let k = 0; k < 192; k++) {
-          const r = 0.4 * (1 + (k >> 4)), a = k * Math.PI / 8;
-          const x = p.x + Math.sin(a) * r, z = p.z + Math.cos(a) * r;
-          const q = world(x, z);
-          if (walkable(q.x, q.z) && !people.some(o => Math.hypot(x - o.x, z - o.z) < 0.8)
-              && !things.some(o => distance(x, z, o) < 0.45)) {
-            walk.put(q.x, q.z);
-            break;
-          }
-        }
+  // A moved object or a restored walk may occupy the same spot as a late arrival.
+  function escape(p, free) {
+    const outside = !inRange(p.x, p.z, 0.35);
+    if (outside) {
+      p = edge().inside(p.x, p.z, 0.5);
+      if (free(p.x, p.z)) { return p; }
+    }
+    for (let i = 1; i <= 128; i++) {
+      for (let k = 0; k < 24; k++) {
+        const a = k * Math.PI / 12;
+        const x = p.x + i * 0.25 * Math.sin(a), z = p.z + i * 0.25 * Math.cos(a);
+        if (free(x, z)) { return { x, z }; }
       }
+    }
+    // The closest stretch of the limit can be entirely inside a building.
+    if (outside) {
+      for (let i = 0; i < 32; i++) {
+        const x = home.x + (p.x - home.x) * i / 32;
+        const z = home.z + (p.z - home.z) * i / 32;
+        if (free(x, z)) { return { x, z }; }
+      }
+    }
+    return null;
+  }
+  function release(walk, people) {
+    const p = local(walk.x, walk.z);
+    if ((walk.air || walk.support) && inRange(p.x, p.z, 0.32)) { return; }
+    const inside = (x, z) => stonework.inside(x, z, ground(x, z), true);
+    const pose = walk.posture;
+    const fits = (x, z, height, r) => walkable(x, z, true, null, { height }, r);
+    const room = pose?.depth ? pose.fits(walk.x, walk.z, walk.yaw, fits)
+      : walkable(walk.x, walk.z, true);
+    if (room && !inside(p.x, p.z)) { return; }
+    const spot = escape(p, (x, z) => {
+      const q = world(x, z);
+      return walkable(q.x, q.z) && !inside(x, z) &&
+        !people.some(o => Math.hypot(x - o.x, z - o.z) < 0.8)
+        && !things.some(o => distance(x, z, o) < 0.45);
+    });
+    if (spot) {
+      const q = world(spot.x, spot.z);
+      if (walk.put) { walk.put(q.x, q.z); } else { Object.assign(walk, q); }
+    }
+  }
+  let walked = 0, drivenAt = 0;
+  function prepare(walk, people = [], memories = []) {
+    requested = null;
+    things = memories;
+    if (bodies.changed) { bodies.restore(); }
+    if (!terrain || terrain.gridReady) {
+      release(walk, people);
+      walked = stonework.count;
     }
     wanted = 1;
     if (!terrain || loaded || !terrain.gridReady) { return; }
     Object.assign(home, local(walk.x, walk.z));
-    const { cars, seats, spots } = layout(home, clear, surface, add, people);
+    const vacant = (x, z, r) => clear(x, z, r) && !things.some(o => distance(x, z, o) < r);
+    const { cars, seats, streets } = layout(home, vacant, surface, add, people, terrain.ground, strikes);
+    terrain.season?.district(streets);
     cars.forEach((car, i) => square.push(show(car, i, { shown: 0 })));
     if (cars.length) { goals.push("car"); }
     if (seats.length) {
       goals.push("seat");
       const material = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.78, alphaHash: true, opacity: 0 });
+      if (terrain.season) { terrain.air(material, "bench"); }
       const mesh = new THREE.InstancedMesh(unitBench(), material, seats.length);
       mesh.name = "square-seat";
       mesh.receiveShadow = true;
@@ -235,6 +334,7 @@ function district({ site, shade, angle, props = [], trees = [], planters = [], h
         mesh.setMatrixAt(i, matrix);
         shadow?.setMatrixAt(i, matrix.setPosition(o.x, o.y + 0.012, o.z));
       });
+      stonework.mesh(mesh, { base: Math.min(...seats.map(o => o.y)) });
       for (const part of shadow ? [mesh, shadow] : [mesh]) {
         part.computeBoundingSphere();
         part.visible = false;
@@ -243,30 +343,41 @@ function district({ site, shade, angle, props = [], trees = [], planters = [], h
       }
     }
     const tips = [...goals, "home"];
+    life = streetLife({ survey: streets, tips, clear, people, home, ground, strikes });
+    parking([...people, ...life.walkers]);
     goals.push("person", "home");
-    life = streetLife({ streets: [], spots, tips, clear });
+    life.cars.forEach((car, i) => square.push(show(car, i, { driven: true, shown: 0 })));
     loaded = true;
   }
-  function town(kit, meshes) {
+  function town(kit, meshes, slices) {
+    const queue = slices ? [] : null;
+    const width = parkX + range + STREET_VIEW;
+    const area = new THREE.Box3(new THREE.Vector3(-width, -Infinity, quayZ - STREET_VIEW),
+      new THREE.Vector3(width, Infinity, parkZ + range + STREET_VIEW));
+    for (const mesh of meshes) { stonework.mesh(mesh, { queue, area }); }
+    if (queue) {
+      return slices(queue.length, 5, i => queue[i]()).then(() => openTown(kit, meshes));
+    }
+    openTown(kit, meshes);
+  }
+  function openTown(kit, meshes) {
     blocks = kit.streets;
     for (const block of kit.streets) {
       const [x, z] = block.corners[0];
       if (inRange(x, z, -50)) { cells(x, z, 40, (cell) => cell.blocks.push(block)); }
     }
-    for (const t of kit.treeSpots) {
-      if (inRange(t.x, t.z, -1)) { trunk(t); }
-    }
     kit.cars.forEach(([x, z, yaw, seed]) => {
       const car = { x, z, yaw, w: CAR.long, d: CAR.wide };
       if (inRange(x, z, -3)) {
         // A car across the boundary still blocks the pavement.
-        const fits = townChassis.every(a =>
+        const fits = edge().fits(car, x, z, yaw) && townChassis.every(a =>
           inRange(x + a * Math.cos(yaw), z - a * Math.sin(yaw), townRadius));
         show(add(fits ? "car" : null, x, z, yaw, car.w, car.d), seed);
       } else { show(car, seed); }
     });
     for (const mesh of meshes) {
-      if (!/^town-(benches|cafes|lamps|bollards)$/.test(mesh.name)) { continue; }
+      // Interaction positions are independent of the physical shape.
+      if (mesh.name !== "town-benches" && mesh.name !== "town-cafes") { continue; }
       for (let i = 0; i < mesh.count; i++) {
         mesh.getMatrixAt(i, matrix);
         const e = matrix.elements, x = e[12], z = e[14], yaw = Math.atan2(e[8], e[0]);
@@ -276,52 +387,111 @@ function district({ site, shade, angle, props = [], trees = [], planters = [], h
         } else if (mesh.name === "town-cafes") {
           table(x, z, yaw, 0.48, 0.59);
           const p = rotate(0, 1.45, yaw);
-          add("coffee", x + p.x, z + p.z, yaw, 1, 0.1, { marker: true });
-        } else { add(null, x, z, 0, 0.13, 0.13); }
+          add("coffee", x + p.x, z + p.z, yaw, 1, 0.1);
+        }
       }
     }
     loaded = true;
     if (site) {
-      life = streetLife({ streets: kit.streets, parkX, parkZ, quayZ, clear, inRange });
+      // The traffic lanes follow the road at zero, outside the raised pavements.
+      life = streetLife({ streets: kit.streets, crossings: kit.crossings,
+        parkX, parkZ, quayZ, clear, inRange,
+        strikes: (car, x, z, yaw) => stonework.car(car, x, z, yaw, 0) });
       life.cars.forEach((car, i) => show(car, i, { driven: true }));
+      parking(life.walkers);
     }
   }
-  function clear(x, z, r = 0.32, passing = false, ignore = null) {
+  function clear(x, z, r = 0.32, passing = false, ignore = null, path = null) {
+    if (!passing && !inRange(x, z, r)) { return false; }
     if (terrain) {
       const p = world(x, z);
-      if (!terrain.clear(p.x, p.z, Math.max(0.35, r))) { return false; }
+      if (!terrain.clear(p.x, p.z, Math.max(0.35, r), true)) { return false; }
     } else {
-      if ((!passing && !inRange(x, z, r)) || Math.hypot(x - fountain.x, z - fountain.z) < fountain.r + r) { return false; }
       if (!loaded && (Math.abs(x) > parkX || z > parkZ)) { return false; }
+    }
+    if (!path?.vehicle) {
+      const y = path?.y ?? (passing && !terrain ? 0 : ground(x, z));
+      if (stonework.hits(x, z, y, r, path?.from, null, path?.step, path?.height) ||
+          (!path && !passing && stonework.inside(x, z, y))) { return false; }
     }
     const cell = near(x, z);
     if (!cell) { return true; }
+    // The town's blocks have hollow interiors behind the drawn fronts.
     for (const block of cell.blocks) {
-      if (block.walls && inside(x, z, block.walls, r)) { return false; }
+      if (block.walls && inside(x, z, block.walls)) { return false; }
     }
     for (const o of cell.objects) {
-      if (!o.marker && distance(x, z, o) < r && !ignore?.(o)) { return false; }
+      if (o.marker || Math.abs(x - o.x) > r + o.w + o.d ||
+          Math.abs(z - o.z) > r + o.w + o.d) { continue; }
+      if (distance(x, z, o) < r && !ignore?.(o)) { return false; }
     }
     return true;
   }
-  // Shorten the orbit when a facade would hide the walker. Test only
-  // buildings, not the chair or car the camera is following.
-  function sight(x, z, dx, dz) {
-    if (terrain) { return 1; } // The twin camera has its own 3D guard.
+  // Sweep the eye up to the first face. The coarse roof grid can put both sides
+  // of a shop window in the same cell as the player.
+  function sight(x, z, dx, dz, view) {
+    if (terrain && !view) { return 1; }
     const start = local(x, z), delta = local(dx, dz);
-    const steps = Math.ceil(Math.min(100, Math.hypot(dx, dz)) * 2);
+    const span = Math.hypot(dx, dz);
+    const steps = view ? Math.ceil(Math.min(100, Math.hypot(span, view.dy)) * 4)
+      : Math.ceil(Math.min(100, span) * 2);
+    let limit = view?.anticipate && !view.bend
+      ? stonework.sight(start.x, view.y, start.z, delta.x, view.dy, delta.z) : 1;
+    if (view?.bend && span > 0) {
+      const test = o => {
+        const ax = o.x - start.x, az = o.z - start.z;
+        const d = (ax * delta.x + az * delta.z) / span;
+        if (d < 1.25 || d > span + 0.45 || view.y + view.dy * d / span > view.ground + 2) {
+          return;
+        }
+        if (Math.abs(az * delta.x - ax * delta.z) < span * 0.43) {
+          const near = Math.min(1, (d - 0.45) / span);
+          limit = Math.min(limit, 1 - view.bend * (1 - near));
+        }
+      };
+      for (const o of view.people) { test(o); }
+      for (const o of life?.visible || []) { if (o.shown) { test(o); } }
+    }
+    const from = { ...start };
+    function blocked(t) {
+      const a = start.x + delta.x * t, b = start.z + delta.z * t;
+      const h = view.y + view.dy * t;
+      if (terrain && view.bend && inRange(a, b, 0.1) &&
+          !terrain.clear(x + dx * t, z + dz * t, 0.1, true)) { return true; }
+      // An eye looking in from beyond the paving is still above street level.
+      const level = terrain ? terrain.pavement?.(a, b) : ground(a, b);
+      return h < (Number.isFinite(level) ? level : view.ground) + 0.18 ||
+        stonework.hits(a, b, h, 0.12, from, null, -0.14, 0.14);
+    }
     for (let i = 1; i <= steps; i++) {
+      if (i / steps > limit) { break; }
       const a = start.x + delta.x * i / steps, b = start.z + delta.z * i / steps;
+      if (view && blocked(i / steps)) {
+        let free = (i - 1) / steps, stop = i / steps;
+        for (let j = 0; j < 6; j++) {
+          const mid = (free + stop) / 2;
+          if (blocked(mid)) { stop = mid; } else { free = mid; }
+        }
+        return free;
+      }
+      from.x = a; from.z = b;
       const cell = near(a, b);
       if (!cell) { continue; }
       for (const block of cell.blocks) {
         if (block.walls && inside(a, b, block.walls, 0.2)) { return (i - 1) / steps; }
       }
       for (const item of cell.objects) {
+        if (view?.anticipate && item.material === WOOD && !item.fall && span > 0) {
+          const x = item.x - start.x, z = item.z - start.z;
+          const along = (x * delta.x + z * delta.z) / span;
+          const side = Math.abs(x * delta.z - z * delta.x) / span;
+          const gap = Math.max(0, side - item.w - 0.18);
+          limit = Math.min(limit, sightLimit(span, along - item.w, gap) / span);
+        }
         if ((item.kind === "library" || item.kind === "clock") && distance(a, b, item) < 0.1) { return (i - 1) / steps; }
       }
     }
-    return 1;
+    return limit;
   }
   // Whether a tree's leaves would hang before an eye up there.
   function leafy(x, z) {
@@ -334,21 +504,47 @@ function district({ site, shade, angle, props = [], trees = [], planters = [], h
     if (slope) { Object.assign(slope, world(slope.x, slope.z)); }
     return y;
   }
-  function walkable(x, z, staticOnly = false, riding = null) {
+  function walkable(x, z, staticOnly = false, riding = null, path = null, r = 0.32) {
     const p = local(x, z);
-    if (!clear(p.x, p.z, 0.32, false, riding && (o => o === riding))) { return false; }
+    if (!clear(p.x, p.z, r, false, riding && (o => o === riding), path)) { return false; }
     if (!life || staticOnly) { return true; }
     return !life.cars.some(o => o !== riding && Math.abs(o.x - p.x) < 3 && Math.abs(o.z - p.z) < 3
-      && distance(p.x, p.z, o) < 0.32) &&
+      && distance(p.x, p.z, o) < r) &&
       !life.visible.some(o => o.shown && tooClose(o, p.x, p.z));
   }
   function tooClose(o, x, z) {
     return Math.hypot(x - o.x, z - o.z) < (o.motion ? o.r + 0.32 : 0.58);
   }
+  // A door must be clear across its arc. Keep the chassis in the test for the
+  // steps up to it, and ignore only that chassis when checking its own panels.
+  function room(vehicle, people, replacing) {
+    const near = o => Math.abs(o.x - vehicle.x) < 9 && Math.abs(o.z - vehicle.z) < 9;
+    const fixed = [...things.filter(near), ...people.filter(near)];
+    const cars = life?.cars.filter(o => o !== vehicle && near(o));
+    const walkers = life?.walkers.filter(near);
+    const own = o => o === vehicle || o === replacing;
+    // A falling rider starts over the frame. A pedestrian must go around it.
+    return (x, z, r, panel) => (panel || vehicle.riding || distance(x, z, vehicle) >= r) &&
+      clear(x, z, r, false, own) &&
+      !fixed.some(o => distance(x, z, o) < r + 0.12) &&
+      !cars?.some(o => distance(x, z, o) < r + 0.18) &&
+      !walkers?.some(o => Math.hypot(x - o.x, z - o.z) < r + o.r);
+  }
   // Remember the point in the car's own frame, including on a bend.
-  function standOn(walk, car, p) {
+  const ledge = {};
+  function tread(x, z, y) {
+    // A shoe bridges a narrow gap between slats, but cannot balance past an edge.
+    const at = (a, b) => stonework.top(a, b, y + 0.02, null, true);
+    const centre = at(x, z);
+    if (Number.isFinite(centre)) { return centre; }
+    const r = 0.045;
+    return Math.max(Math.min(at(x - r, z), at(x + r, z)),
+      Math.min(at(x, z - r), at(x, z + r)));
+  }
+  function standOn(walk, car, p, y) {
     walk.support = car;
     if (!car) { walk.lift = 0; return; }
+    if (car === ledge) { walk.lift = y - ground(p.x, p.z); return; }
     walk.shoe = rotate(p.x - car.x, p.z - car.z, -car.yaw);
     walk.heading = car.yaw;
     walk.deckX = car.x; walk.deckZ = car.z;
@@ -356,21 +552,34 @@ function district({ site, shade, angle, props = [], trees = [], planters = [], h
   }
   function carry(walk) {
     const car = walk.support;
-    if (!car || (walk.deckX === car.x && walk.deckZ === car.z && walk.heading === car.yaw)) {
+    if (!car || car === ledge ||
+        (walk.deckX === car.x && walk.deckZ === car.z && walk.heading === car.yaw)) {
       return;
     }
     walk.deckX = car.x; walk.deckZ = car.z;
     const d = rotate(walk.shoe.x, walk.shoe.z, car.yaw);
     const x = car.x + d.x, z = car.z + d.z;
+    if (!inRange(x, z, 0.35)) {
+      // Through traffic keeps going. Step down before the deck leaves the walk.
+      const safe = landing(car, crowd) || walk.takeoff;
+      if (safe) { walk.put(safe.x, safe.z); }
+      return;
+    }
     Object.assign(walk, world(x, z));
     walk.yaw += car.yaw - walk.heading;
     walk.heading = car.yaw;
     walk.lift = carTop(car, x, z, 0.001) - ground(x, z);
   }
   function beside(walk, people) {
-    if (!walk.support && !walk.air) { return walk; }
+    if (!walk.support && !walk.air) {
+      const pose = walk.posture;
+      if (pose?.active && !walkable(walk.x, walk.z, false, null, { height: pose.standing })) {
+        return pose.safe || walk;
+      }
+      return walk;
+    }
     const car = walk.support || walk.over;
-    const safe = car && landing(car, people);
+    const safe = car && car !== ledge && landing(car, people);
     return { ...(safe || walk.takeoff), yaw: walk.yaw };
   }
   function followHeight(walk, dt, reduced) {
@@ -379,31 +588,68 @@ function district({ site, shade, angle, props = [], trees = [], planters = [], h
       : last + (lift - last) * (1 - Math.exp(-8 * dt));
   }
   function stepWalk(walk, dt, gait, push, people, jump, reduced) {
-    if (!jump && !walk.air && !walk.moving && !walk.spin &&
+    const p = local(walk.x, walk.z);
+    if ((walked !== stonework.count || !inRange(p.x, p.z, 0.32)) &&
+        (!terrain || terrain.gridReady)) {
+      release(walk, people);
+      Object.assign(p, local(walk.x, walk.z));
+      walked = stonework.count;
+    }
+    walk.landing = reduced ? 0 : Math.max(0, (walk.landing || 0) - dt);
+    const pose = walk.posture;
+    const changing = (pose?.active && (pose.want !== pose.depth || push.run || pose.motion > 0.001))
+      || (push.strafe && walk.yaw !== push.view + Math.PI);
+    if (!changing && !jump && !walk.air && !walk.moving && !walk.spin &&
         walk.look === null && !push.across && !push.forward) {
       if (walk.follow || walk.lift) { followHeight(walk, dt, reduced); }
       return;
     }
+    // Leave conversation space ahead of the eyes, keeping the gaps between
+    // neighbours open on either side.
+    const front = push.strafe && people.length && rotate(0, -0.5, push.view - angle);
     const free = (x, z) => {
-      if (!people.length) { return true; }
+      if (!people.length && !life?.visible.length) { return true; }
       const p = local(x, z), at = local(walk.x, walk.z);
+      if (life?.visible.some(o => o.shown && Math.hypot(o.x - p.x, o.z - p.z) <
+          Math.min(o.r + 0.34, Math.hypot(o.x - at.x, o.z - at.z)))) { return false; }
       return !people.some(o => {
-        const room = o.kind ? o.sub?.body.walk.v > 0.3 ? 0.95 : 0.62 : 0.45;
-        return Math.hypot(o.x - p.x, o.z - p.z) <
-          Math.min(room, Math.hypot(o.x - at.x, o.z - at.z));
+        const room = !o.kind ? 0.45 : o.sub?.body.walk.v > 0.3 ? 0.95 : 0.62;
+        const dx = o.x - p.x, dz = o.z - p.z;
+        const gap = Math.hypot(dx, dz);
+        if (gap < room && gap < Math.hypot(o.x - at.x, o.z - at.z)) { return true; }
+        if (!front || !o.kind || gap >= 1.12) { return false; }
+        const x = o.x - front.x, z = o.z - front.z;
+        return Math.hypot(x - p.x, z - p.z) < Math.min(0.62, Math.hypot(x - at.x, z - at.z));
       });
     };
+    const level = () => ground(p.x, p.z);
+    const path = { from: p, y: walk.support ? level() + walk.lift : undefined };
+    const room = (x, z, height = pose?.standing, r) => {
+      path.height = height;
+      return walkable(x, z, false, walk.support, path, r) && free(x, z);
+    };
+    if (pose?.active && !walk.air) {
+      if (jump || push.run) { pose.want = 0; jump = false; }
+      if (!walk.support && (!pose.safe || room(walk.x, walk.z))) {
+        pose.safe = { x: walk.x, z: walk.z, yaw: walk.yaw };
+      }
+      pose.settle(dt, reduced, depth => pose.fits(walk.x, walk.z, walk.yaw, room, depth));
+    }
+    const fits = pose?.depth ? (x, z, yaw = walk.yaw) => pose.fits(x, z, yaw, room) : room;
     if (!jump && !walk.air && !walk.support) {
-      walk.step(dt, gait, push, (x, z) => walkable(x, z) && free(x, z));
+      walk.step(dt, gait, push, fits);
       if (walk.follow) { followHeight(walk, dt, reduced); }
       return;
     }
-    const p = local(walk.x, walk.z);
-    const level = () => ground(p.x, p.z);
     const launch = (vy) => {
       if (!walk.support) { walk.takeoff = { x: walk.x, z: walk.z }; }
-      const v = local(Math.sin(walk.yaw) * walk.v, Math.cos(walk.yaw) * walk.v);
+      const heading = walk.travel ?? walk.yaw;
+      const v = local(Math.sin(heading) * walk.v, Math.cos(heading) * walk.v);
       walk.air = motion(level() + (walk.lift || 0), v.x, v.z, vy);
+      walk.air.jumping = vy > 0;
+      walk.air.lead = walk.legs.phase < 0.5 ? -1 : 1;
+      walk.air.drive = Math.min(1, walk.v / 4);
+      walk.landing = 0;
       walk.over = walk.support;
       walk.support = null;
       walk.look = null;
@@ -415,7 +661,7 @@ function district({ site, shade, angle, props = [], trees = [], planters = [], h
       // A shoe just clear of a wing can still be inside the body's ground clearance.
       const at = local(walk.x, walk.z);
       const car = deck(at.x, at.z, Infinity, 0.85);
-      if (!car) { return; }
+      if (!car) { release(walk, people); return; }
       const d = rotate(at.x - car.x, at.z - car.z, -car.yaw);
       if (Math.abs(d.x) - car.w > Math.abs(d.z) - car.d) {
         d.x = Math.sign(d.x) * (car.w + 0.33);
@@ -424,10 +670,12 @@ function district({ site, shade, angle, props = [], trees = [], planters = [], h
       const safe = walkable(q.x, q.z) && free(q.x, q.z) ? q : landing(car, people);
       Object.assign(walk, safe || walk.takeoff);
     }
+    const carries = o => contact(null, o, 0, 0, true) === "carry";
     function deck(x, z, y, margin = 0) {
       let top = -Infinity, on = null;
       function test(o) {
-        if (!o.material?.carries || Math.abs(x - o.x) > 4 || Math.abs(z - o.z) > 4) { return; }
+        if (!carries(o)) { return; }
+        if (Math.abs(x - o.x) > 4 || Math.abs(z - o.z) > 4) { return; }
         const t = carTop(o, x, z, margin);
         if (t > top && t <= y + 0.02) { top = t; on = o; }
       }
@@ -436,20 +684,29 @@ function district({ site, shade, angle, props = [], trees = [], planters = [], h
       cars?.forEach(test);
       return on;
     }
-    function sweep(u, h) {
+    function sweep(u, h, rise) {
       const x = p.x + u.vx * h, z = p.z + u.vz * h;
-      const high = o => contact(null, o, 0, 0, o.material?.carries &&
+      const high = o => carries(o) &&
         (u.y >= carTop(o, x, z, 0.65) - 0.02 ||
-         distance(x, z, o) > distance(p.x, p.z, o))) === "carry";
+         distance(x, z, o) > distance(p.x, p.z, o));
       const q = world(x, z);
-      if (clear(x, z, 0.32, false, high) && free(q.x, q.z) &&
+      const path = { from: p, y: u.y, step: 0.02, height: pose?.standing };
+      if (clear(x, z, 0.32, false, high, path) && free(q.x, q.z) &&
           !cars?.some(o => distance(x, z, o) < 0.32 && !high(o)) &&
           !life?.visible.some(o => o.shown && tooClose(o, x, z))) {
         p.x = x; p.z = z;
         Object.assign(walk, q);
       }
+      // Horizontal clearance does not catch a jump straight up under a canopy.
+      const head = pose?.standing ?? HEAD;
+      if (rise > 0 && stonework.hits(p.x, p.z, u.y, 0.32, null, null,
+        head - 0.01, head + rise)) { u.vy = 0; }
       walk.over = deck(p.x, p.z, u.y);
-      return walk.over ? carTop(walk.over, p.x, p.z) : level();
+      const floor = level();
+      const top = tread(p.x, p.z, u.y);
+      const body = walk.over ? carTop(walk.over, p.x, p.z) : -Infinity;
+      if (top > Math.max(floor, body)) { walk.over = ledge; return top; }
+      return Math.max(body, floor);
     }
     if (jump && !walk.air) {
       if (!reduced) { launch(TAKEOFF); }
@@ -479,18 +736,40 @@ function district({ site, shade, angle, props = [], trees = [], planters = [], h
       }
     }
     if (walk.air) {
-      const u = walk.air;
+      const u = walk.air, first = u.age, x = walk.x, z = walk.z;
       if (reduced) { walk.air = null; }
       else { flight(walk, dt, push, angle, sweep); }
+      if (u.jumping && !reduced) {
+        const legs = walk.legs;
+        const ground = Math.min(u.age, PUSH_OFF) - first;
+        if (ground > 0) {
+          const metres = Math.hypot(walk.x - x, walk.z - z);
+          legs.step(ground, gait, metres * ground / (u.age - first), 0);
+        }
+        // Set up the next contact while the airborne pose controls the limbs.
+        if (u.age > 0.22 && first < 0.55) {
+          const k = Math.min(1, (u.age - Math.max(first, 0.22)) / (0.55 - Math.max(first, 0.22)));
+          const target = u.lead > 0 ? 0.94 : 0.44;
+          legs.phase = (1 + legs.phase + k * ((1.5 + target - legs.phase) % 1 - 0.5)) % 1;
+          const shares = gait.shares(Math.hypot(u.vx, u.vz));
+          legs.shares = shares.map((v, i) => v * k + (legs.shares[i] || 0) * (1 - k));
+          legs.weight = legs.shares.reduce((sum, k) => sum + k, 0);
+        }
+      }
       if (walk.air) { walk.lift = u.y - level(); }
-      else if (walk.over) { standOn(walk, walk.over, p); }
+      else if (walk.over) { standOn(walk, walk.over, p, u.y); }
       else { dismount(); }
     } else {
       const support = walk.support;
-      walk.step(dt, gait, push, (x, z) => walkable(x, z, false, support) && free(x, z));
+      const y = path.y;
+      walk.step(dt, gait, push, fits);
       if (support) {
         const end = local(walk.x, walk.z);
-        if (Number.isFinite(carTop(support, end.x, end.z))) { standOn(walk, support, end); }
+        const top = support === ledge ? tread(end.x, end.z, y + STEP - 0.02)
+          : carTop(support, end.x, end.z);
+        if (top >= y - STEP || (support !== ledge && Number.isFinite(top))) {
+          standOn(walk, support, end, top);
+        }
         else if (reduced) { dismount(); }
         else { launch(0); }
       }
@@ -539,6 +818,10 @@ function district({ site, shade, angle, props = [], trees = [], planters = [], h
   function navigation(walk, goal, people, driving, pause) {
     const player = local(walk.x, walk.z);
     const info = nearby(walk, people, goal);
+    if (routeEdge && !inRange(player.x, player.z, (driver?.w || 0) + 3.2)) {
+      info.edge = true;
+    }
+    routeEdge = info.edge;
     const target = info.destination;
     course.to = target;
     course.path = null;
@@ -565,42 +848,52 @@ function district({ site, shade, angle, props = [], trees = [], planters = [], h
     const aim = path[Math.min(path.length - 1, 3)];
     return { ...info, bearing: Math.atan2(aim.x - player.x, aim.z - player.z) + angle };
   }
-  const probe = new THREE.Vector3(), heights = new Map();
+  const probe = new THREE.Vector3();
   function surface(x, z, slope) {
     return terrain.under(site.localToWorld(probe.set(x, 0, z)), slope);
   }
   function ground(x, z, slope) {
     if (terrain) {
-      // One triangle search per cell. Its tilt keeps a slope continuous within the cell.
-      const key = Math.round(x * 2) + 65536 * Math.round(z * 2);
-      let cell = heights.get(key);
-      if (!cell) {
-        if (heights.size >= 4096) { heights.clear(); }
-        const grade = { x: 0, z: 0 };
-        const y = surface(x, z, grade);
-        cell = { x, y: y ?? 0, z, tilt: local(grade.x, grade.z) };
-        if (y != null) { heights.set(key, cell); }
+      if (terrain.pavement && terrain.gridReady) {
+        const h = terrain.pavement(x, z, slope);
+        if (Number.isFinite(h)) { return h; }
       }
-      if (slope) { Object.assign(slope, cell.tilt); }
-      return cell.y + (x - cell.x) * cell.tilt.x + (z - cell.z) * cell.tilt.z;
+      const y = surface(x, z, slope);
+      if (slope) { Object.assign(slope, local(slope.x, slope.z)); }
+      return y ?? 0;
     }
     return near(x, z)?.blocks.some(b => inside(x, z, b.corners)) ? 0.11 : 0;
   }
-  function updateLife(walk, people, held, dt, onFoot = true) {
+  function updateLife(walk, people, held, dt, onFoot = true, passage) {
     driven = held?.kind === "car" ? held : null;
-    driver = driven;
+    driver = held?.kind === "bike" ? held : driven;
     crowd = people;
     const at = local(walk.x, walk.z);
     foot = onFoot && !driver && !walk.support ? at : null;
-    if (!driver) { bodies.step(dt); }
+    if (foot) { foot.reach = walk.posture?.reach || 0; }
+    if (!driven || driven.body?.door) { bodies.step(dt); }
     if (!life) { return []; }
     const v = walk.v || 0, go = v ? local(Math.sin(walk.yaw) * v, Math.cos(walk.yaw) * v) : { x: 0, z: 0 };
-    const player = { ...at, vx: go.x, vz: go.z, riding: walk.support };
-    life.step(dt, player, held?.kind === "car", people, held, onFoot, rejoin);
+    const player = { ...at, vx: go.x, vz: go.z, riding: walk.support,
+      reach: foot?.reach, passage };
+    if (held?.kind === "bike") {
+      player.vx = Math.cos(held.yaw) * held.speed;
+      player.vz = -Math.sin(held.yaw) * held.speed;
+      player.r = held.w;
+    }
+    life.step(dt, player, held?.kind === "car", people, held, onFoot, rejoin, things);
     carry(walk);
     return life.visible;
   }
+  let markings = null;
   function furnish(dt) {
+    if (wanted && loaded && !markings && site && edge()) {
+      markings = markEdge(edge(), ground, terrain?.streetLevel);
+      site.add(markings);
+      furniture.push(markings);
+      markings.visible = laid > 0;
+      markings.material.opacity = laid;
+    }
     if (laid === wanted) { return; }
     laid = Math.min(1, Math.max(0, laid + (wanted ? dt : -dt) / 0.5));
     for (const car of square) { if (car.body) { car.body.shown = laid; } }
@@ -612,41 +905,89 @@ function district({ site, shade, angle, props = [], trees = [], planters = [], h
   }
   function hideLife() {
     wanted = 0;
+    routeEdge = false;
     route = driven = driver = foot = null;
     marks?.show([]);
     if (life) { life.visible.length = 0; }
   }
+  function bringVehicle(walk, people, facing, reduced, bike = false) {
+    const last = bike ? bicycle : personal;
+    if (walk.air || walk.support || walk.posture?.active || last?.motion || driver ||
+        terrain && !terrain.gridReady) { return false; }
+    const here = local(walk.x, walk.z);
+    const free = room(here, people, last);
+    const open = (x, z, r) => free(x, z, r, true) && !life?.onRoad(x, z, r);
+    const trial = { local, angle, footing, room: o => room(o, people, last) };
+    const spot = pickup(here, facing - angle - Math.PI / 2, open, supportAt, o => {
+      if (!bike) { o.design = last?.design ?? lookOf(3).design; }
+      return !strikes(o, o.x, o.z, o.yaw) && accessible(here.x, here.z, o) &&
+        passage(trial, o, people, walk);
+    }, bike);
+    if (!spot) { return false; }
+    if (bike) {
+      const brought = bikeAt(spot.x, spot.z, spot.yaw, bicycle);
+      if (!brought) { return false; }
+      bicycle = brought;
+      life?.displaced.delete(bicycle);
+    } else {
+      if (!personal) {
+        personal = show(add("car", spot.x, spot.z, spot.yaw, spot.w, spot.d, { y: spot.y }), 3);
+        if (terrain) { square.push(personal); }
+      } else {
+        bodies.forget(personal);
+        life?.displaced.delete(personal);
+        index(personal, false);
+        Object.assign(personal, spot, { speed: 0, impact: null });
+        index(personal, true);
+      }
+      if (personal.body) {
+        Object.assign(personal.body, spot, { driven: false, speed: 0, lock: 0, brake: 0,
+          arriving: reduced ? 0 : 0.36 });
+      }
+    }
+    requested = { ...here, vehicle: bike ? bicycle : personal };
+    return true;
+  }
   function dispose() {
     bodies.restore();
     marks?.dispose();
+    markings?.material.map?.dispose();
     for (const mesh of furniture) {
       mesh.removeFromParent();
-      mesh.dispose();
+      mesh.dispose?.();
       if (mesh.material !== shade) { mesh.material.dispose(); }
       mesh.geometry.dispose();
     }
   }
   // A short distance can still put the other person across a wall.
   function accessible(x, z, target) {
-    if (!terrain) { return true; }
-    const steps = Math.ceil(Math.hypot(target.x - x, target.z - z) / 0.35);
-    for (let i = 1; i < steps; i++) {
-      const p = world(x + (target.x - x) * i / steps, z + (target.z - z) * i / steps);
-      if (!terrain.clear(p.x, p.z, 0.15)) { return false; }
+    const dx = target.x - x, dz = target.z - z;
+    const steps = Math.ceil(Math.hypot(dx, dz) / 0.35);
+    if (terrain) {
+      for (let i = 1; i < steps; i++) {
+        const p = world(x + dx * i / steps, z + dz * i / steps);
+        if (!terrain.clear(p.x, p.z, 0.15, true)) { return false; }
+      }
     }
-    return true;
+    // Stop just outside the thing being used, including a seat or the front of a hall.
+    const t = target.marker ? Math.max(0, (distance(x, z, target) - 0.2) /
+      (Math.hypot(dx, dz) || 1)) : 1;
+    return !stonework.hits(x + dx * t, z + dz * t, ground(x, z), 0.08, { x, z });
   }
+  let routeEdge = false;
   function nearby(walk, people, goal) {
     const { x, z } = local(walk.x, walk.z);
     let best = 2, action = null, destination = null, metres = Infinity;
     const friend = goal?.startsWith("person:") ? goal.slice(7) : null; // one person, by id
     function consider(o) {
-      if (!o.kind || o.motion) { return; }
+      if (!o.kind || o.motion || o.returning || (o.body?.driven && !o.path) ||
+          !inRange(o.x, o.z, 0)) { return; }
       const d = distance(x, z, o);
       if (d < best && accessible(x, z, o)) { best = d; action = o; }
     }
     function guide(o) {
       if (friend ? o.sub?.ent.id !== friend : o.kind !== goal) { return; }
+      if (!inRange(o.x, o.z, 0)) { return; }
       const d = Math.hypot(o.x - x, o.z - z);
       if (d < metres) { metres = d; destination = o; }
     }
@@ -654,61 +995,84 @@ function district({ site, shade, angle, props = [], trees = [], planters = [], h
     if (cell) { for (const o of cell.objects) { consider(o); } }
     for (const o of people) { consider(o); guide(o); }
     if (life) {
+      for (const o of life.cars) {
+        if (!o.speed && Math.abs(x - o.x) < 5 && Math.abs(z - o.z) < 5) { consider(o); }
+      }
       for (const o of life.visible) {
         if (!o.shown) { continue; }
         if (!action || best > 1.1) { consider(o); }
-        if (goal === "person" && !people.length) {
+        if (goal === "person" && !people.length && inRange(o.x, o.z, 0)) {
           const d = Math.hypot(o.x - x, o.z - z);
           if (d < metres) { metres = d; destination = o; }
         }
       }
     }
+    if (requested) {
+      const o = requested.vehicle;
+      if (Math.hypot(x - requested.x, z - requested.z) > 0.7) { requested = null; }
+      else if (!o.motion && distance(x, z, o) < 2 && accessible(x, z, o)) {
+        action = o;
+      }
+    }
     if (goal === "home") { guide(home); }
+    else if (goal === "car" && personal) { guide(personal); }
+    else if (goal === "bike" && bicycle) { guide(bicycle); }
     else { for (const o of items) { guide(o); } }
     const bearing = destination ? Math.atan2(destination.x - x, destination.z - z) + angle : 0;
-    return { action, destination, metres, bearing, edge: !terrain && !inRange(x, z, 2.6) };
+    const margin = 2.6 + (driver?.w || 0);
+    return { action, destination, metres, bearing, edge: !inRange(x, z, margin) };
   }
   // The same chassis sweeps under power, coasting after an impact or returning to a lane.
   const solid = {};
+  const tyres = [-BIKE.base / 2, 0, BIKE.base / 2];
   let crowd = [], driver = null, foot = null, things = [], departure = null;
-  function obstacle(car, x, z, yaw) {
+  const vehicle = { vehicle: true };
+  function strikes(car, x, z, yaw, y = ground(x, z)) {
+    const outline = edge();
+    return (outline && !outline.fits(car, x, z, yaw)) || stonework.car(car, x, z, yaw, y);
+  }
+  function obstacle(car, x, z, yaw, sweep = true) {
+    if (strikes(sweep ? car : { ...car, x, z, yaw }, x, z, yaw)) { return solid; }
     const c = Math.cos(yaw), s = Math.sin(yaw), c0 = Math.cos(car.yaw), s0 = Math.sin(car.yaw);
-    for (const along of terrain ? chassis : townChassis) {
+    const bike = car.kind === "bike", radius = bike ? 0.36 : terrain ? 1.05 : townRadius;
+    for (const along of bike ? tyres : terrain ? chassis : townChassis) {
       const a = x + along * c, b = z - along * s;
       const ax = car.x + along * c0, bz = car.z - along * s0;
       let hit = null;
-      if (!clear(a, b, terrain ? 1.05 : townRadius, false, o => {
+      if (!clear(a, b, radius, false, o => {
         if (o === car) { return true; }
         if (!o.material) { return false; }
         if (distance(a, b, o) >= distance(ax, bz, o)) { return true; }
         hit = o;
         return false;
-      })) { return hit || solid; }
+      }, vehicle)) { return hit || solid; }
       // A late arrival or a tight parking spot still allows pulling away.
       function meets(o, r) {
         if (o === car || Math.abs(o.x - a) > 4 || Math.abs(o.z - b) > 4) { return false; }
         const d = distance(a, b, o);
         return d < r && d < distance(ax, bz, o);
       }
-      for (const o of crowd) { if (meets(o, 1.35)) { return solid; } }
-      for (const o of things) { if (meets(o, 1.35)) { return solid; } }
+      for (const o of crowd) { if (meets(o, bike ? 0.56 : 1.35)) { return solid; } }
+      for (const o of things) { if (meets(o, bike ? 0.56 : 1.35)) { return solid; } }
       if (driver && meets(driver, 1.08)) { return solid; }
       if (foot && Math.hypot(a - foot.x, b - foot.z) <
-          Math.min(1.48, Math.hypot(ax - foot.x, bz - foot.z))) { return solid; }
+          Math.min(1.48 + foot.reach, Math.hypot(ax - foot.x, bz - foot.z))) { return solid; }
       if (life) {
-        for (const o of life.visible) {
-          if (o.shown && meets(o, o.motion?.grounded ? o.r + 0.84 : 1.18)) { return o; }
+        // A car sliding or returning to its lane may be well outside the player's view.
+        for (const o of car === driver ? life.visible : life.walkers) {
+          const r = o.motion?.grounded ? o.r : 0.34;
+          if ((o.shown || car !== driver) && meets(o, r + (bike ? 0.35 : 0.84))) { return o; }
         }
-        for (const o of life.cars) { if (meets(o, 1.08)) { return o; } }
+        for (const o of life.cars) { if (meets(o, bike ? 0.4 : 1.08)) { return o; } }
       }
     }
     return null;
   }
   function relocate(o, x, z, yaw) {
-    if (o.kind === "car") { index(o, false); }
+    if (o.kind === "car" && !o.path) { index(o, false); }
     o.x = x; o.z = z; o.yaw = yaw;
     o.y = ground(x, z);
-    if (o.kind === "car") { index(o, true); }
+    if (o.kind === "car" && !o.path) { index(o, true); }
   }
   function shove(a, b, nx, nz, reduced) {
     const response = bodies.hit(a, b, nx, nz, reduced);
@@ -720,7 +1084,6 @@ function district({ site, shade, angle, props = [], trees = [], planters = [], h
     }
     if (b.material.carries) {
       life?.displaced.add(b);
-      if (b.body) { b.body.driven = true; }
       b.speed = 0;
     }
     return true;
@@ -728,7 +1091,7 @@ function district({ site, shade, angle, props = [], trees = [], planters = [], h
   function clearFor(o, x, z, r) {
     const hits = p => p !== o && distance(x, z, p) < r;
     return clear(x, z, r) && !(driver && hits(driver)) && !crowd.some(hits) && !things.some(hits)
-      && !(foot && Math.hypot(foot.x - x, foot.z - z) < r + 0.32)
+      && !(foot && Math.hypot(foot.x - x, foot.z - z) < r + 0.32 + foot.reach)
       && !life?.cars.some(hits) && !life?.visible.some(p => p !== o && p.shown &&
         Math.hypot(x - p.x, z - p.z) < r + p.r);
   }
@@ -759,7 +1122,8 @@ function district({ site, shade, angle, props = [], trees = [], planters = [], h
       for (const side of [1, -1]) {
         const x = o.x - side * n * 0.5 * u.vz / speed;
         const z = o.z + side * n * 0.5 * u.vx / speed;
-        const free = o.material.recovery ? clearFor(o, x, z, 0.42) : !obstacle(o, x, z, o.yaw);
+        const free = o.material.recovery ? clearFor(o, x, z, 0.42)
+          : !obstacle(o, x, z, o.yaw, false);
         if (free && !life?.onRoad(x, z, o.r || 1)) {
           relocate(o, x, z, o.yaw);
           return;
@@ -772,6 +1136,7 @@ function district({ site, shade, angle, props = [], trees = [], planters = [], h
     if (!o.fall) {
       index(o, false);
       o.fall = brokenTrunk(o, site, shade);
+      terrain?.season?.tree(o, false);
       const heading = Math.atan2(u.vz, u.vx);
       let best = -1;
       // Take the clearest arc away from the impact, with room for the crown.
@@ -803,7 +1168,12 @@ function district({ site, shade, angle, props = [], trees = [], planters = [], h
     }
     if (!o.motion.age) { setAside(o); }
     if (o.material.recovery) {
-      o.path = null;
+      if (!inRange(o.x, o.z, 0.34)) {
+        const free = escape(o, (x, z) => clearFor(o, x, z, 0.34));
+        if (free) { Object.assign(o, free, { y: ground(free.x, free.z) }); }
+      }
+      o.path = o.way = null;
+      o.origin = { x: o.x, z: o.z };
       o.roaming = true;
       o.wait = 0;
       o.turn = 2;
@@ -814,8 +1184,8 @@ function district({ site, shade, angle, props = [], trees = [], planters = [], h
     if (o.path) {
       const at = {};
       o.path.beside(o.x, o.z, at);
-      o.returning = o.path.at(at.s);
-      o.s = at.s;
+      o.s = at.s + 4;
+      o.returning = o.path.at(o.s);
     }
   }
   function reset(o, original) {
@@ -823,17 +1193,18 @@ function district({ site, shade, angle, props = [], trees = [], planters = [], h
       if (o.fall) {
         if (o.crown) { index(o.crown, false); o.crown = null; }
         o.fall.restore();
+        terrain?.season?.tree(o, true);
         o.fall = null;
         index(o, true);
         terrain?.refreshTrees?.();
       }
       return;
     }
-    if (o.kind === "car") { index(o, false); }
+    if (o.kind === "car" && !o.path) { index(o, false); }
     life?.displaced.delete(o);
     Object.assign(o, original, { returning: null });
     if (o.material.recovery) { o.roaming = false; o.r = 0.34; }
-    if (o.kind === "car") {
+    if (o.kind === "car" && !o.path) {
       index(o, true);
       if (o.body) { o.body.driven = false; }
     }
@@ -843,39 +1214,53 @@ function district({ site, shade, angle, props = [], trees = [], planters = [], h
   function restoreDistant(walk, visible) {
     const here = local(walk.x, walk.z);
     bodies.restore((o, original) => {
-      if (o === driver || o === walk.support) { return false; }
+      if (o === driver || o === walk.support || o === personal) { return false; }
       const r = o.height || (o.material.carries ? 3 : 1.5);
       const hidden = p => Math.hypot(p.x - here.x, p.z - here.z) > 55 + r &&
         !visible(world(p.x, p.z), r);
       if (!hidden(o) || !hidden(original)) { return false; }
-      return o.material.carries ? !obstacle(o, original.x, original.z, original.yaw)
+      return o.material.carries ? !obstacle(o, original.x, original.z, original.yaw, false)
         : clearFor(o, original.x, original.z, 0.4);
     });
   }
   function rejoin(o, dt) {
     const p = o.returning, dx = p.x - o.x, dz = p.z - o.z;
     const gap = Math.hypot(dx, dz);
-    const heading = gap > 1.8 ? Math.atan2(-dz, dx) : p.yaw;
+    // Finish steering as the wheels reach the lane. A blocked merge waits as a whole.
+    const heading = gap > 2.4 ? Math.atan2(-dz, dx) : p.yaw;
     const diff = Math.atan2(Math.sin(heading - o.yaw), Math.cos(heading - o.yaw));
-    const turn = Math.max(-2 * dt, Math.min(2 * dt, diff));
-    const yaw = o.yaw + turn;
-    const t = gap ? Math.min(1, 2.4 * dt / gap) : 1;
+    const t = Math.min(1, dt / Math.max(0.001, gap / 2.4, Math.abs(diff) / 1.5));
+    const yaw = o.yaw + (gap > 2.4 ? Math.max(-dt, Math.min(dt, diff)) : t * diff);
     const x = o.x + t * dx, z = o.z + t * dz;
-    if (obstacle(o, x, z, yaw)) {
-      if (!gap || obstacle(o, x, z, o.yaw)) { return; }
-      relocate(o, x, z, o.yaw);
-      return;
-    }
+    if (obstacle(o, x, z, yaw)) { return; }
     relocate(o, x, z, yaw);
-    if (t === 1 && turn === diff) {
+    if (t === 1) {
       o.returning = null;
       life.displaced.delete(o);
     }
+  }
+  function freeCar(car) {
+    const { x, z, yaw } = car;
+    drivenAt = stonework.count;
+    if (!strikes(car, x, z, yaw) && !stonework.inside(x, z, ground(x, z), true)) { return; }
+    const spot = escape(car, (a, b) => !obstacle(car, a, b, yaw, false) &&
+      !stonework.inside(a, b, ground(a, b), true));
+    if (spot) { Object.assign(car, spot, { y: ground(spot.x, spot.z), speed: 0 }); }
   }
   function drive(car, walk, dt, steer, throttle, fast, people, reduced = false) {
     crowd = people;
     driver = car;
     foot = null;
+    if (drivenAt !== stonework.count || !inRange(car.x, car.z, 0)) { freeCar(car); }
+    if (car.kind === "bike") {
+      pedal(car, dt, steer, throttle, fast, reduced, obstacle, supportAt, shove, room, people);
+      Object.assign(walk, world(car.x, car.z), { yaw: car.yaw + angle + Math.PI / 2 });
+      return;
+    }
+    if (car.impact) {
+      car.impact.age += dt;
+      if (car.impact.age > 0.45 || reduced) { car.impact = null; }
+    }
     let left = Math.min(dt, 0.25);
     while (left > 1e-9) {
       const step = Math.min(left, 1 / 60);
@@ -884,10 +1269,18 @@ function district({ site, shade, angle, props = [], trees = [], planters = [], h
       const target = throttle * (throttle < 0 ? 4 : fast ? 15 : 9);
       const change = step * (throttle && car.speed * throttle >= 0 ? 5 : 12);
       car.speed += Math.max(-change, Math.min(change, target - car.speed));
-      const yaw = car.yaw - steer * Math.max(-1, Math.min(1, car.speed / 3)) * step * 1.35;
-      const nx = Math.cos(yaw), nz = -Math.sin(yaw);
-      const x = car.x + nx * car.speed * step, z = car.z + nz * car.speed * step;
-      const other = obstacle(car, x, z, yaw);
+      let yaw = car.yaw - steer * Math.max(-1, Math.min(1, car.speed / 3)) * step * 1.35;
+      let nx = Math.cos(yaw), nz = -Math.sin(yaw);
+      let x = car.x + nx * car.speed * step, z = car.z + nz * car.speed * step;
+      let other = obstacle(car, x, z, yaw);
+      // When the steering swings a corner into a post, let the tyres roll straight out.
+      if (other === solid && yaw !== car.yaw && strikes(car, x, z, yaw)) {
+        const ux = Math.cos(car.yaw), uz = -Math.sin(car.yaw);
+        const a = car.x + ux * car.speed * step, b = car.z + uz * car.speed * step;
+        if (!obstacle(car, a, b, car.yaw)) {
+          yaw = car.yaw; x = a; z = b; nx = ux; nz = uz; other = null;
+        }
+      }
       if (other) {
         const sign = Math.sign(car.speed);
         const u = motion(car.y, nx * car.speed, nz * car.speed);
@@ -897,6 +1290,20 @@ function district({ site, shade, angle, props = [], trees = [], planters = [], h
           if (departure?.car === car) { bodies.remember(car, departure); }
           car.speed = u.vx * nx + u.vz * nz;
           continue;
+        }
+        if (other === solid && strikes(car, x, z, yaw)) {
+          // Stop at first contact, including the last fraction of a long frame.
+          let lo = 0, hi = 1;
+          for (let k = 0; k < 8; k++) {
+            const f = (lo + hi) / 2;
+            if (strikes(car, car.x + f * (x - car.x), car.z + f * (z - car.z),
+                car.yaw + f * (yaw - car.yaw))) { hi = f; } else { lo = f; }
+          }
+          car.x += lo * (x - car.x); car.z += lo * (z - car.z);
+          car.yaw += lo * (yaw - car.yaw);
+        }
+        if (!reduced && Math.abs(car.speed) > 2) {
+          car.impact = { age: 0, speed: car.speed };
         }
         car.speed = 0;
         bodies.step(left);
@@ -938,11 +1345,23 @@ function district({ site, shade, angle, props = [], trees = [], planters = [], h
           if (cost < best && fits(p)) { at = p; best = cost; }
         }
       }
+      // A doorway can leave room for just the player. Put guests on nearby
+      // open ground when the connected patch has no free standing room.
+      at ??= escape(start, (x, z) => fits({ x, z }));
       at ??= start;
       const point = world(at.x, at.z);
       taken.set(body, { x, z, at, point, radius });
       return point;
     };
+  }
+  // The cached ground plane extends past the edge of paving. Check the mesh
+  // itself beneath the stance before leaving a vehicle or saving a walk.
+  function footing(x, z) {
+    const y = supportAt(x, z);
+    if (!terrain) { return y; }
+    const level = h => Number.isFinite(h) && Math.abs(y - h) <= 0.16;
+    return level(y) && level(surface(x + 0.16, z)) && level(surface(x - 0.16, z)) &&
+      level(surface(x, z + 0.16)) && level(surface(x, z - 0.16)) ? y : null;
   }
   function landing(car, people = []) {
     for (const side of [1.6, -1.6, 2.3, -2.3, 3, -3, 0]) {
@@ -950,7 +1369,7 @@ function district({ site, shade, angle, props = [], trees = [], planters = [], h
         const p = rotate(along, side, car.yaw);
         const x = car.x + p.x, z = car.z + p.z;
         const spot = world(x, z);
-        if (walkable(spot.x, spot.z) && accessible(x, z, car) &&
+        if (walkable(spot.x, spot.z) && accessible(x, z, car) && footing(x, z) != null &&
             !people.some(o => distance(x, z, o) < 0.5) &&
             !things.some(o => distance(x, z, o) < 0.5)) { return spot; }
       }
@@ -964,29 +1383,51 @@ function district({ site, shade, angle, props = [], trees = [], planters = [], h
       const more = loaded ? range : 0;
       chart = terrain ? terrain.ground && { loaded, count: items.length, items, home, ...terrain.ground }
         : { loaded, count: items.length, items, home, plazaR, parkX, parkZ, quayZ, fountain, trees, hedges, blocks,
-          bounds: [-parkX - more, quayZ - 1.6, parkX + more, parkZ + more] };
+          bounds: townBounds(more) };
     }
     return chart;
   }
-  return { local, world, angle, items, plan, course, sight, leafy, town, add, nearby, walkable, crossing, onRoad, open, reach, floor, drive, landing, footholds,
+  return { local, world, angle, stonework, items, plan, course, sight, leafy, town, add, nearby,
+    walkable, crossing, onRoad, open, reach, floor, drive, landing, footholds,
     grow, bodies, stepWalk, carry, beside, updateLife, hideLife, furnish, dispose, ground,
-    navigation, prepare, restoreDistant, goals,
+    navigation, prepare, restoreDistant, goals, room, footing, bringVehicle,
+    get personal() { return personal; },
+    get bicycle() { return bicycle; },
+    returnInside(walk) {
+      const p = local(walk.x, walk.z);
+      if (!inRange(p.x, p.z, 0.32)) { release(walk, []); }
+    },
+    bikeAt,
+    claim(car) {
+      bodies.forget(car);
+      life.release(car);
+      if (car.body) { car.body.driven = false; }
+      items.push(car);
+      index(car, true);
+      life.displaced.add(car);
+    },
+    bikeFrame(o) { return bikeFrame(o, matrix).premultiply(site.matrixWorld); },
     get ready() { return loaded; },
     get life() { return life; },
     // `who` drives from now on, instead of anybody who did (real-cars.js `driven`)
     board(car, who = true) {
-      const { x, z, y, yaw } = car;
-      car.material ??= VEHICLE;
-      departure = { car, x, z, y, yaw, speed: 0 };
-      life?.displaced.delete(car);
-      car.speed = 0;
+      requested = null;
       index(car, false);
+      freeCar(car);
+      life?.displaced.delete(car);
+      if (car.kind === "bike") { car.riding = true; return; }
+      car.material ??= VEHICLE;
+      departure = { car, x: car.x, z: car.z, y: car.y, yaw: car.yaw, speed: 0 };
+      car.speed = 0;
       if (car.body) { car.body.driven = who; }
     },
     park(car) {
+      car.impact = null;
       driver = driven = departure = null;
       car.speed = 0;
       index(car, true);
+      if (car.kind === "bike") { car.riding = false; }
+      if (life?.onRoad(car.x, car.z, car.w + 0.4)) { life.displaced.add(car); }
       if (car.body) { car.body.driven = false; }
     },
   };

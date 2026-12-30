@@ -287,17 +287,20 @@ export function company(members, { x, z, toward, taken = [], clear = () => true,
 
    Out for a walk (real.js beginWalk): street.visit(user) says whom they come to, a body that moves on its
    own (drift: its way in m/s, wide: how far it keeps the others off, eye: the camera, which they walk
-   round). street.invite(body, {after, at}): it joins from where it is (or from `at`, nobody looking)
-   `after` seconds from now, comes to its place in the company and stays there, turned to the user; until
+   round). street.invite(body, at): it joins from where it is (or from `at`, nobody looking),
+   comes to its place in the company and stays there, turned to the user; until
    it has arrived it follows the user's present place. One left far behind stops where it is, and so does
    one the user speaks to (street.halt(body)). A body's `guest`: "coming" or "here".
-   street.homeward(body, at, after): it goes home from where it is (or from `at`) `after` seconds from now;
+   street.homeward(body, at): it goes home from where it is (or from `at`);
    the walk is over with street.rebase(dx, dz, walking), which gives every home its new place. */
 const ROOM = 0.64;       // m: a way keeps this far from the middle of whoever stands
 const PASS = 0.6;        // m: two who walk keep this far apart
 const CLOSE = 0.52;      // m: nearer than this to one who stands, nobody goes on
 // one shut in by people who stand squeezes through: after so long (s), [a way's room, how near it goes on]
 const SQUEEZE = [[4, 0.47, 0.455], [1.2, 0.54, 0.5]];
+// Leave time for turning and for the last steps to slow to a standstill.
+const TRIP = { accel: 5.5, brake: 5, spin: 3.4 };
+const tripSpeed = metres => Math.min(5.4, Math.max(1.9, 0.5 + metres / 1.7));
 const REACH_S = 1.8;     // s: how far ahead each looks
 const LEAVING = 3;       // m: this near, one who is about to leave is still in the way
 const LEFT_BEHIND = 25;  // m from the user: one still on its way comes no farther
@@ -369,7 +372,8 @@ export function createStreet({ fixed = [], clear = null } = {}) {
   const room = (x, z, r) => (walls ? walls.open(x, z, r) : !clear || clear(x, z, r));
   function add(body) {
     const b = { home: { x: 0, z: 0 }, homed: false, present: true, yaw: 0, look: () => 0, gait: gaitOf([evenStride(1.1, 1.2)]), reach: 0, ...body, walk: createWalker(), out: false, place: null, rest: 0, hold: 0, shut: 0, tight: null, aside: null,
-      wide: 0, drift: null, guest: null, after: 0, seat: null, far: 0, lost: 0, seen: null, cars: null, jam: 0 };
+      wide: 0, drift: null, guest: null, trip: null, seat: null, far: 0, lost: 0,
+      seen: null, cars: null, jam: 0 };
     bodies.push(b); byId.set(b.id, b);
     return b;
   }
@@ -395,20 +399,33 @@ export function createStreet({ fixed = [], clear = null } = {}) {
     o.seen ??= []; return (o.seen[k] ??= o.walk.ahead(Math.max(o.walk.v, 0.5) * t));
   }
   // → {pace: 0..1 of its speed, round: somebody who stands is in the way}
-  function heed(me, i) {
-    const w = me.walk; const out = { pace: 1, round: false, by: null };
+  function heed(me, i, dt) {
+    const w = me.walk; const out = { pace: 1, round: false, by: null, most: Infinity };
     if (!walks(me) && !w.held) { return out; }
-    const v = Math.max(w.v, 0.7); const stop = (w.v * w.v) / 4.2 + 0.25; // m: where it could stand still, a step to spare
+    const v = Math.max(w.v, 0.7);
+    const stop = w.v * w.v / (me.trip ? 2 * TRIP.brake : 4.2) + 0.25;
     const mine = []; for (let t = 0; t <= REACH_S; t += 0.12) { mine.push(w.ahead(v * t)); }
     const end = bound(me);
+    const step = Math.max(1, w.v + TRIP.accel * dt) * dt + 0.005;
+    const space = me.tight ? me.tight[2] : CLOSE;
     bodies.forEach((o, j) => {
       if (o === me || !there(o)) { return; }
       const p = spot(o); const now = dist(p, w);
-      if (now > 5 + o.reach + (o.drift ? Math.hypot(o.drift.x, o.drift.z) * REACH_S : 0)) { return; }
+      const closing = o.drift ? Math.hypot(o.drift.x, o.drift.z) * REACH_S : o.walk.v;
+      if (now > Math.max(5, v + closing) + o.reach) { return; }
       const moving = walks(o) || Boolean(o.drift);
+      // They step in turn. Even if the other stops or changes course this frame,
+      // leave room for their body before taking a full running stride.
+      if (me.trip && now < step + space && dist(w.on(step), p) < Math.min(now, space)) {
+        out.most = Math.min(out.most, Math.max(0, now - space));
+        out.by = o.id; out.round = true; out.pace = 0;
+        return;
+      }
       // never asked for more room than it has now, or than there is at its own place (if the other stays there)
       const here = !o.out || (dist(bound(o), p) < 0.05 && !(o.guest === "coming" && o.seat));
-      const room = Math.min(moving ? PASS + (w.held ? 0.1 : 0) : living(o) ? Math.max(o.wide, me.tight ? me.tight[2] : CLOSE) : o.reach + 0.15, now - 0.02, here ? dist(p, end) - 0.02 : Infinity);
+      const margin = moving ? PASS + (w.held ? 0.1 : 0) :
+        living(o) ? Math.max(o.wide, space) : o.reach + 0.15;
+      const room = Math.min(margin, now - 0.02, here ? dist(p, end) - 0.02 : Infinity);
       for (let k = 1; k < mine.length; k++) {
         const t = k * 0.12; const q = moving ? ahead(o, k) : p;
         if (dist(q, mine[k]) >= room) { continue; }
@@ -429,7 +446,8 @@ export function createStreet({ fixed = [], clear = null } = {}) {
   function minding(b, dt) {
     const w = b.walk; b.cars = null;
     if (!road || !w.moving) { b.jam = 0; return Infinity; }
-    const { metres, why, around, aside: beside } = road.crossing(b, w.on, { speed: b.gait.natural * 1.06, v: w.v });
+    const speed = b.trip?.speed ?? b.gait.natural * 1.06;
+    const { metres, why, around, aside: beside } = road.crossing(b, w.on, { speed, v: w.v });
     b.cars = around;
     if (why === "car" && metres < 1.5) {
       b.jam += dt;
@@ -476,13 +494,26 @@ export function createStreet({ fixed = [], clear = null } = {}) {
     for (const b of bodies) {
       if (!living(b) || !there(b)) { continue; }
       b.aside = null;
-      if (b.place) { setOut(b); b.after = 0; go(b, b.place); } else if (b.out) { sendHome(b); }
+      b.trip = null;
+      if (b.place) { setOut(b); go(b, b.place); } else if (b.out) { sendHome(b); }
     }
   }
   /* the company of somebody out for a walk */
+  function startTrip(b, at) {
+    if (at) {
+      b.walk.put(at.x, at.z); b.walk.yaw = at.yaw; b.walk.spin = 0; b.out = true;
+    } else { setOut(b); }
+    b.walk.goal().yaw = b.walk.yaw;
+    Object.assign(b, {
+      trip: { ...TRIP }, yaw: b.walk.yaw, place: null, aside: null, tight: null,
+      shut: 0, rest: 0, lost: 0, hold: 0, jam: 0,
+    });
+  }
   function stay(b) { // where it can stop without a jolt
-    const at = b.walk.v > 0.05 ? b.walk.ahead((b.walk.v * b.walk.v) / 1.9 + 0.05) : b.walk;
-    b.guest = "here"; b.seat = null; b.aside = null; b.after = 0; b.place = { x: at.x, z: at.z, yaw: bearing(at, host.home) };
+    const w = b.walk;
+    const at = w.v > 0.05 ? w.ahead(w.v * w.v / (2 * TRIP.brake) + 0.05) : w;
+    b.guest = "here"; b.seat = null; b.aside = null;
+    b.place = { x: at.x, z: at.z, yaw: bearing(at, host.home) };
     go(b, b.place);
   }
   function aim(who) { // places for these; the others keep theirs
@@ -505,7 +536,6 @@ export function createStreet({ fixed = [], clear = null } = {}) {
       coming.length = 0;
     }
     since += dt;
-    for (const b of coming) { b.after -= dt; }
     if (dist(at, aimed) > MOVED_ON && since > FOLLOW_S) {
       since = 0; aimed = { x: at.x, z: at.z };
       // one spoken to on the road does not stay there
@@ -516,7 +546,7 @@ export function createStreet({ fixed = [], clear = null } = {}) {
     for (const b of coming) {
       const far = dist(b.walk, at);
       if (far > LEFT_BEHIND && far > b.far + 4 && offRoad(b.walk.x, b.walk.z)) { stay(b); continue; }
-      if (b.after > 0 || b.aside) { continue; }
+      if (b.aside) { continue; }
       if (b.aim && laid < SET_OFF) { laid += 1; b.aim = false; b.place = b.seat; go(b, b.place); }
       else if (b.seat && b.place === b.seat && !b.walk.moving && dist(b.walk, b.place) < 0.02) { b.guest = "here"; }
     }
@@ -526,9 +556,7 @@ export function createStreet({ fixed = [], clear = null } = {}) {
   }
   function stepOne(b, i, dt, reduced) {
     const w = b.walk; const { home } = b; const off = dist(home, w);
-    if (b.after > 0 && !b.guest) { // about to go home
-      b.after -= dt; if (b.after <= 0 && off <= 0.15) { w.goal().yaw = b.look(); }
-    } else if (b.aside && !reduced) { // out of the other's way: then on again
+    if (b.aside && !reduced) { // out of the other's way: then on again
       b.aside.left -= w.moving ? dt * 0.3 : dt;
       if (b.aside.left <= 0) { b.aside = null; if (b.place) { go(b, b.place); } else { sendHome(b); } }
     } else if (w.lost && !reduced) { // no way there from here: another try after a while
@@ -536,16 +564,28 @@ export function createStreet({ fixed = [], clear = null } = {}) {
     } else if (!b.place && !reduced) { // on its way home, which may move with the time
       if (w.moving ? dist(home, w.goal()) > 0.15 : off > 0.15) { sendHome(b); } else if (!w.moving && off > 0) { const k = Math.min(1, dt * 3 + (off < 0.004 ? 1 : 0)); w.put(w.x + (home.x - w.x) * k, w.z + (home.z - w.z) * k); } else if (!w.moving) { w.goal().yaw = b.look(); }
     } else if ((b.type === "user" || !b.place) && off > 1e-4) { w.put(home.x, home.z); }
-    const h = heed(b, i); b.by = h.by;
+    if (b.trip && w.moving) {
+      // Visitors gather at a stop. They don't race after a moving player.
+      b.trip.speed = host?.drift ? b.gait.natural * 1.1 : tripSpeed(w.way()?.length ?? off);
+    }
+    const h = heed(b, i, dt); b.by = h.by;
     b.rest -= dt; b.hold -= dt;
     if (h.pace <= 0) { b.hold = 0.3; } else if (b.hold > 0) { h.pace = 0; } // stopped for somebody: not off again at once
     if (h.round && w.v < 0.05) { b.shut += dt; b.tight = SQUEEZE.find(([after]) => b.shut > after) || b.tight; } else if (w.v > 0.3) { b.shut = Math.max(0, b.shut - dt); if (!b.shut) { b.tight = null; } }
     if (h.round && b.rest <= 0) { w.again(); b.rest = 0.6; }
-    const most = reduced ? Infinity : minding(b, dt); // it slows down so as to stand there
-    const pace = Math.sqrt(3 * Math.max(0, most - 0.05)) / (b.gait.natural * 1.22);
-    w.step(dt, { gait: b.gait, yieldTo: Math.min(h.pace, pace < 0.05 ? 0 : pace), most, reduced });
+    const most = reduced ? Infinity : Math.min(h.most, minding(b, dt));
+    const brake = b.trip ? TRIP.brake : 1.5;
+    const pace = Math.sqrt(2 * brake * Math.max(0, most - 0.05)) /
+      (b.trip?.speed ?? b.gait.natural * 1.22);
+    w.step(dt, {
+      gait: b.gait, motion: b.trip ?? undefined, most, reduced,
+      yieldTo: Math.min(h.pace, pace < 0.05 ? 0 : pace),
+    });
     b.yaw = w.yaw; b.seen = null;
-    if (!b.place && b.after <= 0 && !w.lost && !w.moving && w.off() < 0.03 && w.legs.weight < 0.01 && dist(home, w) < 0.005) { b.out = false; w.legs.rest(); }
+    if (!b.place && !w.lost && !w.moving && w.off() < 0.03 &&
+        w.legs.weight < 0.01 && dist(home, w) < 0.005) {
+      b.out = false; b.trip = null; w.legs.rest();
+    }
   }
   // two of a group in each other's way: the places are given out again from where everybody stands now
   function untangle() {
@@ -565,11 +605,11 @@ export function createStreet({ fixed = [], clear = null } = {}) {
       key = ""; members = []; host = user; aimed = { x: user.home.x, z: user.home.z }; since = 0;
       for (const b of bodies) { b.place = b.aside = b.guest = null; if (b === user) { b.out = false; } }
     },
-    invite(b, { after = 0, at = null } = {}) {
-      if (at) { b.walk.put(at.x, at.z); b.walk.yaw = at.yaw; b.walk.spin = 0; b.out = true; } else { setOut(b); }
+    invite(b, at = null) {
+      startTrip(b, at);
       const { x, z } = b.walk.moving ? b.walk.goal() : b.walk;
-      Object.assign(b, { guest: "coming", after, seat: undefined, aim: false, aside: null, tight: null, shut: 0, rest: 0, lost: 0, far: dist(b.walk, host.home), place: { x, z, yaw: b.walk.yaw } });
-      b.walk.goal().yaw = b.walk.yaw; b.yaw = b.walk.yaw;
+      b.guest = "coming"; b.seat = undefined; b.aim = false;
+      b.far = dist(b.walk, host.home); b.place = { x, z, yaw: b.walk.yaw };
     },
     halt(b) { if (host && b.guest === "coming") { stay(b); } },
     // Reopen at the new homes without any routes or meeting places left over from the previous square
@@ -579,14 +619,12 @@ export function createStreet({ fixed = [], clear = null } = {}) {
       for (const b of bodies) {
         if (b.homed) { b.home.x += dx; b.home.z += dz; }
         b.place = b.aside = b.guest = b.seat = b.drift = null; b.wide = 0;
-        if (b.out && !walking.includes(b)) { b.walk.put(b.home.x, b.home.z); b.out = false; b.after = 0; }
+        if (b.out && !walking.includes(b)) {
+          b.walk.put(b.home.x, b.home.z); b.out = false; b.trip = null;
+        }
       }
     },
-    homeward(b, at = null, after = 0) {
-      if (at) { b.walk.put(at.x, at.z); b.walk.yaw = at.yaw; b.walk.spin = 0; b.out = true; } else { setOut(b); }
-      Object.assign(b, { place: null, after, tight: null, shut: 0, rest: 0, lost: 0 }); b.yaw = b.walk.yaw;
-      b.walk.goal().yaw = b.walk.yaw;
-    },
+    homeward: startTrip,
     get members() { return members; },
     step(dt, reduced = false) {
       walls?.refill();

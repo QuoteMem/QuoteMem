@@ -211,6 +211,7 @@ if TYPE_CHECKING:
     from quotemem.core.forgotten_values import ForgottenValues
     from quotemem.ingestion.boundary import AddRequestV1
     from quotemem.service.forget import ChatWatch
+    from quotemem.store.finished import SampleData
     from quotemem.store.forget_run import ForgetOwner
     from quotemem.store.writer import Writer
 
@@ -531,8 +532,9 @@ class AgentStore:
 
     def __init__(
         self, *, clock_ms: Callable[[], int] = now_ms,
-        sleep: Callable[[float], None] = time.sleep,
+        sleep: Callable[[float], None] = time.sleep, demo: bool = False,
     ) -> None:
+        self._demo = demo
         self._clock_ms = clock_ms
         self._sleep = sleep
         self.capped: Callable[[], bool] = lambda: False
@@ -804,6 +806,24 @@ class AgentStore:
         return self._admitted(read)
 
     # Listing ---------------------------------------------------------------------
+    def load_sample(
+        self, data: SampleData, *, selected: frozenset[str] | None = None,
+    ) -> bool:
+        """Publish an edition behind the store's normal lifetime and privacy fences."""
+        from quotemem.api.finished import load_records
+        from quotemem.store.finished import SAMPLE_USER
+
+        if not self._demo:
+            raise QuoteMemError("scope_denied", "Sample data requires the demo service")
+
+        def load(captured: _Captured) -> bool:
+            return load_records(
+                captured.ready.writer, captured.publisher, captured.auth, self._clock_ms,
+                self._scope(captured, SAMPLE_USER), SAMPLE_USER, data,
+                selected=selected)
+
+        return self._admitted(load, SAMPLE_USER)
+
     def list_memories(self, request: MemoryListRequestV1) -> bytes:
         """One page of a user's memories as ``/memory/list`` answers it (``api.memory_list``).
 

@@ -1,6 +1,7 @@
 /* QuoteMem console. Brand tokens, light and dark, an 8 px grid. */
 
 :root {
+  --qm-mark: url("logo.svg");
   --qm-ink: #1f4e5f;
   --qm-ink-deep: #163a47;
   --qm-paper: #f4f1e8;
@@ -62,6 +63,7 @@
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
+    --qm-mark: url("logo-dark.svg");
     --qm-ink: #7fb6c4;
     --qm-ink-deep: #0f2a33;
     --qm-paper: #12191c;
@@ -105,6 +107,7 @@
 }
 
 :root[data-theme="dark"] {
+  --qm-mark: url("logo-dark.svg");
   --qm-ink: #7fb6c4;
   --qm-ink-deep: #0f2a33;
   --qm-paper: #12191c;
@@ -199,8 +202,8 @@ button, input, select, textarea { font: inherit; color: inherit; }
   background: var(--qm-rail); color: var(--qm-rail-text);
   box-shadow: inset -1px 0 0 var(--qm-rail-edge);
 }
-.brand { display: flex; align-items: center; gap: 12px; padding: 0 8px; }
-.brand-mark { width: 36px; height: 36px; border-radius: 10px; flex: none; box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.08); }
+.brand { display: flex; align-items: center; gap: 6px; padding: 0 8px; }
+.brand-mark { flex: none; }
 .brand-text { display: flex; flex-direction: column; line-height: 1.2; min-width: 0; }
 .brand-name { font-size: 17px; font-weight: 650; letter-spacing: -0.01em; }
 .brand-sub { font-size: 12px; color: var(--qm-rail-muted); }
@@ -243,7 +246,8 @@ button, input, select, textarea { font: inherit; color: inherit; }
   backdrop-filter: saturate(1.2) blur(10px);
   -webkit-backdrop-filter: saturate(1.2) blur(10px);
 }
-.topbar-mark { display: none; width: 28px; height: 28px; border-radius: 8px; }
+.topbar-mark, .screen-mark { background: var(--qm-mark) center / contain no-repeat; }
+.topbar-mark { display: none; width: 28px; height: 28px; }
 .topbar-titles { flex: 1; min-width: 0; }
 .topbar h1 { font-size: 24px; line-height: 1.25; font-weight: 650; letter-spacing: -0.015em; }
 .page-sub { color: var(--qm-muted); font-size: 13px; margin-top: 2px; }
@@ -1016,6 +1020,31 @@ body[data-section="memories"] .topbar .mem-views {
 .empty-line { color: var(--qm-muted); max-width: 420px; font-size: 14px; }
 .empty .btn { margin-top: 8px; }
 .empty-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 0 8px; }
+.sample-invitation {
+  display: flex; align-items: center; gap: 18px; justify-content: space-between;
+  margin-bottom: 16px;
+  border: 1px solid var(--qm-line); border-radius: var(--r-lg);
+  padding: 18px 22px; background: var(--qm-ink-soft);
+}
+.sample-invitation h2 { font-size: 17px; line-height: 1.4; }
+.sample-invitation p { color: var(--qm-muted); font-size: 14px; margin: 4px 0 0; }
+.sample-link { flex: none; }
+.sample-header {
+  display: flex; align-items: center; gap: 4px 14px; flex-wrap: wrap; justify-content: end;
+}
+.sample-header .sample-remove { color: var(--qm-danger); min-height: 36px; }
+.sample-link, .sample-entry { text-align: center; white-space: normal; }
+.sample-entry { min-height: 36px; }
+@media (min-width: 681px) {
+  .view:not(.sys-other):has(.empty .sample-link) .sample-header .sample-entry { display: none; }
+}
+@media (max-width: 680px) {
+  .sample-invitation { align-items: start; flex-direction: column; padding: 16px; gap: 12px; }
+  .sample-invitation > div { padding-inline-end: 40px; }
+  .sample-invitation .sample-link { width: 100%; }
+  .mem-head:has(.sample-entry) { flex-wrap: wrap; gap: 8px; justify-content: space-between; }
+  .view:has(.sample-entry) .empty .sample-link { display: none; }
+}
 .empty-sm { padding: 24px 16px; }
 .empty-sm .empty-art { width: 48px; height: 48px; border-radius: 14px; }
 
@@ -1463,7 +1492,7 @@ th.num { text-align: right; }
 /* Full-page screens ----------------------------------------------------------- */
 .screen { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px; }
 .screen-card { width: min(480px, 100%); text-align: center; display: flex; flex-direction: column; align-items: center; gap: 16px; }
-.screen-mark { width: 64px; height: 64px; border-radius: 18px; box-shadow: var(--qm-shadow); }
+.screen-mark { width: 56px; height: 56px; }
 .screen-title { font-size: 22px; font-weight: 650; letter-spacing: -0.01em; }
 .screen-line { color: var(--qm-muted); }
 .screen-cmd { display: inline-flex; align-items: center; gap: 8px; padding: 8px 8px 8px 16px; border-radius: var(--r); background: var(--qm-card); border: 1px solid var(--qm-line); font-family: var(--font-mono); font-size: 14px; box-shadow: var(--qm-shadow-sm); }

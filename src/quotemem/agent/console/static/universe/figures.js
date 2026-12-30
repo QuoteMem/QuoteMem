@@ -14,7 +14,8 @@
 
    createFigures({ data, user, look, drawn }) → figures, kept on the shared state (main.js), with user and
    look as given; drawn() is called once new people have been drawn:
-   - of(id, free)   the figure to draw, for a look that is drawing a person (free: its own choice);
+   - preference(id) the person's saved pick and which figures fit a free choice;
+   - of(id, free, pref) the figure to draw, given a free choice and optionally that preference;
    - words(id)      true for a woman, false for a man, undefined where the user never said;
    - figures(id)    { count, index, auto }: how many the look has, the one drawn and the one without
                     the viewer's choice; null where this look draws no figure of that subject;
@@ -24,13 +25,14 @@
    The words are read from the listing each time the page loads and kept nowhere, so a forgotten word
    decides nothing. No DOM here. */
 
+import { ADULTS, AVATARS } from "./figure-cast.js";
 import { wordsOf } from "./figure-words.js";
 import { chosen, lastChosen, PET_COUNTS, PET_FIRST } from "./figure-choice.js";
 import { fnv1a, petKind } from "./sound-voices.js";
 
 /* Whom each figure of a look reads as: true a woman, false a man, null either (a ponytail seen from the
    front, a mop of hair), which the words never pick.
-   - real   real.js AVATARS, in its order;
+   - real   figure-cast.js AVATARS, in its order;
    - isles  the hair or hat (isles-figures.js character): short, long, a bun, a ponytail, a knitted cap,
             a sun hat, then long hair and a dress under each of the two hats and under none;
    - pixel  the hair or hat (pixel.js drawHuman): short, long, a quiff, spikes, a cap, a knitted cap, a
@@ -38,17 +40,17 @@ import { fnv1a, petKind } from "./sound-voices.js";
    The free choice never takes the last ones of isles and pixel: they came later, so that the women
    there are not all one or two figures. */
 export const FIGURES = Object.freeze({
-  real: [true, true, true, false, false, false],
+  real: AVATARS.map(a => a.female),
   isles: [false, true, true, null, false, false, true, true, true],
   pixel: [false, true, false, false, false, false, null, false, true, true, true],
 });
 
 // Cells in real-figure-previews.webp, in the order used by each look.
-const PEOPLE = { real: 0, isles: 11, pixel: 44 };
+const PEOPLE = { real: 0, isles: 22, pixel: 55 };
 const ANIMALS = {
-  real: { dog: 6, cat: 8, bird: 9, neutral: 10 },
-  isles: { dog: 20, cat: 25, bird: 30, rabbit: 35, neutral: 40 },
-  pixel: { dog: 55, cat: 58, bird: 61, rabbit: 64, neutral: 67 },
+  real: { dog: 79, cat: 81, bird: 82, neutral: 83 },
+  isles: { dog: 31, cat: 36, bird: 41, rabbit: 46, neutral: 51 },
+  pixel: { dog: 66, cat: 69, bird: 72, rabbit: 75, neutral: 78 },
 };
 
 export function preview(look, species, index) {
@@ -58,8 +60,9 @@ export function preview(look, species, index) {
   const cell = (pet ? animals[kind] : PEOPLE[look]) + index;
   const name = !pet ? look : look === "real" || kind === "neutral" ? kind
     : look === "isles" && species === "bird" ? "plumage" : look + "Coat";
-  return { position: (cell % 11) * 10 + "% " + Math.floor(cell / 11) * 100 / 6 + "%",
-    key: "card.figure." + name + index };
+  return { position: (cell % 11) * 10 + "% " + Math.floor(cell / 11) * 100 / 7 + "%",
+    key: "card.figure." + (name === "real" && AVATARS[index]?.child
+      ? AVATARS[index].name : name + index) };
 }
 
 export function createFigures({ data, user, look = () => "", drawn = () => {} }) {
@@ -67,11 +70,12 @@ export function createFigures({ data, user, look = () => "", drawn = () => {} })
     .map((e) => [e.id, petKind(e)]));
   const free = new Map(); // subject → the look's free choice
   let telling = false;
-  let said = null;
+  const children = new Set();
+  let evidence = null;
 
   const words = (id) => {
-    said = said || wordsOf(data);
-    return said.get(id);
+    evidence = evidence || wordsOf(data, children);
+    return evidence.get(id);
   };
   /* A woman or a man, as last chosen or else as said; undefined: neither. */
   function known(id) {
@@ -81,29 +85,53 @@ export function createFigures({ data, user, look = () => "", drawn = () => {} })
   }
   function fitting(id, own, she) {
     const all = FIGURES[look()];
+    if (look() === "real") {
+      if (children.has(id)) {
+        return AVATARS.findIndex(a => a.child && (she === undefined || she === a.female));
+      }
+      // The street, free picks and the player's card use only adults.
+      own %= ADULTS.length;
+    }
     if (she === undefined || all[own] === she) { return own; }
-    const fit = all.map((f, n) => n).filter((n) => all[n] === she);
+    const fit = all.map((f, n) => n).filter(n =>
+      all[n] === she && (look() !== "real" || !AVATARS[n].child));
     return fit[fnv1a(`figure|${id}`) % fit.length];
   }
-  function figures(id) {
+  function countOf(id) {
+    return id === "user" && look() === "real" ? ADULTS.length : FIGURES[look()]?.length;
+  }
+  function preference(id) {
+    const own = chosen(user, id, look());
+    const pick = own !== null && own < countOf(id) ? own : null;
+    if (id === "user") { return { pick }; }
+    // A saved pick leaves the free choice for Automatic, which clears every other look.
+    const said = words(id);
+    const female = pick === null ? known(id) : said;
+    return { pick, female, child: look() === "real" && children.has(id) };
+  }
+  function figures(id, pref) {
     const all = FIGURES[look()];
     if (!all || !free.has(id)) { return null; }
-    const own = chosen(user, id, look());
     const base = free.get(id);
     if (pets.has(id)) {
       const species = pets.get(id);
       const single = !species || (look() === "real" && species !== "dog");
       const count = single ? 1 : PET_COUNTS[look()];
       const auto = single ? 0 : base;
-      const pick = own - PET_FIRST;
+      const pick = chosen(user, id, look()) - PET_FIRST;
       return { count, species, index: pick >= 0 && pick < count ? pick : auto, auto };
     }
-    const picked = own !== null && own < all.length ? own : null;
+    const { pick, female, child } = pref ?? preference(id);
     // Each look has its own default for You, independent of words and other looks.
-    if (id === "user") { return { count: all.length, index: picked ?? base, auto: base }; }
+    if (id === "user") {
+      const count = countOf(id);
+      const auto = base % count;
+      return { count, index: pick ?? auto, auto };
+    }
     return {
       count: all.length,
-      index: picked ?? fitting(id, base, known(id)),
+      ...(child ? { child } : {}),
+      index: pick ?? fitting(id, base, female),
       auto: fitting(id, base, words(id)),
     };
   }
@@ -111,11 +139,12 @@ export function createFigures({ data, user, look = () => "", drawn = () => {} })
     user,
     look,
     words,
+    preference,
     figures,
-    of(id, own) {
+    of(id, own, pref) {
       if (!free.has(id) && !telling) { telling = true; queueMicrotask(() => { telling = false; drawn(); }); }
       free.set(id, own);
-      const now = figures(id);
+      const now = figures(id, pref);
       if (pets.has(id)) { return { species: pets.get(id), index: now?.index ?? own }; }
       return now ? now.index : own;
     },

@@ -70,7 +70,7 @@ const HOOK_ALIASES = { claude: 'claude-code', 'gemini-cli': 'gemini', windsurf: 
 const SERVICE_COMMANDS = [
   'serve', 'check', 'report', 'memories', 'import', 'export', 'rebuild', 'format',
   'delete-user', 'repair', 'bench', 'cloud', 'forget', 'compact', 'phone', 'place',
-  'settings', 'remove-kept',
+  'settings', 'remove-kept', 'sample',
 ];
 /** Where `quotemem serve` listens unless told otherwise (the service's DEFAULT_PORT). */
 const SERVICE_PORT = String(DEFAULT_PORT);
@@ -90,6 +90,8 @@ starts by itself whenever an agent needs it, and keeps running for all of them.
   quotemem setup                      give the memory service its models, keys,
                                       thinking and review, once
   quotemem setup --ui                 the same in a window (the desktop app's setup page)
+  quotemem sample                     open demo mode in a separate folder, no key needed
+  quotemem sample clear               clear demo data and its local model
   quotemem open                       see and manage your memories: the memory
                                       console, in a window (starts the service
                                       first when it is not running)
@@ -134,6 +136,7 @@ service commands (run as \`uvx quotemem <command> ...\` with the settings of
                                       (claude-code, codex, cursor): a preview of the
                                       last 30 days first; nothing is sent until you
                                       confirm. \`quotemem import status\` shows imports
+  quotemem import sample              another name for \`quotemem sample\`
   quotemem import FILE                bring in a chat file (JSON, JSON Lines, CSV or ZIP)
   quotemem forget ...                 forget selected memories or a conversation
   quotemem place list | build | install | remove
@@ -404,12 +407,13 @@ async function pluginUser() {
 }
 
 async function cmdService(command, argv) {
+  if (command === 'import' && argv[0] === 'sample') return cmdService('sample', argv.slice(1));
   // Only serve starts a service. Other commands use this package's Python release.
   // clientEnvironment supplies the URL and token for calls to the service.
   // A preview of `quotemem import <tool>` reads for the plugins' user too.
   const { serviceEnvProblem } = await import(pathToFileURL(integration('core', 'autostart.mjs')).href);
   // A report must come out whatever is wrong here.
-  const unread = command === 'report' ? null : serviceEnvProblem(process.env);
+  const unread = ['report', 'sample'].includes(command) ? null : serviceEnvProblem(process.env);
   if (unread) {
     process.stderr.write(`quotemem ${command}: ${unread}\n`);
     return 1;

@@ -107,14 +107,18 @@ def _statement(report: Mapping[str, Any]) -> dict[str, Any]:
     return _object(_object(report.get("receipt")).get("statement"))
 
 
-def _mentioning(report: Mapping[str, Any]) -> list[str]:
+def _mentioning(report: Mapping[str, Any], *, local_only: bool) -> list[str]:
     """The memories a report says still mention it: what is left, and what was kept because it
     was read as something else. A count or a past loss is not one, and what is left beside a
     question is what no line of it takes."""
     account = _object(report.get("account"))
     if account:
+        left = _items(account.get("left"))
+        if local_only:
+            # Local candidates have no verdict. Keep the unchecked count without quoting them.
+            left = [row for row in left if row.get("kind") != _UNCHECKED]
         return list(dict.fromkeys((
-            *_heads(_items(account.get("left"))), *_heads(_items(account.get("kept"))))))
+            *_heads(left), *_heads(_items(account.get("kept"))))))
     if report.get("status") in _SUCCESS_STATUSES:
         return []
     rows = _items(report.get("remains")) or _items(_statement(report).get("remains"))
@@ -283,12 +287,11 @@ def _listed(store: AgentStore, user: str, wanted: Sequence[str]) -> dict[str, st
     return shown if store.view_mark(user) == mark else {}
 
 
-def _asked(report: Mapping[str, Any], request: bytes | None) -> set[object]:
+def _asked(report: Mapping[str, Any], request: Mapping[str, Any]) -> set[object]:
     """The memories the request itself named: the targets its outcomes list, or the one a forget
     by id was confirmed for."""
-    named = _object(json.loads(request)).get("memory_id") if request else None
     outcomes = _items(report.get("outcomes")) or _items(_statement(report).get("outcomes"))
-    return {named, *(row.get("memory_id") for row in outcomes)}
+    return {request.get("memory_id"), *(row.get("memory_id") for row in outcomes)}
 
 
 def with_mentions(store: AgentStore, user: str, body: bytes, request: bytes | None = None,
@@ -302,7 +305,9 @@ def with_mentions(store: AgentStore, user: str, body: bytes, request: bytes | No
         request: The body of the confirmation this answers.
     """
     answer = _object(json.loads(body))
-    selections = [(row, _mentioning(row)) for row in _reports(answer)]
+    confirmation = _object(json.loads(request)) if request else {}
+    local = confirmation.get("local_only") is True
+    selections = [(row, _mentioning(row, local_only=local)) for row in _reports(answer)]
     shown = _listed(store, user, list(dict.fromkeys(
         mid for row, ids in selections for mid in (*ids, *_reworded(row)))))
     told = False
@@ -311,7 +316,7 @@ def with_mentions(store: AgentStore, user: str, body: bytes, request: bytes | No
         if account and (message := account_message(account, shown)):
             account["message"] = message + _elsewhere(report)
             told = True
-        asked = _asked(report, request)
+        asked = _asked(report, confirmation)
         others = [mid for mid in ids if mid in shown and mid not in asked]
         named = _statements(others, shown)[:_LIMIT]
         if named:

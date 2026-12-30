@@ -491,6 +491,7 @@
     if (id === "mcp") { return QM.t("agent.mcp"); }
     if (id === "quotemem-cli") { return QM.t("agent.cli"); }
     if (id === "quotemem-diary") { return QM.t("agent.diary"); }
+    if (id === "quotemem-demo" && QM.sample) { return QM.t("sample.name"); }
     if (id === "console") { return QM.t("agent.console"); }
     if (id === "unknown") { return QM.t("agent.unknown"); }
     if (id === "other") { return QM.t("agent.other"); }  /* a name the service does not show */

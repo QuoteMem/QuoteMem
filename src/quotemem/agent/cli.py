@@ -238,6 +238,22 @@ def add_agent_commands(
     console.add_argument("--no-window", action="store_true",
                          help="Print the one-time console link instead of opening it")
     console.add_argument("--timeout-seconds", type=wait_seconds, default=10.0)
+
+    sample = operations.add_parser(
+        "sample", help="Open demo mode with its own data and local search",
+        description="Open demo mode on this computer. The sample has its own folder and "
+                    "uses a local model for search. No key needed. Stop it with Ctrl+C.",
+    )
+    sample.add_argument("action", nargs="?", choices=["clear"],
+                        help="Erase all demo data, changes and downloaded model files")
+    sample.add_argument("--data-dir", type=path_word,
+                        help="Demo folder only (default: ~/.quotemem-demo)")
+    sample.add_argument("--yes", action="store_true", help="Clear without asking")
+    sample.add_argument("--no-window", action="store_true",
+                        help="Print the one-time link instead of opening it")
+    sample.add_argument("--port", type=int, default=0, help="Loopback port (default: automatic)")
+    sample.add_argument("--from-setup", action="store_true", help=argparse.SUPPRESS)
+    sample.set_defaults(agent_command="sample")
     phone = operations.add_parser(PHONE_COMMAND, help="Connect a phone on a private network")
     phone.add_argument("action", choices=(PhoneAction.ON, PhoneAction.OFF,
                                           PhoneAction.STATUS, PhoneAction.PAIR))
@@ -305,10 +321,13 @@ def _options(options: argparse.Namespace) -> object:
 
 def _start_folder(options: argparse.Namespace) -> Path:
     """Resolve the store location before reading model settings."""
+    from quotemem.agent.demo_control import check_folder
     from quotemem.agent.serve import data_dir_of
 
     start = read_start(_flags(options), os.environ, only=("data_dir",))
-    return data_dir_of(start, os.environ)
+    folder = data_dir_of(start, os.environ)
+    check_folder(folder, demo=False)
+    return folder
 
 
 def _serve(options: argparse.Namespace) -> int:
@@ -436,12 +455,59 @@ def _memories(options: argparse.Namespace) -> int:
 def _open(options: argparse.Namespace) -> int:
     from quotemem.agent.client import service_url
     from quotemem.agent.settings import default_data_dir
-    from quotemem.agent.tray.command import open_console
+    from quotemem.agent.tray.command import open_console, show_console_link
 
-    data_dir = (cast(Path | None, options.data_dir) or default_data_dir(os.environ)).expanduser()
+    environment = os.environ
+    window = not options.no_window
+    if options.agent_command == "sample":
+        from quotemem.agent.demo_control import default_folder, installation
+        from quotemem.agent.sample import run_sample
+
+        clear = options.action == "clear"
+        if clear and options.from_setup:
+            print("Close setup before clearing demo data.", file=sys.stderr)
+            return 2
+        if options.yes and not clear:
+            print("Use --yes only with 'quotemem sample clear'.", file=sys.stderr)
+            return 2
+        expected = None
+        if clear and not options.yes:
+            expected = installation((options.data_dir or default_folder()).expanduser()) or ""
+            print("Clear all demo memories, quotes, people, photos, changes, the demo key and "
+                  "downloaded model? Keep the passphrase for exported demos. "
+                  "Your own memories stay untouched. [y/N] ",
+                  file=sys.stderr, end="", flush=True)
+            if sys.stdin is None or sys.stdin.readline().strip().lower() not in {"y", "yes"}:
+                print("Demo data kept.")
+                return 0
+        if not clear and not options.from_setup:
+            print("Demo mode keeps sample memories separate. Local search needs a one-time "
+                  "download of about 667 MB.", file=sys.stderr)
+
+        def report(answer: dict[str, object]) -> None:
+            if answer["status"] == "opened":
+                print("Demo mode is open. Press Ctrl+C here to stop it.", flush=True)
+            else:
+                notice(answer)
+
+        def show(link: str) -> None:
+            show_console_link(link, environment=environment,
+                              window=window and not options.from_setup, say=report)
+
+        result = run_sample(port=options.port, setup=options.from_setup, show=show,
+                            environment=environment, data_dir=options.data_dir,
+                            clear=clear, yes=clear, expected=expected)
+        if clear and result == 0:
+            print("Demo data cleared. Your own memories are unchanged.")
+        return result
+
+    data_dir = (cast(Path | None, options.data_dir) or default_data_dir(environment)).expanduser()
+    from quotemem.agent.demo_control import check_folder
+
+    check_folder(data_dir, demo=False)
     return open_console(
-        data_dir, url=service_url(cast(str | None, options.url), os.environ, data_dir),
-        environment=os.environ, window=not cast(bool, options.no_window),
+        data_dir, url=service_url(cast(str | None, options.url), environment, data_dir),
+        environment=environment, window=window,
         timeout_seconds=cast(float, options.timeout_seconds),
     )
 
@@ -637,6 +703,8 @@ def _place(options: argparse.Namespace) -> int:
         notice(row)
         return int(row["state"] != State.READY)
     pack = lookup(root, options.place)
+    if pack is not None and pack.bundled:
+        raise QuoteMemError("built_in", "This place comes with QuoteMem")
     if pack is None or not pack.url and options.place_action != Action.REMOVE:
         raise QuoteMemError("built_in", "The waterfront is built in, always there") if (
             options.place == WATERFRONT["id"]) else QuoteMemError(
@@ -683,7 +751,7 @@ def run_agent_command(options: argparse.Namespace) -> int | None:
             return _memories(options)
         if options.agent_command == PHONE_COMMAND:
             return _phone(options)
-        if options.agent_command == "open":
+        if options.agent_command in ("open", "sample"):
             return _open(options)
         if options.agent_command == SETTINGS_COMMAND:
             from quotemem.agent.settings_cli import run_settings

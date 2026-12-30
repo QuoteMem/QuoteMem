@@ -252,10 +252,12 @@ export function createRealPost({ stage, M, lut, local = false, lampsInView = () 
   const draw = (mat, to) => { quad.material = mat; renderer.setRenderTarget(to); quad.render(renderer); };
   const pass = new THREE.Pass();
   pass.needsSwap = false;
+  let moving = false, tier;
+  const previous = new THREE.Matrix4();
   pass.setSize = (w, h) => {
     const ratio = renderer.getPixelRatio();
-    const size = stage.size ? stage.size() : { width: w / ratio, height: h / ratio };
-    scale = sceneScale(size.width, size.height, ratio, tierName());
+    tier = stage.quality.name;
+    scale = sceneScale(w / ratio, h / ratio, ratio, tier, moving);
     const sw = Math.max(2, Math.round(w * scale)); const sh = Math.max(2, Math.round(h * scale));
     const fit = (rt, k) => rt.setSize(Math.max(2, Math.ceil(sw / k)), Math.max(2, Math.ceil(sh / k)));
     fit(sceneRT, 1); aoRT.forEach((rt) => fit(rt, 2)); fit(bright, 4); fit(joined, 4);
@@ -263,12 +265,18 @@ export function createRealPost({ stage, M, lut, local = false, lampsInView = () 
     finalMat.uniforms.uEnlarge.value = scale < 0.95;
     grade.uPx.value.set(w, h); scenePx.value.set(sw, sh); aoPx.value.set(aoRT[0].width, aoRT[0].height);
   };
-  const tierName = () => (stage.quality ? stage.quality.name : "high");
   // nothing is drawn before its shaders are ready: the plain colour of the air first, then the scene
   const alone = (m) => new THREE.Mesh(quad._mesh.geometry, m);
   Promise.all([lut.made, arrivals.compile([alone(finalMat)], null, 3), arrivals.compile(own.filter((m) => m !== finalMat).map(alone), aoRT[0], 3)]).then(() => { ready = true; });
   pass.render = () => {
     if (!ready) { renderer.setRenderTarget(null); renderer.clear(); return; }
+    // A click on a label need not resize every render target. Hold through a brief pause.
+    const motion = stage.moving && (moving || !previous.equals(camera.matrixWorld));
+    previous.copy(camera.matrixWorld);
+    if (moving !== motion || tier !== stage.quality.name) {
+      moving = motion;
+      pass.setSize(grade.uPx.value.x, grade.uPx.value.y);
+    }
     if (overlays.length && !overlaysAsked) { overlaysAsked = true; Promise.all([placed, arrivals.compile(overlays, null, 3, overlays[0])]).then(() => { overlaysReady = true; }); }
     const auto = renderer.autoClear;
     const shadows = renderer.shadowMap.autoUpdate;

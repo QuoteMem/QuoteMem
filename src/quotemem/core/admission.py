@@ -44,6 +44,7 @@ from quotemem.core.run_inputs import (
     EntitySetTypeV1,
     EntityUpdateKeyV1,
     FinalizeBusinessKeyV1,
+    FinishedSetV1,
     MemoryRetireV1,
     MessagesRequestPayloadV1,
     PersonChangeV1,
@@ -133,6 +134,7 @@ class CanonicalRunAdmission(StrictModel):
         | MemoryRetireV1
         | PersonChangeV1
         | RemoveKeptV1
+        | FinishedSetV1
         | PublishCommitSeedV1
         | JudgmentAdmissionSeedV1
     )
@@ -224,7 +226,7 @@ class CanonicalRunAdmission(StrictModel):
             if (
                 not isinstance(key, EntityUpdateKeyV1)
                 or not isinstance(payload, EntityCreateV1 | EntitySetTypeV1 | MemoryRetireV1
-                                      | PersonChangeV1 | RemoveKeptV1)
+                                      | PersonChangeV1 | RemoveKeptV1 | FinishedSetV1)
                 or key.request_id != payload.request_id
                 or not scoped
                 or self.target_kind != "scope"

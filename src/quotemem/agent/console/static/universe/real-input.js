@@ -1,24 +1,17 @@
 /* One set of directions for a walk or drive. Only the finger that took a control
    moves it or lets it go. The eight sectors match the eight keyboard directions. */
+import { editing, placeOf } from "./keys.js";
+
 const SECTOR = Math.tan(Math.PI / 8);
 const axis = (x, y) => Math.abs(x) > Math.abs(y) * SECTOR ? Math.sign(x) : 0;
 
-/* A key by its place on the board, so that a layout keeps the shape of WASD. Remote
-   desktops and on-screen keyboards may send a letter without its place. */
-const position = code => code === "Unidentified" ? "" : code;
-export function placeOf({ code, key }) {
-  if (key === " ") { return "Space"; }
-  if (key === "Escape") { return key; }
-  if (position(code)) { return code; }
-  const typed = key.normalize("NFKC");
-  return /^[a-z]$/i.test(typed) ? "Key" + typed.toUpperCase() : typed;
-}
 const TYPED_MS = 250; // a character arrives pressed and released at once: held until its repeat
 
-export function walkInput(surface, { stick, knob, fast, brake, jump }, look) {
+export function walkInput(surface, { stick, knob, fast, brake, jump }, look, zoom) {
   const keys = new Map(); // a place on the board → until when it is held
   const hands = new Map();
   const taps = new Map();
+  let pinch = null;
   let x = 0, y = 0, queued = false;
   function leap() { queued = true; }
   jump.addEventListener("click", ev => {
@@ -38,15 +31,20 @@ export function walkInput(surface, { stick, knob, fast, brake, jump }, look) {
     if (control !== surface) { control.classList.remove("is-held"); }
   }
   function take(ev) {
-    if (ev.button !== 0 || surface.hidden) { return; }
+    if (ev.button !== 0 || surface.hidden || editing(ev)) { return; }
     const button = ev.target.closest("button");
     if (button && ![stick, fast, brake, jump].includes(button)) {
       // Only the primary touch gets a browser click.
       if (ev.pointerType === "touch" && !ev.isPrimary) { taps.set(ev.pointerId, button); }
       return;
     }
-    if (ev.target.closest("select,.roam-card,.roam-map")) { return; }
+    if (ev.target.closest(".roam-card,.roam-map")) { return; }
     const control = button || surface;
+    if (control === surface && hands.has(surface) && ev.pointerType === "touch" && !pinch) {
+      surface.setPointerCapture(ev.pointerId);
+      pinch = { id: ev.pointerId, x: ev.clientX, y: ev.clientY };
+      return;
+    }
     if (hands.has(control)) { return; }
     const hand = { id: ev.pointerId, x: ev.clientX, y: ev.clientY };
     control.setPointerCapture(hand.id);
@@ -77,7 +75,14 @@ export function walkInput(surface, { stick, knob, fast, brake, jump }, look) {
       push(clientX - thumb.x, clientY - thumb.y, thumb.radius);
     }
     const drag = hands.get(surface);
-    if (drag?.id === ev.pointerId) {
+    if (drag && pinch && (drag.id === ev.pointerId || pinch.id === ev.pointerId)) {
+      const span = () => Math.max(8, Math.hypot(pinch.x - drag.x, pinch.y - drag.y));
+      const before = span();
+      const finger = drag.id === ev.pointerId ? drag : pinch;
+      finger.x = clientX;
+      finger.y = clientY;
+      zoom(before / span());
+    } else if (drag?.id === ev.pointerId) {
       look(clientX - drag.x, clientY - drag.y);
       drag.x = clientX;
       drag.y = clientY;
@@ -87,6 +92,8 @@ export function walkInput(surface, { stick, knob, fast, brake, jump }, look) {
     for (const [control, hand] of hands) {
       if (hand.id === ev.pointerId) { release(control); }
     }
+    if (pinch && !hands.has(surface)) { hands.set(surface, pinch); pinch = null; }
+    if (pinch?.id === ev.pointerId) { pinch = null; }
     const button = taps.get(ev.pointerId);
     taps.delete(ev.pointerId);
     if (button && ev.type === "pointerup" &&
@@ -103,7 +110,7 @@ export function walkInput(surface, { stick, knob, fast, brake, jump }, look) {
   function press(ev) { keys.set(placeOf(ev), Infinity); }
   function lift(ev) {
     const place = placeOf(ev);
-    if (position(ev.code)) { keys.delete(place); }
+    if (ev.code && ev.code !== "Unidentified") { keys.delete(place); }
     else if (keys.has(place)) { keys.set(place, performance.now() + TYPED_MS); }
   }
   const held = (...places) => Number(places.some(p => keys.get(p) > performance.now()));
@@ -112,6 +119,7 @@ export function walkInput(surface, { stick, knob, fast, brake, jump }, look) {
     press, lift, leap,
     takeJump() { const pressed = queued; queued = false; return pressed; },
     get looking() { return hands.has(surface); },
+    get braking() { return hands.has(brake); },
     get across() {
       return combine(x, held("KeyD", "ArrowRight") - held("KeyA", "ArrowLeft"));
     },
@@ -124,6 +132,7 @@ export function walkInput(surface, { stick, knob, fast, brake, jump }, look) {
       queued = false;
       keys.clear();
       taps.clear();
+      pinch = null;
       for (const control of hands.keys()) { release(control); }
     },
   };

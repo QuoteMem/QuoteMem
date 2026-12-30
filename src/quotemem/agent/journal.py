@@ -25,6 +25,8 @@ JSON object per line, keys sorted. Lines in order:
    offset), ``speaker``, ``source_participant``, ``attributed`` and ``undated_import``), and
    ``privacy_data``, ``keep`` or ``off``: the position of the privacy switch its words were
    written under (``agent.privacy.Rules.written``), which the rebuilt store keeps with the Add.
+   A surviving sample record identifies the bundled fact by edition, local id and digest.
+   A withdrawn sample's remaining words are for reading only.
    When a title contains a hidden value, the public IDs and retirement links
    use the withheld marker. The journal key seals their originals in ``sealed_ids``
    for replay, bound to the public record.
@@ -107,7 +109,7 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from typing import Annotated, Any, Final, Literal, cast
+from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, cast
 
 from pydantic import ConfigDict, Field, PrivateAttr, ValidationError
 
@@ -115,13 +117,16 @@ from quotemem.agent.journal_key import JournalEncryptionV1, JournalKey, JournalS
 from quotemem.core.entities import EndedV1, SourceRole
 from quotemem.core.errors import QuoteMemError
 from quotemem.core.forget_forms import FormIndexV1
-from quotemem.core.identity import ULID
+from quotemem.core.identity import ULID, integrity_digest
 from quotemem.core.platform_files import open_private_file
 from quotemem.core.readability import WITHHELD_MARKER as WITHHELD_MARKER
 from quotemem.core.run_inputs import PrivacyPosition
 from quotemem.core.source_participants import SourceMetadataVersion
 from quotemem.store.add_review import HeldReview
 from quotemem.store.metadata import StrictModel
+
+if TYPE_CHECKING:
+    from quotemem.store.finished import SampleMemory
 
 JOURNAL_FORMAT: Final = "quotemem-source-journal"
 JOURNAL_VERSION: Final = 3
@@ -169,6 +174,7 @@ class JournalStoreV1(_Record):
     embedding_model: str | None = None
     embedding_dimensions: Literal[1024, 2048] | None = None
     add_mode: str | None = None
+    demo: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class JournalHeaderV1(_Record):
@@ -292,6 +298,19 @@ class _Identities(_Record):
     after: list[JournalAddRefV1]
 
 
+class JournalFinishedV1(_Record):
+    """A finished sample fact still supported by its exact message."""
+
+    edition: str
+    local_id: ULID
+    digest: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+
+    @classmethod
+    def capture(cls, memory: SampleMemory) -> JournalFinishedV1:
+        return cls(edition=memory.revision.snapshot.pipeline_version,
+                   local_id=memory.item.object_id, digest=integrity_digest(memory))
+
+
 class JournalAddV1(_Record):
     """One Add request as the store holds it."""
 
@@ -321,6 +340,34 @@ class JournalAddV1(_Record):
                                           exclude_if=lambda value: not value)
     source_removed: list[JournalRemovedV1] = Field(default_factory=list[JournalRemovedV1],
                                                    exclude_if=lambda value: not value)
+    finished: JournalFinishedV1 | Literal["withdrawn"] | None = Field(
+        default=None, exclude_if=lambda v: v is None)
+
+    def came_from(self, memory: SampleMemory) -> bool:
+        """Match a sample's original message, even when some words are gone."""
+        from quotemem.core.identity import scope_id
+        from quotemem.store.finished import SAMPLE_USER, bound_id
+
+        source = memory.evidence
+        scope = scope_id("user", SAMPLE_USER)
+        return (self.user_id == SAMPLE_USER and len(self.messages) == 1
+                and self.request_id == bound_id(scope, 0, source.request_id)
+                and self.session_id == bound_id(scope, 0, source.session_id)
+                and self.ingested_at_ms == source.ingested_at)
+
+    def supports(self, memory: SampleMemory) -> bool:
+        """Only an unmodified message can load a fact from the finished set."""
+        if not self.came_from(memory) or self.erased_parts or self.source_removed:
+            return False
+        source = memory.evidence
+        message, = self.messages
+        return (message.role == source.role and message.timestamp == source.source_observed_at
+                and message.content == memory.quote + (
+                    WITHHELD_MARKER if source.withheld_spans else "")
+                and message.markers == ([0] if source.withheld_spans else [])
+                and self.withheld == [JournalWithheldV1(
+                    ordinal=0, byte_start=cut.byte_start, byte_end=cut.byte_end,
+                    reason=cut.reason) for cut in source.withheld_spans])
 
     def protect_ids(self) -> None:
         """Keep the actual request identity for replay only."""
@@ -772,4 +819,7 @@ def read_journal(path: Path) -> Journal:
         raise QuoteMemError("schema_invalid", "The journal is incomplete: it has no end record")
     if end.sha256 != digest.hexdigest() or end.counts != count(entries):
         raise QuoteMemError("parity_mismatch", "The journal differs from its end record")
+    if not header.store.demo and any(
+            isinstance(entry, JournalAddV1) and entry.finished for entry in entries):
+        raise QuoteMemError("binding_mismatch", "A sample record requires a demo journal")
     return Journal(header, tuple(entries), end)

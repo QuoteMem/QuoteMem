@@ -15,6 +15,7 @@ const WATERFRONT_FRAME = { lat: 0, lon: 0, radius: 60 };
 const BUILT_IN = { id: HOME, built_in: true, state: "ready" };
 const KEY = "quotemem.universe.place";
 const NARROW = "(width < 760px)";
+const lightDevice = () => (window.navigator?.deviceMemory || 8) <= 4;
 const PROVIDERS = { geofabrik: "Geofabrik", vk: "VK Maps", coffee: "Private.coffee" };
 const providerOrder = Object.keys(PROVIDERS);
 const mainlandZones = new Set(["Asia/Shanghai", "Asia/Urumqi", "Asia/Chongqing",
@@ -34,8 +35,27 @@ const LIGHT = {
   morning: Date.UTC(2026, 6, 5, 7), noon: Date.UTC(2026, 6, 5, 11, 40),
   sunset: Date.UTC(2026, 6, 5, 18, 15), dusk: Date.UTC(2026, 6, 5, 19, 40), now: null,
 };
+// A held developer date also holds the calendar for repeatable views.
+const EDITIONS = new Map([[LYON, {
+  key: "christmas", load: () => import("./real-season.js"),
+  light: {
+    morning: Date.UTC(2026, 11, 24, 8, 45), noon: Date.UTC(2026, 11, 24, 11, 40),
+    sunset: Date.UTC(2026, 11, 24, 15, 50), dusk: Date.UTC(2026, 11, 24, 16, 24), now: null,
+  },
+  active: date => date.getMonth() === 11 || date.getMonth() === 0 ||
+    (date.getMonth() === 1 && date.getDate() === 1),
+}]]);
+
+function editionFor(id, date) {
+  const edition = EDITIONS.get(id);
+  if (!edition) { return; }
+  const saved = read("." + edition.key);
+  if (saved === "on" || (saved !== "off" && edition.active(date))) { return edition; }
+}
+
 const active = (row) => row.state === "downloading" || row.state === "checking";
-const size = (bytes) => number(Math.round(bytes / 1_000_000)) + " MB";
+const size = (bytes) => number(bytes < 10_000_000 ? Math.round(bytes / 100_000) / 10 :
+  Math.round(bytes / 1_000_000)) + " MB";
 const nameOf = (id) => {
   const key = "place." + id;
   return t(key) === key ? id : t(key);
@@ -136,17 +156,23 @@ export function parsePoint(input) {
 
 async function catalogue() {
   const { places: rows, build } = await places();
-  if (!Array.isArray(rows) || !rows.some((r) => r.id === HOME && r.built_in)) { throw new Error("places"); }
-  return { build, rows: rows.filter((r) => r.id === HOME && r.built_in || (r.bytes > 0 && r.installed_bytes > 0 &&
-    (r.local === true ? localId.test(r.id) : !r.local && r.id === LYON))) };
+  if (!Array.isArray(rows)) { throw new Error("places"); }
+  const known = rows.filter((r) => r.id === HOME && r.built_in ||
+    (r.bytes > 0 && r.installed_bytes > 0 && (r.local === true ? localId.test(r.id) :
+      !r.local && (r.id === LYON || r.id === HOME))));
+  if (!known.some((r) => r.id === HOME)) { throw new Error("places"); }
+  return { build, rows: known };
 }
 
-export async function choosePlace() {
+export async function choosePlace(today = new Date()) {
   const choice = {};
   if (typeof window === "undefined") { return choice; }
   const query = new URLSearchParams(window.location.search);
   if (query.get("twin") === LYON) {
-    return window.matchMedia?.(NARROW).matches ? choice : { search: window.location.search, override: true };
+    if (window.matchMedia?.(NARROW).matches) { return choice; }
+    const at = Date.parse(query.get("twinAt"));
+    const edition = editionFor(LYON, Number.isFinite(at) ? new Date(at) : today);
+    return { search: window.location.search, override: true, edition };
   }
   try {
     choice.notice = QMPrefs.tab.getItem(KEY + ".notice");
@@ -155,9 +181,9 @@ export async function choosePlace() {
     QMPrefs.tab.removeItem(KEY + ".notice");
   } catch (error) { /* optional */ }
   const id = read("");
-  if (id !== LYON) { return choice; }
-  // Check a saved choice before importing the renderer. A narrow window keeps the desktop preference.
-  if (window.matchMedia(NARROW).matches) { return choice; }
+  if (id && id !== LYON && id !== HOME || !id && lightDevice()) { return choice; }
+  // Keep the desktop preference through a narrow visit or a graphics failure.
+  if (window.matchMedia?.(NARROW).matches) { return choice; }
   try {
     const gl = document.createElement("canvas").getContext("webgl2");
     const supported = supportsPlace(gl);
@@ -166,25 +192,49 @@ export async function choosePlace() {
   } catch (error) { return choice; }
   try {
     Object.assign(choice, await catalogue());
-    const saved = choice.rows.find((row) => row.id === id);
+    const home = choice.rows.find((row) => row.id === HOME);
+    if (home?.state === "ready") {
+      choice.waterfrontProps = home.built_in ? "shipped" :
+        new URL("../__twin/" + HOME + "/props/", window.location.href).href;
+    }
+    if (id === HOME) { return choice; }
+    const saved = choice.rows.find((row) => row.id === LYON);
+    if (!id && !saved?.built_in) { return choice; }
     if (saved?.state === "ready") {
       const light = read(".light");
-      choice.light = Object.hasOwn(LIGHT, light) ? light : "morning";
-      const params = new URLSearchParams({ twin: id });
-      if (LIGHT[choice.light] !== null) { params.set("twinAt", new Date(LIGHT[choice.light]).toISOString()); }
+      choice.edition = editionFor(saved.id, today);
+      choice.light = Object.hasOwn(LIGHT, light) ? light : choice.edition ? "dusk" : "morning";
+      const params = new URLSearchParams({ twin: saved.id });
+      const at = (choice.edition?.light || LIGHT)[choice.light];
+      if (at !== null) { params.set("twinAt", new Date(at).toISOString()); }
       choice.search = "?" + params;
       return choice;
     }
-    keep("", HOME);
     if (saved?.update) { choice.notice = "updateAvailable"; return choice; }
   } catch (error) { /* keep the preference through a temporary service failure */ }
   choice.notice = "fallback";
   return choice;
 }
 
+export function editionRow(current, choice, busy) {
+  const edition = EDITIONS.get(current);
+  if (!edition) { return; }
+  const on = Boolean(choice.edition);
+  const toggle = button(edition.key, t("place." + edition.key), () => {
+    keep("." + edition.key, on ? "off" : "on");
+    switchPlace(current);
+  });
+  toggle.setAttribute("role", "switch");
+  toggle.setAttribute("aria-checked", String(on));
+  toggle.disabled = busy;
+  const row = element("div", "place-row");
+  row.append(toggle);
+  return row;
+}
+
 function switchPlace(id, notice) {
   if (id !== HOME && id !== LYON) { return; }
-  if (notice !== "narrow") { keep("", id); }
+  if (!notice || notice === "removed") { keep("", id); }
   try {
     if (notice) { QMPrefs.tab.setItem(KEY + ".notice", notice); }
     QMPrefs.tab.setItem(KEY + ".focus", "1");
@@ -380,16 +430,19 @@ function openingLine(container, id, light = false, site = null) {
   meter.hidden = light;
   box.append(text, meter);
   container.append(box);
-  const label = () => { text.textContent = t("place.opening", { name: site?.place || nameOf(id) }); };
+  const label = () => {
+    const name = site?.place || (id ? nameOf(id) : t("skin.real"));
+    text.textContent = t("place.opening", { name });
+  };
   label();
   const off = onLang(label);
-  return { meter, remove() { off(); box.remove(); } };
+  return { meter, show(place) { id = place; label(); }, remove() { off(); box.remove(); } };
 }
 
 // Before graph, catalogue and scene construction, give the viewer a way back.
 export function beginOpening() {
   const id = read("");
-  if (id !== LYON || window.matchMedia(NARROW).matches ||
+  if ((id ? id !== LYON : lightDevice()) || window.matchMedia(NARROW).matches ||
       new URLSearchParams(window.location.search).has("twin")) { return false; }
   const view = document.getElementById("view-web");
   const bar = element("div", "u-controls place-early");
@@ -416,6 +469,7 @@ export function placeMenu(controls, gl, twin, current = HOME, choice, firstPictu
   const view = document.getElementById("view-web");
   opening?.retire();
   const line = twin ? opening || openingLine(view, current, false, choice.site) : null;
+  line?.show(current);
   if (!twin) { opening?.remove(); }
   opening = null;
   let stopProgress = null, lightTimer = 0, lightLine = null;
@@ -428,6 +482,9 @@ export function placeMenu(controls, gl, twin, current = HOME, choice, firstPictu
   if (line) {
     stopProgress = twin.onOpeningProgress((part) => { line.meter.value = part; });
     firstPicture.then(finishOpening, finishOpening);
+    if (!choice.site) {
+      twin.ready.then(() => { if (!disposed && twin.failed) { fallback(current); } });
+    }
   }
   function endLight() {
     clearTimeout(lightTimer);
@@ -661,7 +718,7 @@ export function placeMenu(controls, gl, twin, current = HOME, choice, firstPictu
       rows = row.local ? rows.filter((r) => r.id !== row.id) : rows.map((r) => r.id === row.id ? next : r);
       if (action !== "install" && following === row.id) { follow(null); }
       if (row.local) { unavailable.delete(row.id); }
-      if (action === "remove") { models.placeRemoved(row.id); }
+      if (action === "remove" && row.id !== HOME) { models.placeRemoved(row.id); }
       if (action === "remove" && current === row.id) {
         if (row.local) { fallback(null); } else { waterfront("removed"); }
         return;
@@ -690,7 +747,7 @@ export function placeMenu(controls, gl, twin, current = HOME, choice, firstPictu
       } finally { busy = false; }
       return;
     }
-    if (id !== current) { switchPlace(id); }
+    if (id !== current || id === HOME && !choice.waterfrontProps) { switchPlace(id); }
     else if (available()) { keep("", id); }
   }
 
@@ -712,7 +769,9 @@ export function placeMenu(controls, gl, twin, current = HOME, choice, firstPictu
     try {
       const listing = await catalogue();
       const next = await Promise.all(listing.rows.map(async (row) => {
-        if (!row.local) { return row; }
+        if (!row.local) {
+          return row.built_in && unavailable.has(row.id) ? { ...row, state: "failed" } : row;
+        }
         if (running() && listing.build?.state === "running") {
           const known = rows.find((r) => r.id === row.id && r.version === row.version && r.site);
           if (known && known.state === row.state) { return known; }
@@ -733,7 +792,7 @@ export function placeMenu(controls, gl, twin, current = HOME, choice, firstPictu
       loaded = true;
       retry = null;
       if (current !== HOME && !rows.some((r) => r.id === current && r.state === "ready")) {
-        if (choice.site) { fallback(current); } else { waterfront("fallback"); }
+        fallback(current);
         return;
       }
       settle();
@@ -755,8 +814,10 @@ export function placeMenu(controls, gl, twin, current = HOME, choice, firstPictu
     const vars = { name: labelOf(row), size: size(row.bytes), disk: size(row.installed_bytes) };
     const title = element("h2", "", t(remove ? "place.removeTitle" : "place.downloadTitle", vars));
     title.id = "place-heading";
-    const removal = row.update ? "place.removePrevious" : "place.removeDetail";
-    const detail = element("p", "", t(remove ? removal : "place.downloadDetail", vars));
+    const removal = row.update ? "place.removePrevious" :
+      row.id === HOME ? "place.removeFurniture" : "place.removeDetail";
+    const download = row.id === HOME ? "place.furniture" : "place.downloadDetail";
+    const detail = element("p", "", t(remove ? removal : download, vars));
     detail.id = "place-detail";
     const actions = element("div", "place-buttons");
     const later = button("later", t("place.later"), () => dialog.close());
@@ -783,7 +844,9 @@ export function placeMenu(controls, gl, twin, current = HOME, choice, firstPictu
       pick.className = "place-pick";
       if (isCurrent) { pick.setAttribute("aria-current", "true"); }
       pick.disabled = busy || Boolean(choice.override) || (!ready && running());
-      if (!ready) {
+      if (row.built_in) {
+        pick.append(element("span", "", t("place.included")));
+      } else if (!ready) {
         const download = size(row.bytes);
         pick.append(element("span", "", row.update ? t("place.update", { size: download }) : t("place.download") + " · " + download));
       }
@@ -796,7 +859,12 @@ export function placeMenu(controls, gl, twin, current = HOME, choice, firstPictu
       remove.disabled = busy;
       box.append(remove);
     }
-    if (ready) {
+    if (row.id === HOME && !ready && current !== HOME) {
+      const basic = button("basic", t("place.basic"), () => waterfront());
+      basic.disabled = busy;
+      box.append(basic);
+    }
+    if (ready || row.id === HOME) {
       const part = models.rowPart(row);
       if (part) { box.append(part); }
     }
@@ -813,6 +881,8 @@ export function placeMenu(controls, gl, twin, current = HOME, choice, firstPictu
     }
     if (row.local && !ready) {
       box.append(element("span", "place-detail", t("place.damaged")));
+    } else if (row.built_in && !ready) {
+      box.append(element("span", "place-detail", t("place.reinstall")));
     } else if (row.state === "failed") {
       box.append(button("retry-" + row.id, t("place.retry"), act("install", row)), element("span", "place-detail", problem(row)));
       if (row.error === "network") { box.append(element("code", "place-detail", "quotemem place install " + row.id + " --file <zip>")); }
@@ -829,7 +899,8 @@ export function placeMenu(controls, gl, twin, current = HOME, choice, firstPictu
     select.addEventListener("change", () => {
       choice.light = select.value;
       if (!choice.site) { keep(".light", choice.light); }
-      twin.setTime(choice.site ? choice.time(choice.light) : LIGHT[choice.light]);
+      const times = choice.edition?.light || LIGHT;
+      twin.setTime(choice.site ? choice.time(choice.light) : times[choice.light]);
       endLight();
       lightTimer = setTimeout(waitForLight, 1000);
     });
@@ -892,7 +963,11 @@ export function placeMenu(controls, gl, twin, current = HOME, choice, firstPictu
       menu.append(element("p", "", t(choice.override ? "place.address" : narrow.matches ? "place.narrow" : "place.graphics")));
       if (!choice.override) { const footer = models.footer(current); if (footer) { menu.append(footer); } }
     } else {
-      for (const row of rows) { menu.append(rowPanel(row)); }
+      for (const row of rows) {
+        menu.append(rowPanel(row));
+        const edition = row.id === current && twin && editionRow(current, choice, busy);
+        if (edition) { menu.append(edition); }
+      }
       if (!loaded && !retry) { menu.append(element("p", "place-loading", t("place.loading"))); }
       const footer = models.footer(current);
       if (footer) { menu.append(footer); }

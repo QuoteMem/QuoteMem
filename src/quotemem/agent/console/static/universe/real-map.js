@@ -459,6 +459,16 @@ function paint(ctx, chart, x0, z0, scale) {
     ctx.fillStyle = TONES.beyond;
     for (const s of paths.shapes) { if (s.tone === "beyond") { ctx.fill(s.path, "evenodd"); } }
   }
+  const limit = pathOf([box(x, z, u, v)]);
+  ctx.save();
+  ctx.lineWidth = Math.max(1.3, 2.6 / scale);
+  ctx.strokeStyle = INK;
+  ctx.stroke(limit);
+  ctx.lineWidth *= 0.6;
+  ctx.setLineDash([3, 2]);
+  ctx.strokeStyle = ACCENT;
+  ctx.stroke(limit);
+  ctx.restore();
 }
 
 /* Marks ---- */
@@ -483,6 +493,15 @@ const GLYPHS = Object.freeze({
     c.moveTo(-0.84, 0.36); c.lineTo(-0.84, -0.02); c.lineTo(-0.56, -0.12); c.lineTo(-0.34, -0.54); c.lineTo(0.34, -0.54);
     c.lineTo(0.56, -0.12); c.lineTo(0.84, -0.02); c.lineTo(0.84, 0.36); c.closePath();
     c.moveTo(-0.3, 0.4); c.arc(-0.46, 0.4, 0.16, 0, TAU); c.moveTo(0.62, 0.4); c.arc(0.46, 0.4, 0.16, 0, TAU);
+  },
+  bike(c) {
+    for (const x of [-0.61, 0.61]) {
+      c.moveTo(x + 0.34, 0.25); c.arc(x, 0.25, 0.34, 0, TAU);
+    }
+    c.moveTo(-0.61, 0.25); c.lineTo(-0.22, -0.3); c.lineTo(0.41, -0.3);
+    c.lineTo(-0.06, 0.25); c.closePath();
+    c.moveTo(-0.06, 0.25); c.lineTo(-0.31, -0.55); c.lineTo(-0.5, -0.55);
+    c.moveTo(0.61, 0.25); c.lineTo(0.31, -0.63); c.lineTo(0.56, -0.63);
   },
   seat(c) { c.moveTo(-0.8, 0); c.lineTo(0.8, 0); c.moveTo(-0.6, 0); c.lineTo(-0.6, 0.55); c.moveTo(0.6, 0); c.lineTo(0.6, 0.55); c.moveTo(-0.7, -0.45); c.lineTo(0.7, -0.45); },
   home(c) { c.moveTo(-0.44, 0.8); c.lineTo(-0.44, -0.74); c.lineTo(0.62, -0.36); c.lineTo(-0.44, 0.04); },
@@ -656,6 +675,7 @@ export function createAreaMap(surface, world, t, { choose, focus, still }) {
   function toggle(on = !large) {
     if (on === large || (on && !chart)) { return; }
     large = on;
+    world.overview = on;
     card.classList.toggle("is-large", on);
     card.classList.toggle("is-still", still());
     card.classList.add("is-moving");
@@ -682,9 +702,17 @@ export function createAreaMap(surface, world, t, { choose, focus, still }) {
   // Redraw at most thirty times a second, and only for something that shows.
   function changed(yaw, goal) {
     let moved = dirty || goal !== goalNow || world.course.path !== course || devicePixelRatio !== dpr;
+    if (large && world.life && !still()) { moved = true; }
     const check = (key, value, least) => { if (!(Math.abs(value - lastView[key]) < least)) { lastView[key] = value; moved = true; } };
     check("x", things.x, 0.03); check("z", things.z, 0.03); check("yaw", things.yaw, 0.01); check("heading", yaw, 0.002);
     check("count", things.count, 0.5); check("driving", Number(things.driving), 0.5);
+    if (world.personal) {
+      check("carX", world.personal.x, 0.03); check("carZ", world.personal.z, 0.03);
+    }
+    if (world.bicycle) {
+      check("bikeX", world.bicycle.x, 0.03); check("bikeZ", world.bicycle.z, 0.03);
+    }
+    check("cycling", Number(Boolean(things.cycling)), 0.5);
     for (let i = 0; i < things.count; i++) {
       const o = things.people[i];
       if (!(Math.abs(o.x - o.atX) + Math.abs(o.z - o.atZ) < 0.03)) { o.atX = o.x; o.atZ = o.z; moved = true; }
@@ -788,17 +816,30 @@ export function createAreaMap(surface, world, t, { choose, focus, still }) {
   function marks(k) {
     const big = k > 0.5, r = big ? 11 : Math.max(7.5, small * 0.045);
     labels.length = 0;
-    if (k > 0) { ctx.globalAlpha = k; cars(); ctx.globalAlpha = 1; }
+    if (k > 0) { ctx.globalAlpha = k; vehicles(); ctx.globalAlpha = 1; }
     trail();
     cone(k);
     // where things are: the two halls always, on the larger map also the nearest of the others
     for (const o of chart.items) { if (o.kind === "library" || o.kind === "clock") { landmark(o, r, k); } }
     if (k > 0) {
-      for (const kind of ["coffee", "car"]) { const o = nearest(kind); if (o) { landmark(o, r - 1, k); } }
+      for (const kind of ["coffee", "car", "bike"]) {
+        const o = nearest(kind);
+        if (o) { landmark(o, r - 1, k); }
+      }
       landmark(chart.home, r - 1, k);
     }
     for (let i = 0; i < things.count; i++) { person(things.people[i], k); }
     destination(r, k);
+    for (const o of [world.personal, world.bicycle]) {
+      if (!o || o.riding || o.body?.driven) { continue; }
+      place(o, p);
+      const dy = p.y > 3 * r ? -2.6 * r : 2.6 * r;
+      ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(p.x, p.y + dy);
+      ctx.strokeStyle = ACCENT; ctx.lineWidth = 2; ctx.stroke();
+      chip(o.kind, p.x, p.y + dy, r, true);
+      const name = o.kind === "bike" ? "real.roam.myBike" : "real.roam.mine";
+      if (big) { tag(o, p.x, p.y + dy, r, 0, t(name), o.kind); }
+    }
     walker(big);
     north(k);
     if (k > 0) {
@@ -815,7 +856,7 @@ export function createAreaMap(surface, world, t, { choose, focus, still }) {
     turnBack(things.x, things.z, world.angle, q);
     const x = q.x + chart.x, z = q.z + chart.z; // the walker in the site's metres
     for (const o of chart.items) {
-      const d = o.kind === kind ? Math.hypot(o.x - x, o.z - z) : Infinity;
+      const d = o !== world.personal && o !== world.bicycle && o.kind === kind ? Math.hypot(o.x - x, o.z - z) : Infinity;
       if (d < least) { least = d; best = o; }
     }
     return best;
@@ -860,19 +901,39 @@ export function createAreaMap(surface, world, t, { choose, focus, still }) {
     ctx.globalAlpha = 1;
     if (k > 0) { tag(o, p.x, p.y, r, 1, t("real.city." + (o.kind === "home" && world.goals ? "start" : o.kind)), o.kind); }
   }
-  function cars() {
+  function vehicles() {
     const a = view.scale;
-    for (const o of chart.items) {
-      if (o.kind !== "car") { continue; }
+    function vehicle(o, paint) {
       place(o, p);
-      if (p.x < -8 || p.y < -8 || p.x > width + 8 || p.y > width + 8) { continue; }
+      if (p.x < -8 || p.y < -8 || p.x > width + 8 || p.y > width + 8) { return; }
+      if (o.kind === "bike") {
+        if (!o.riding) { chip("bike", p.x, p.y, 7.5); }
+        return;
+      }
       ctx.save();
       ctx.translate(p.x, p.y);
       ctx.rotate(chart.turn - o.yaw - turned);
-      ctx.fillStyle = "rgba(226,233,238,.5)";
+      ctx.fillStyle = paint;
       ctx.beginPath(); ctx.roundRect(-2.1 * a, -0.92 * a, 4.2 * a, 1.84 * a, 0.6 * a); ctx.fill();
       ctx.restore();
     }
+    for (const o of chart.items) {
+      if (o.kind === "car" || (o.kind === "bike" && o !== world.bicycle)) {
+        vehicle(o, "rgba(226,233,238,.5)");
+      }
+    }
+    if (!world.life) { return; }
+    for (const o of world.life.cars) { vehicle(o, "rgba(255,245,207,.88)"); }
+    ctx.fillStyle = "rgba(42,46,52,.66)";
+    ctx.beginPath();
+    const r = Math.max(0.85, 0.34 * a);
+    for (const o of world.life.walkers) {
+      place(o, p);
+      if (p.x < -r || p.y < -r || p.x > width + r || p.y > width + r) { continue; }
+      ctx.moveTo(p.x + r, p.y);
+      ctx.arc(p.x, p.y, r, 0, 2 * Math.PI);
+    }
+    ctx.fill();
   }
   function trail() {
     if (route.length < 2) { return; }
@@ -928,12 +989,14 @@ export function createAreaMap(surface, world, t, { choose, focus, still }) {
       ctx.fillStyle = ACCENT; ctx.fill();
       ctx.restore();
     }
+    if (!edge.off && (o === world.personal || o === world.bicycle)) { return; }
     if (o.kind === "person" && !edge.off) {
       ctx.beginPath(); ctx.arc(x, y, 7 + k * 1.2, 0, TAU); ctx.strokeStyle = ACCENT; ctx.lineWidth = 2.4; ctx.stroke();
     } else { chip(GLYPHS[o.kind] ? o.kind : "person", x, y, r, true); }
   }
   function walker(big) {
     const a = big ? 1.15 : small < 160 ? 0.85 : 1;
+    if (things.cycling) { chip("bike", me.sx, me.sy + 14, 9 * a, true); }
     ctx.save();
     ctx.translate(me.sx, me.sy);
     // a yaw of 0 looks along the world's +z, which is down on the turned map
@@ -1107,6 +1170,7 @@ export function createAreaMap(surface, world, t, { choose, focus, still }) {
     },
     // a walk begins: the small card at once
     reset() {
+      world.overview = false;
       card.classList.add("is-still");
       if (large) { large = false; card.classList.remove("is-large"); card.style.width = card.style.height = ""; card.removeAttribute("role"); card.removeAttribute("aria-label"); }
       card.classList.remove("is-moving");

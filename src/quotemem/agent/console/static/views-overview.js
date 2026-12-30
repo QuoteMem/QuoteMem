@@ -11,6 +11,7 @@
   view.mount = function (root) {
     dom.root = root;
     dom.banner = el("div");
+    dom.sample = el("div", { hidden: true });
     dom.photos = el("p.media-warning");
     dom.tiles = el("div.tiles");
     dom.spark = el("div");
@@ -18,6 +19,7 @@
     dom.providers = el("div");
     dom.health = el("div");
     root.appendChild(dom.banner);
+    root.appendChild(dom.sample);
     root.appendChild(dom.photos);
     root.appendChild(dom.tiles);
     root.appendChild(el("div.grid.grid-main",
@@ -121,6 +123,7 @@
   }
 
   function bannerLink(help) {
+    if (QM.sample && help !== "faults") { return null; }
     return el("a.btn.btn-secondary.btn-sm", { href: help === "faults" ? "#activity" : help === "caps" ? "#settings" : "#agents",
       on: { click: function () { if (help === "caps" && QM.showCaps) { QM.showCaps(); } } } },
       el("span", { text: t(help === "faults" ? "overview.see_faults" : help === "caps" ? "overview.see_caps" : "overview.see_agents") }), icon("chevron"));
@@ -149,7 +152,8 @@
       foot: t("overview.outdated_foot"), accent: "warn", href: "#memories" }));
     var cl = doc.clients || {};
     box.appendChild(tile({ icon: "agents", label: t("overview.agents_now"), value: QM.number(cl.active || 0),
-      foot: tn("overview.connected", Math.max(0, (cl.connected || 0) - (cl.active || 0))), accent: "ink", href: "#agents" }));
+      foot: tn("overview.connected", Math.max(0, (cl.connected || 0) - (cl.active || 0))),
+      accent: "ink", href: QM.sample ? null : "#agents" }));
     /* The last tile is what the day cost, where it has a cap, else the day's searches. */
     var spend = doc.spend;
     var capped = spend && !spend.totals_incomplete && spend.limits &&
@@ -219,6 +223,7 @@
   }
 
   function renderNewest() {
+    dom.sample.hidden = true;
     var box = QM.clear(dom.newest);
     var card = el("section.card", el("div.card-head", el("h2.card-title", icon("quote"), el("span", { text: t("overview.newest") })),
       el("a.card-link", { href: "#memories" }, el("span", { text: t("overview.all_memories") }), icon("chevron", "icon-sm"))));
@@ -233,6 +238,12 @@
     if (mem.pending) {
       card.appendChild(el("div.note", icon("info"), el("span", { text: t("notice.pending") })));
     } else if (!mem.newest.length) {
+      if (QM.sampleButton) {
+        dom.sample.hidden = false;
+        QM.clear(dom.sample).appendChild(el("section.sample-invitation",
+          el("div", el("h2", { text: t("sample.title") }), el("p", { text: t("sample.line") })),
+          QM.sampleButton()));
+      }
       card.appendChild(QM.emptyState("quote", t("memories.empty"), t("overview.newest_empty"),
         el("button.btn.btn-primary.btn-sm", { type: "button", on: { click: function () { QM.openAdd(""); } } }, icon("plus"), el("span", { text: t("memories.add") }))));
       card.lastChild.classList.add("empty-sm");
@@ -280,6 +291,7 @@
      offered only for ids a shell reads as one plain word; any other id is shown as a
      placeholder, never pasted into a command line. */
   function repairCommand(userId) {
+    if (QM.sample) { return null; }
     var id = typeof userId === "string" ? userId : "";
     if (/^[A-Za-z0-9._@:+-]{1,128}$/.test(id) && id.charAt(0) !== "-") {
       var cmd = "quotemem repair --user-id " + id;

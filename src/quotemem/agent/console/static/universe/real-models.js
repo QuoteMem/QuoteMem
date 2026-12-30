@@ -305,6 +305,7 @@ export function createPlaceModels(ctx) {
     if (entry.holder) {
       const at = bakeHidden.indexOf(entry.holder); if (at >= 0) { bakeHidden.splice(at, 1); }
       entry.holder.removeFromParent();
+      if (entry.holder.visible) { reshade(); }
     }
     if (entry.root) {
       const n = disposeObject(entry.root);

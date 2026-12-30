@@ -39,11 +39,11 @@ body.skin-real #view-web .label.is-crowded { opacity: 0.28; }
 body.skin-real #view-web .label.is-hidden { transition: none; }
 body.skin-real #view-web .web-tele,
 body.skin-real[data-view="web"] .view-caption,
-body.skin-real[data-view="web"] .gesture-hint,
+body.skin-real[data-view="web"] :is(.gesture-hint, .picks-label),
 body.skin-real #view-web .hud-label {
   text-shadow: 0 1px 2px #151011, 0 0 5px #151011;
 }
-body.skin-real[data-view="web"] .caption-hint { color: var(--text); }
+body.skin-real[data-view="web"] :is(.caption-hint, .picks-label, .pick-clear) { color: var(--text); }
 
 /* The view controls ("2D / 3D" and "Best view") are the Universe's (app.css, .u-controls). On phones the
    telemetry wraps short of them. */
@@ -86,6 +86,18 @@ body.skin-real[data-view="web"] .caption-hint { color: var(--text); }
 .place-line { width: max-content; max-width: min(330px, 100vw - 24px); padding: 6px 12px; font-variant-numeric: tabular-nums; }
 .place-row { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: 6px; padding: 6px; }
 .place-row + .place-row { border-top: 1px solid var(--panel-line); }
+.place-row [role=switch] {
+  display: flex; flex: 1; align-items: center; justify-content: space-between;
+  min-height: 42px; padding: 8px 10px; font-size: inherit;
+}
+.place-row [role=switch]::after {
+  content: ""; width: 32px; height: 18px; border-radius: 20px; border: 1px solid currentColor;
+  background: radial-gradient(circle at 9px, currentColor 6px, transparent 7px);
+}
+.place-row [aria-checked=true]::after {
+  background: radial-gradient(circle at 23px, #16212b 6px, transparent 7px) #ffcf83;
+  border-color: #af8443;
+}
 .place-row strong { padding: 6px; font-weight: 600; }
 .place-pick {
   flex: auto; display: flex; align-items: center; justify-content: space-between; gap: 6px; text-align: left;
@@ -286,8 +298,18 @@ body.has-assist .place { right: 0; bottom: calc(100% + 6px); }
 @media (min-width: 761px) and (max-width: 840px), (min-width: 761px) and (max-width: 1160px) and (min-height: 501px) {
   .qm-twin-credits { bottom: 154px; max-height: calc(100% - 166px); }
 }
-@media (max-width: 760px), (max-height: 400px) {
-  .qm-twin-credits { top: 8px; bottom: auto; max-height: 45%; }
+/* a narrow view: under the Memories button */
+@media (max-width: 760px) {
+  .qm-twin-credits, .stage:has(.card-panel:not([hidden])) .qm-twin-credits {
+    left: 12px; right: auto; top: calc(var(--dock-top) + 52px); bottom: auto; max-height: 45%;
+  }
+}
+/* a low one: between the moment and the controls, and beside the area map on a walk */
+@media (min-width: 761px) and (max-height: 400px) {
+  .qm-twin-credits, .stage:has(.card-panel:not([hidden])) .qm-twin-credits {
+    left: 200px; right: auto; top: auto; bottom: 56px; max-height: 45%;
+  }
+  .stage:has(.roam-surface:not([hidden])) .qm-twin-credits { left: auto; right: 124px; top: 64px; bottom: auto; }
 }
 @media (max-height: 450px) {
   .place-panel { position: fixed; right: 76px; bottom: 10px; max-height: calc(100dvh - 20px); width: min(338px, 100vw - 86px); }
@@ -354,6 +376,10 @@ body.has-assist .place { right: 0; bottom: calc(100% + 6px); }
 .roam-guide option { color: #111e29; background: white; }
 .roam-guide small { color: #ffda8d; font: inherit; font-variant-numeric: tabular-nums; }
 .roam-status { top: 82px; padding: 4px 12px; font-size: 12px; }
+/* On a local map the credit and its clock occupy the left edge below the guide. */
+.stage:has(.place-credit) .roam-status { top: 16px; left: 50%; transform: translateX(-50%); }
+.stage:has(.roam-surface:not([hidden])) .place-credit { top: 88px; }
+.stage:has(.roam-surface:not([hidden])) .place-credit ~ .qm-twin-credits { top: 122px; }
 .roam-box { position: absolute; bottom: 64px; left: 50%; transform: translateX(-50%); width: min(390px, 90%); text-align: center; }
 .roam-action, .roam-card button { border-radius: 22px; padding: 8px 17px; cursor: pointer; }
 .roam-action kbd { background: #ffda8d; color: #142332; padding: 2px 7px; margin-right: 10px; border-radius: 5px; font: bold 13px system-ui; }
@@ -427,10 +453,13 @@ body.has-assist .place { right: 0; bottom: calc(100% + 6px); }
 :where(:has(> .roam-toggle:enabled)) > .label-layer { transition: opacity .5s; }
 .is-roaming > .label-layer { opacity: 0; visibility: hidden; transition: opacity .5s, visibility 0s .5s; }
 .is-roaming :is(.hud, .web-hud, .u-controls, .place-models),
-.stage:has(.is-roaming) :is(.view-caption, .gesture-hint, .together) { display: none; }
+.stage:has(.is-roaming) :is(.view-caption, .gesture-hint, .together, .picks) { display: none; }
 @media (min-width: 761px) {
-  body.has-assist :is(.roam-toggle, .roam-map) { right: 466px; }
-  body.has-card :is(.roam-toggle, .roam-map) { right: 420px; }
+  :is(.roam-toggle, .roam-map) { right: calc(var(--beside, 0px) + 16px); }
+  .stage:has(.roam-toggle) .view-caption { max-width: calc(100% - var(--beside, 0px) - 170px); }
+}
+@media (min-width: 761px) and (max-width: 920px) {
+  body:is(.has-assist, .has-card) .caption-hint { display: none; } /* a phone's width is left */
 }
 @media (min-width: 761px) and (max-width: 860px) {
   .roam-map.is-large { --top: 80px; } /* its corner below the guide */
@@ -456,7 +485,8 @@ body.has-assist .place { right: 0; bottom: calc(100% + 6px); }
   -webkit-touch-callout: none;
   -webkit-user-select: none;
 }
-.roam-stick, .roam-fast, .roam-brake, .roam-jump {
+.roam-stick, .roam-fast, .roam-brake, .roam-jump, .roam-bring, .roam-crouch, .roam-prone,
+.roam-eyes {
   position: absolute;
   bottom: var(--foot);
   border-radius: 99px;
@@ -486,14 +516,41 @@ body.has-assist .place { right: 0; bottom: calc(100% + 6px); }
   box-shadow: 0 1px 6px #0005;
   pointer-events: none;
 }
-.roam-fast, .roam-brake, .roam-jump {
+.roam-fast, .roam-brake, .roam-jump, .roam-bring, .roam-crouch, .roam-prone {
   right: var(--edge);
   width: 90px;
   min-height: 48px;
 }
 .roam-fast { bottom: calc(var(--foot) + 4px); }
 .roam-brake, .roam-jump { bottom: calc(var(--foot) + 60px); }
-.roam-stick.is-held span, :is(.roam-fast, .roam-brake, .roam-jump).is-held {
+.roam-bring { right: var(--edge, 14px); bottom: calc(var(--foot, 18px) + 228px); }
+.roam-eyes {
+  left: var(--edge, 14px);
+  bottom: calc(var(--foot, 18px) + var(--pad, 120px) + 10px);
+  min-height: 46px;
+  width: var(--pad, 120px);
+}
+@media (min-width: 950px) {
+  .roam-surface:not(.is-touch):has(.roam-eyes[aria-pressed="true"]):has(.on-bike)
+    > :is(span, .roam-box) {
+    transform: none;
+    left: 16px;
+    text-align: left;
+    max-width: 22%;
+    text-wrap: balance;
+  }
+  .roam-surface:not(.is-touch):has(.roam-eyes[aria-pressed="true"]) > .on-bike {
+    bottom: 105px;
+  }
+}
+.roam-surface:not(.is-touch) :is(.roam-bring, .roam-eyes):not(:focus) {
+  clip-path: inset(50%);
+  pointer-events: none;
+}
+.roam-crouch { bottom: calc(var(--foot) + 116px); }
+.roam-prone { bottom: calc(var(--foot) + 172px); }
+.roam-stick.is-held span, :is(.roam-fast, .roam-brake, .roam-jump).is-held,
+:is(.roam-crouch, .roam-prone, .roam-eyes)[aria-pressed="true"] {
   color: #142332;
   background: var(--amber-text);
 }
@@ -506,6 +563,7 @@ body.has-assist .place { right: 0; bottom: calc(100% + 6px); }
 }
 .roam-surface.is-touch > span {
   bottom: calc(var(--foot) + 8px);
+  font-size: 11px;
   max-width: 118px;
   margin-inline: auto;
   padding: 6px;
@@ -533,6 +591,7 @@ body.has-assist .place { right: 0; bottom: calc(100% + 6px); }
 .is-touch .roam-card p { overscroll-behavior: contain; }
 .is-touch .roam-card button { max-width: 100%; }
 .is-touch:has(.roam-card:not([hidden])) .roam-action { flex: none; }
+.is-touch:has(.roam-card:not([hidden])) .roam-eyes { bottom: var(--foot); }
 .is-touch :is(button, select) {
   min-width: 44px;
   min-height: 44px;
@@ -578,6 +637,11 @@ body:has(.is-roaming > .is-touch) {
 }
 .is-touch .roam-status { top: 100px; max-width: calc(100% - 158px); }
 .is-touch .roam-map { --top: 64px; width: 120px; height: 120px; }
+/* Keep the map attribution clear of the crouch and jump buttons. */
+.stage:not(:has(.place-credit)):has(.roam-surface.is-touch:not([hidden])) .qm-twin-credits {
+  right: 122px;
+  max-width: min(34rem, 100% - 264px);
+}
 @media (max-width: 600px) {
   .is-touch .roam-map.is-large { --top: 140px; }
   .roam-surface.is-touch .roam-box:has(.roam-card:not([hidden])) {
@@ -588,6 +652,16 @@ body:has(.is-roaming > .is-touch) {
 @media (max-height: 700px) {
   body:has(.is-roaming > .is-touch) { grid-template-rows: 1fr; }
   body:has(.is-roaming > .is-touch) :is(.topbar, .timebar) { display: none; }
+}
+/* Two columns of actions need space for the hint between them and the stick. */
+@media (max-height: 560px) and (min-width: 454px) {
+  .roam-bring { bottom: calc(var(--foot) + 116px); right: calc(var(--edge) + 98px); }
+  .roam-crouch, .roam-prone { right: calc(var(--edge) + 98px); }
+  .roam-crouch { bottom: calc(var(--foot) + 60px); }
+  .roam-prone { bottom: calc(var(--foot) + 4px); }
+  .roam-surface.is-touch:has(.roam-prone:not([hidden])) > :is(.roam-box, span) {
+    right: calc(var(--edge) + 196px);
+  }
 }
 @media (max-height: 560px) {
   .roam-surface.is-touch { --pad: 104px; --foot: 12px; }
@@ -601,5 +675,187 @@ body:has(.is-roaming > .is-touch) {
     bottom: 12px;
     max-height: calc(100% - 148px);
   }
+  .is-touch:has(.roam-card:not([hidden])) .roam-eyes { left: auto; right: var(--edge); }
   .is-touch:has(.roam-card:not([hidden])) > span { display: none; }
+}
+@media (max-width: 355px) {
+  .roam-surface.is-touch { --pad: clamp(84px, 100vw - 236px, 104px); --edge: 6px; }
+}
+
+/* Memories in the web. The dialog keeps its own scroll and keyboard focus. */
+.recall-dock, .recall-note {
+  position: absolute; top: 12px; left: 50%; transform: translateX(-50%); z-index: 6;
+  display: flex; align-items: center; border: 1px solid var(--panel-line-strong);
+  border-radius: 24px; color: var(--text); background: var(--panel-solid);
+  box-shadow: 0 3px 14px #0003; font: 600 13px/1.4 var(--font);
+}
+.recall-note {
+  top: 62px; max-width: min(380px, 75%); max-height: 28%; overflow: auto;
+  padding: 12px 16px; text-align: left; overflow-wrap: anywhere;
+}
+.recall-panel, .recall-dock { font-variant-numeric: tabular-nums; }
+:is(.recall-panel, .recall-dock) button {
+  padding: 0; background: none; border: none; color: inherit;
+  font: inherit; cursor: pointer; border-radius: 8px;
+}
+.recall-dock .recall-launch {
+  padding: 0 14px; height: 34px; display: flex; align-items: center; gap: 9px;
+}
+.recall-launch::before {
+  content: ""; width: 13px; height: 9px; border: 1.5px solid currentColor;
+  border-radius: 3px; box-shadow: -3px -3px 0 -1px var(--panel-solid), -4px -4px currentColor;
+  transform: rotate(-6deg) translateY(1px); color: var(--ink);
+}
+.recall-dock .recall-reset {
+  width: 32px; font-size: 20px; color: var(--amber-text); height: 34px;
+}
+.recall-dock:has(.recall-reset:not([hidden])) { border-color: var(--amber-text); }
+.recall-dock .recall-launch:hover, .recall-dock .recall-reset:hover { color: var(--ink); }
+.recall-panel {
+  position: fixed; inset: auto; margin: 0; padding: 0; width: 404px; height: 614px;
+  color: var(--text); font: 14px/1.45 var(--font); background: var(--panel-solid);
+  border: 1px solid var(--panel-line-strong); border-radius: var(--r-lg);
+  box-shadow: 0 12px 48px #0006, 0 2px 8px #0003; overflow: hidden;
+}
+.recall-panel[open] { display: flex; flex-direction: column; }
+.recall-panel::backdrop { background: #03131714; }
+.recall-bar, .recall-heading, .recall-presets, .recall-names, .recall-people {
+  display: flex; align-items: center; gap: 6px;
+}
+.recall-bar { padding: 10px 12px 6px 18px; }
+.recall-count { font-size: 18px; margin-right: auto; }
+.recall-panel .recall-close { width: 32px; height: 32px; font-size: 22px; line-height: 1; }
+.recall-panel .recall-clear { font-size: 12px; color: var(--ink); padding: 8px; }
+.recall-panel .recall-clear:disabled { visibility: hidden; }
+.recall-panel button:hover { background-color: var(--hover); }
+.recall-filters { padding: 0 18px; flex: none; }
+.recall-heading { justify-content: space-between; min-height: 30px; }
+.recall-title {
+  font-size: 11px; letter-spacing: .09em; text-transform: uppercase; color: var(--muted);
+}
+.recall-search {
+  font: inherit; font-size: 13px; padding: 5px 10px; border: 1px solid var(--panel-line);
+  width: 56%; border-radius: 8px; color: var(--text); background: var(--space);
+}
+.recall-search::placeholder { color: var(--muted); }
+.recall-names {
+  flex-wrap: wrap; overflow: auto; max-height: 108px; padding: 4px; margin: 0 -4px 8px;
+  overscroll-behavior: contain; scrollbar-width: thin;
+}
+.recall-panel :is(.recall-chip, .recall-period, .recall-more) {
+  font-size: 13px; font-weight: 540; border: 1px solid var(--panel-line-strong);
+  padding: 4px 10px; line-height: 20px; border-radius: 20px;
+  max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.recall-chip::before, .recall-name::before {
+  content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--who);
+  margin-right: 6px; display: inline-block; vertical-align: 1px;
+}
+.recall-chip::before { outline: 1px solid var(--panel-line-strong); }
+.recall-chip[aria-pressed=true]::before {
+  outline: 1px solid var(--who); outline-offset: 2px;
+}
+.recall-panel button[aria-pressed=true] {
+  background-color: var(--amber-soft); color: var(--amber-text); border-color: var(--amber);
+}
+.recall-panel .recall-chip[aria-pressed=true] { font-weight: 750; }
+.recall-dates { font-size: 12px; color: var(--text); }
+.recall-presets { gap: 4px; }
+.recall-panel .recall-period { flex: 1 1 auto; padding: 4px 2px; font-size: 12px; }
+/* Leave a thumb's width between the two hit areas even on a single day. */
+.recall-track { --size: 20px; position: relative; height: 38px; }
+.recall-track::before {
+  content: ""; position: absolute; inset: 17px var(--size); border-radius: 3px;
+  --low: calc(var(--from) - var(--size) / 2);
+  --high: calc(var(--to) + var(--size) / 2);
+  --rail: color-mix(in srgb, var(--text) 22%, var(--panel-solid));
+  background: linear-gradient(to right, var(--rail) var(--low),
+    var(--amber) var(--low), var(--amber) var(--high), var(--rail) var(--high));
+}
+.recall-track input {
+  position: absolute; inset: 0; width: calc(100% - var(--size)); appearance: none; margin: 0;
+  background: transparent; pointer-events: none;
+}
+.recall-track .recall-to { left: var(--size); }
+.recall-track input::-webkit-slider-thumb {
+  appearance: none; pointer-events: auto; cursor: grab; width: var(--size); height: var(--size);
+  border-radius: 50%; background: var(--amber-text); border: 2px solid var(--panel-solid);
+}
+.recall-track input::-moz-range-thumb {
+  box-sizing: border-box; pointer-events: auto; cursor: grab;
+  width: var(--size); height: var(--size);
+  border-radius: 50%; background: var(--amber-text); border: 2px solid var(--panel-solid);
+}
+.recall-track input:focus-visible { z-index: 1; }
+.recall-list {
+  overflow: auto; overscroll-behavior: contain; flex: auto; min-height: 0;
+  border-top: 1px solid var(--panel-line-strong); padding: 12px; scrollbar-width: thin;
+}
+.recall-card {
+  position: relative; background: var(--hover); border: 1px solid var(--panel-line);
+  border-radius: var(--r); margin-bottom: 9px; overflow-wrap: anywhere;
+}
+.recall-card:hover, .recall-card:focus-within { border-color: var(--ink); }
+.recall-card .recall-go { display: block; width: 100%; padding: 12px 14px; text-align: left; }
+.recall-day { display: block; color: var(--amber-text); font-size: 12px; padding-right: 66px; }
+.recall-text { display: block; white-space: pre-wrap; margin: 6px 0 8px; text-align: start; }
+.recall-people { flex-wrap: wrap; font-size: 12px; gap: 4px 10px; }
+.recall-name { color: var(--text); }
+.recall-card .recall-source {
+  position: absolute; top: 3px; right: 4px; font-size: 12px; color: var(--ink); padding: 9px;
+}
+.recall-empty { color: var(--muted); font-size: 13px; margin: 8px; }
+/* Follow the paper, ink and links of the three illustrated card panels. */
+:is(.skin-isles, .skin-pixel, .skin-comic) :is(.recall-dock, .recall-panel) {
+  --panel-solid: var(--isl-cream, var(--px-paper, var(--c-sheet)));
+  --text: var(--isl-ink, var(--px-ink, var(--c-ink)));
+  --muted: var(--isl-text-2, var(--px-stone, var(--c-ink-soft)));
+  --ink: var(--isl-lake, var(--px-mint-text, var(--c-tag)));
+  --panel-line: var(--isl-rule, var(--px-violet, var(--c-ink-soft)));
+  --panel-line-strong: var(--text);
+  --space: white; --hover: var(--space); --amber: var(--text);
+  --amber-text: var(--text);
+  --amber-soft: var(--isl-gold, var(--px-gold, var(--c-narration)));
+  border: 2px solid var(--text); box-shadow: 4px 4px 0 var(--text);
+  color-scheme: light;
+}
+:is(.skin-pixel, .skin-comic) :is(.recall-dock, .recall-panel) {
+  --r: 2px; border-radius: var(--r);
+}
+:is(.skin-pixel, .skin-comic) .recall-panel :is(button, input) { border-radius: var(--r); }
+.skin-comic .recall-count { font-family: var(--c-letter); font-style: italic; }
+.skin-pixel .recall-count { font-family: var(--mono); }
+/* Where the top row has no room for the button it stands at the left, below what is there. */
+.stage { --picks-top: 58px; --dock-top: max(76px, var(--picks-top) + var(--picks-high, 0px) + 8px); }
+.stage:has(.is-roaming) { --dock-top: 144px; }
+@media (max-width: 720px) {
+  .stage:not(:has(.roam-toggle)) { --picks-top: 34px; } /* only the title stands above the row */
+}
+@media (min-width: 1121px) {
+  body:is(.has-assist, .has-card) .recall-dock { left: calc(50% - 205px); }
+}
+body.has-assist.has-card .recall-dock { top: var(--dock-top); left: 16px; transform: none; }
+@media (min-width: 841px) and (max-width: 1120px) {
+  body:is(.has-assist, .has-card) .recall-dock {
+    top: var(--dock-top); left: 16px; transform: none;
+  }
+}
+@media (max-width: 840px) {
+  .recall-dock { left: 10px; top: var(--dock-top); transform: none; }
+  .recall-dock .recall-launch { padding: 0 10px; font-size: 12px; }
+}
+@media (pointer: coarse) {
+  .recall-track { --size: 26px; }
+  .recall-panel .recall-chip, .recall-panel .recall-period { min-height: 38px; }
+  .recall-search { font-size: 16px; }
+  .recall-names { max-height: 90px; }
+}
+@media (max-width: 400px) {
+  .recall-filters { padding-inline: 12px; }
+  .recall-panel .recall-period { font-size: 11px; }
+}
+@media (max-height: 495px) {
+  .recall-panel[open] { overflow-y: auto; overscroll-behavior: contain; }
+  .recall-list { min-height: 175px; }
+  .recall-names { max-height: 54px; }
 }

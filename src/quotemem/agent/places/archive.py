@@ -111,7 +111,8 @@ import zipfile
 import zlib
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, BinaryIO, cast
 
@@ -122,7 +123,9 @@ MAX_BYTES = 120_000_000
 MAX_MANIFEST = 1024 * 1024
 BLOCK = 256 * 1024
 ROOT_FILES = {"pack.json", "trees.json", "things.json", "SOURCES.json", "ATTRIBUTION.md"}
-TYPES = {"mesh": ".glb", "tex": ".webp", "light": ".webp"}
+TYPES: dict[str, str | tuple[str, ...]] = {
+    "mesh": ".glb", "tex": ".webp", "light": ".webp", "props": (".glb", ".webp"),
+}
 
 
 def places_directory(root: Path) -> Path:
@@ -151,19 +154,25 @@ class Pack:
     manifest: str
     credit: str
 
+    @property
+    def bundled(self) -> bool:
+        return self == LYON and BUNDLE.is_file()
 
-LYON = Pack(
-    "lyon-bellecour",
-    "2-2.0",
-    "https://github.com/QuoteMem/QuoteMem/releases/download/"
-    "lyon-bellecour-2-2.0/lyon-bellecour-2-2.0.zip",
-    50404631,
-    96781750,
-    "31901c99a12c2454233e07c1bad67231e3758a6b6abe011a9829d02674b6a071",
-    "43f685df90447d78c5de7bca0c884117dcf13b11dcf1fa29e1f6601c05b2f29a",
-    "Métropole de Lyon and IGN, 2018 to 2026",
-)
+
+BUNDLE = Path(__file__).with_name("preset.zip")
+LYON = Pack(**json.loads(BUNDLE.with_suffix(".json").read_bytes()))
 PACKS = {LYON.name: LYON}
+WATERFRONT_PACK = Pack(
+    name="waterfront", version="2-1.0",
+    url="https://github.com/QuoteMem/QuoteMem/releases/download/"
+        "waterfront-2-1.0/waterfront-2-1.0.zip",
+    size=1_125_618, installed=2_075_382,
+    sha256="92944963a8a39d01623190869e155cbc49fd280d6fcaa0b4985b76fc118eb868",
+    manifest="aa441174ac3fdd8446598d07b8de5ecb34b7234c40d6c194aab237a80f839fc4",
+    credit="Street furniture from Poly Haven, CC0 1.0",
+)
+if LYON.bundled:
+    PACKS[WATERFRONT_PACK.name] = WATERFRONT_PACK
 
 
 class PlaceRefusal(ValueError):
@@ -467,14 +476,66 @@ def installed_size(root: Path, pack: Pack, *, verify: bool = False) -> int:
         raise PlaceRefusal("checksum") from error
 
 
+@lru_cache(maxsize=1)
+def _inventory(
+    pack: Pack, path: Path, identity: tuple[int, ...],
+) -> tuple[bytes, dict[str, tuple[int, str]]]:
+    """Retain only the small manifest while the package file stays unchanged."""
+    with path.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        if identity[0] != pack.size or digest != pack.sha256:
+            raise PlaceRefusal("checksum")
+        with zipfile.ZipFile(stream) as archive:
+            raw = archive.read(pack.name + "/pack.json")
+            return raw, _manifest(pack, raw)
+
+
+def bundled_files(pack: Pack) -> tuple[bytes, dict[str, tuple[int, str]]]:
+    info = BUNDLE.stat()
+    return _inventory(pack, BUNDLE, (info.st_size, info.st_ino, *_times(info)))
+
+
+def managed_download(root: Path, pack: Pack, folder: Path) -> bool:
+    """Recognise a complete service download, including one from an earlier release."""
+    fs.validate_private_path(folder, directory=True)
+    old = replace(pack, sha256=folder.name)
+    data = _read(root, old, "pack.json", MAX_MANIFEST)
+    doc = json.loads(data)
+    old = replace(old, version=doc["version"], manifest=hashlib.sha256(data).hexdigest(),
+                  installed=len(data) + sum(entry["bytes"] for entry in doc["files"]))
+    files = _manifest(old, data)
+    stamp = json.loads(_read(root, old, ".verified", 64 * 1024))
+    if not isinstance(stamp, dict) or stamp.keys() != files.keys():
+        return False
+    # A pack has at most one level of folders. Never descend into unrelated data.
+    expected = {Path(name) for name in files} | {Path(".verified")}
+    parents = {item.parent for item in expected}
+    expected.update(parents - {Path(".")})
+    for parent in parents:
+        fs.validate_private_path(folder / parent, directory=True)
+        if any(item.relative_to(folder) not in expected for item in (folder / parent).iterdir()):
+            return False
+    _installed(root, old, verify=True)
+    return True
+
+
 def asset(root: Path, pack: Pack, path: str) -> tuple[bytes, str]:
     """Return a named asset and its content digest from a published generation."""
     if not _allowed(path):
         raise PlaceRefusal("refused")
-    data, files, _ = _installed(root, pack)
+    bundled = pack.bundled
+    if bundled:
+        data, files = bundled_files(pack)
+    else:
+        data, files, _ = _installed(root, pack)
     if path not in files:
         raise PlaceRefusal("refused")
     length, digest = files[path]
-    if path != "pack.json":
+    if path != "pack.json" and bundled:
+        with zipfile.ZipFile(BUNDLE) as archive:
+            data = archive.read(pack.name + "/" + path)
+        if len(data) != length or hashlib.sha256(data).hexdigest() != digest:
+            raise PlaceRefusal("checksum")
+    elif path != "pack.json":
         data = _read(root, pack, path, length, digest)
     return data, digest

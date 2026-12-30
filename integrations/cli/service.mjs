@@ -85,6 +85,20 @@ export const needsKey = (url) => !isLoopbackUrl(url ?? '');
 
 // Do this before saving even if the user skips the online check.
 export function fitsStore(dataDir, values, previous) {
+  // Setup can save without running the service check. Respect its folder marker here too.
+  try {
+    let folder = path.resolve(dataDir);
+    const optional = { throwIfNoEntry: false };
+    while (path.dirname(folder) !== folder && !fs.lstatSync(folder, optional)) {
+      folder = path.dirname(folder);
+    }
+    for (let dir = fs.realpathSync(folder); ; dir = path.dirname(dir)) {
+      if (fs.statSync(path.join(dir, 'quotemem-demo'), optional)?.isFile()) return false;
+      if (path.dirname(dir) === dir) break;
+    }
+  } catch {
+    return false;
+  }
   const local = values.QUOTEMEM_EMBED_PROVIDER === 'local';
   if (!local && word(previous.QUOTEMEM_EMBED_PROVIDER) !== 'local') return true;
   if (local && (word(previous.QUOTEMEM_EMBED_COMMAND) || !flag(previous.QUOTEMEM_EMBED_SEND_DIMENSIONS, true))) return false;
@@ -768,10 +782,21 @@ export function appendPluginReport(target, env) {
  * `launcherOptions`: serviceLauncher's options (tests).
  */
 export async function runServiceCommand(command, argv, { env = process.env, stdio = 'inherit', release, exact = false, launcherOptions = {} } = {}) {
-  const { launchEnvironment, namingFile, readServiceEnv, serviceEnvironment, serviceLauncher, servicePaths } = await core('autostart.mjs');
+  const {
+    dataDirOf, launchEnvironment, namingFile, readServiceEnv, serviceEnvironment,
+    serviceLauncher, servicePaths,
+  } = await core('autostart.mjs');
+  const standalone = command === 'sample';
   const serviceEnv = readServiceEnv(env);
   const client = !exact && CLIENT_COMMANDS.has(command) ? await clientEnvironment(env, serviceEnv, argv) : null;
-  const runEnv = namingFile(exact ? serviceEnvironment(env, serviceEnv) : client?.env ?? { ...env, ...(serviceEnv ?? {}) }, servicePaths(env).envFile);
+  // Supply only the exclusion path, never the personal service's provider settings.
+  const runEnv = standalone ? {
+    ...serviceEnvironment(env, {}),
+    QUOTEMEM_DATA_DIR: unset(serviceEnv?.QUOTEMEM_DATA_DIR)
+      ? dataDirOf(env) : dataDirOf(serviceEnvironment(env, serviceEnv), servicePaths(env).dir),
+  } : namingFile(
+    exact ? serviceEnvironment(env, serviceEnv) : client?.env ?? { ...env, ...(serviceEnv ?? {}) },
+    servicePaths(env).envFile);
   if (client) argv = client.argv;
   delete runEnv.QUOTEMEM_FLUSHER_SETTINGS;
   const launcher = serviceLauncher(runEnv, { release, extra: command === 'bench' ? 'bench' : null, ...launcherOptions });
@@ -785,6 +810,7 @@ export async function runServiceCommand(command, argv, { env = process.env, stdi
   const offline = command === 'format' && launcher.kind === 'uvx' ? ['--offline'] : [];
   const child = spawn(launcher.command, [...offline, ...launcher.args, command, ...argv], {
     stdio: explain ? ['inherit', 'inherit', 'pipe'] : stdio,
+    windowsHide: standalone,
     env: launchEnvironment(launcher, runEnv),
   });
   if (explain) {
@@ -1136,7 +1162,7 @@ export async function cmdSetup(flags, { env = process.env, input = process.stdin
 
   const storeDir = dataDirOf(serviceEnvironment(env, previous), paths.dir);
   if (!fitsStore(storeDir, values, previous)) {
-    echo.write(`Settings unchanged: the memory store in ${storeDir} was made with another embedding model. Move it with \`quotemem rebuild\`, or set QUOTEMEM_DATA_DIR to a new folder. A local model also needs QUOTEMEM_EMBED_COMMAND and QUOTEMEM_EMBED_SEND_DIMENSIONS removed.\n`);
+    echo.write(`Settings unchanged. Choose a personal store outside the demo folder. If ${storeDir} uses another embedding model, move it with \`quotemem rebuild\`, or set QUOTEMEM_DATA_DIR to a new folder. A local model also needs QUOTEMEM_EMBED_COMMAND and QUOTEMEM_EMBED_SEND_DIMENSIONS removed.\n`);
     return 2;
   }
   const local = values.QUOTEMEM_EMBED_PROVIDER === 'local';

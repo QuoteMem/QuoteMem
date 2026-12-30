@@ -153,11 +153,13 @@ class _Service:
 
     def __init__(self, options: argparse.Namespace) -> None:
         from quotemem.agent.client import is_local, service_token, service_url
+        from quotemem.agent.demo_control import check_folder
         from quotemem.agent.export import check_stopped_store
         from quotemem.agent.settings import default_data_dir
 
         self.data_dir = (cast(Path | None, options.data_dir)
                          or default_data_dir(os.environ)).expanduser()
+        check_folder(self.data_dir, demo=False)
         self.url = service_url(cast(str | None, options.url), os.environ, self.data_dir)
         if is_local(self.url):
             check_stopped_store(self.data_dir)

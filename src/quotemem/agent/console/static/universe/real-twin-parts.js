@@ -135,7 +135,13 @@ export const PARTS = {
     float afar = smoothstep( 0.085, 0.20, max( fx, fy ) ); diffuseColor.rgb = mix( diffuseColor.rgb, vec3( 0.155, 0.150, 0.140 ), 0.68 * afar );
     qmPaneGlass = ( 1.0 - f ) * ( 1.0 - val ) * ( 1.0 - 0.7 * afar );
     // after dark somebody is at home behind one window in three, and most shops leave a light on
-    float on = shop > 0.5 ? step( 0.35, qmHash( seed * 23.7 + 0.3 ) ) * 0.8 : step( 0.66, qmHash( seed * 19.3 + 0.7 ) ) * ( 0.45 + 0.55 * qmHash( seed * 31.1 ) );
+    #ifdef QM_CHRISTMAS
+      const float away = 0.34;
+    #else
+      const float away = 0.66;
+    #endif
+    float on = shop > 0.5 ? step( 0.35, qmHash( seed * 23.7 + 0.3 ) ) * 0.8
+      : step( away, qmHash( seed * 19.3 + 0.7 ) ) * ( 0.45 + 0.55 * qmHash( seed * 31.1 ) );
     float early = shop > 0.5 ? step( 0.45, qmHash( seed * 23.7 + 0.3 ) ) * 0.55 : step( 0.915, qmHash( seed * 19.3 + 0.7 ) ); // and at a low sun the first few
     qmPaneRoom = lit; on = on * uQmLamp + early * 0.46 * smoothstep( 0.27, 0.12, uQmSunF.y ) * smoothstep( -0.02, 0.06, uQmSunF.y );
     qmPaneLamp = on * qmPaneGlass * ( 1.0 - 0.45 * sheer ) * ( 1.0 - 0.6 * blind ) * mix( 0.6, 1.0, smoothstep( 0.0, h, y ) );

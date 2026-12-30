@@ -342,9 +342,7 @@ function memoryCard(panel, state, m, onClose) {
   // Back to the console's memory table, with this memory's detail open (same tab: the sign-in stays;
   // framed over the console, the console closes the frame and opens it, data.js toConsole).
   const actions = el("div", "card-actions");
-  actions.appendChild(linkButton(t("card.open_table"), () => {
-    toConsole("../#memories?memory=" + encodeURIComponent(m.id));
-  }, "btn ghost", "table"));
+  actions.appendChild(linkButton(t("card.open_table"), () => openMemory(m), "btn ghost", "table"));
   // Ask the assistant about this memory, here: its panel opens beside the view (assist.js).
   actions.appendChild(linkButton(t("card.ask"), () => {
     openAssistant({ memoryId: m.id, label: m.statement, saidMs: m.told_at_ms, title: t("card.ask") });
@@ -495,7 +493,7 @@ function figureRow(panel, state, e) {
   const pictures = el("div", "figure-pictures");
   const named = pet && look === "real";
   if (named) { pictures.classList.add("figure-named"); }
-  const columns = Math.min(initial.count, 6);
+  const columns = Math.min(initial.count, look === "real" && !pet ? 5 : 6);
   pictures.style.gridTemplateColumns = "repeat(" + columns + ", minmax(0, 1fr))";
   const picks = Array.from({ length: initial.count }, (_, index) => {
     const { key, position } = preview(look, initial.species, index);
@@ -521,7 +519,8 @@ function figureRow(panel, state, e) {
       : lastChosen(state.figures.user, e.id) === null;
     auto.setAttribute("aria-pressed", String(automatic));
     picks.forEach((b, i) => b.setAttribute("aria-pressed", String(now.index === i)));
-    const random = e.type === "person" && automatic && state.figures.words(e.id) === undefined;
+    const random = e.type === "person" && automatic && state.figures.words(e.id) === undefined
+      && !now.child;
     if (random && !note.parentNode) {
       row.appendChild(note);
       row.setAttribute("aria-describedby", note.id);
@@ -582,6 +581,9 @@ function entityCard(panel, state, e, onClose) {
     personActions(panel, data, e, state.figures.user, el, linkButton);
   }
   const figure = (e.id === "user" || f.mine.length) && figuresOf(state, e) ? figureRow(panel, state, e) : null;
+  if (e.id === "user" || f.mine.length) {
+    state.portraits?.card(panel, { subject_id: e.id, type: e.type, name: data.fullName(e.id) });
+  }
   if (!f.mine.length) { panel.appendChild(el("p", "card-note", t("card.none"))); return figure; }
 
   const dates = el("dl", "card-dates");
@@ -628,6 +630,10 @@ function entityCard(panel, state, e, onClose) {
 /* Render the card for the current selection, or update it in place when only the numbers
    moved. Returns nothing; keeps its own state on the panel. */
 const cardState = new WeakMap(); // panel → {key, update}
+export function openMemory(m) {
+  toConsole("../#memories?memory=" + encodeURIComponent(m.id));
+}
+
 export function renderCard(panel, state, onClose) {
   const sel = state.selection;
   if (!sel) { clear(panel); cardState.delete(panel); return; }

@@ -14,6 +14,18 @@
 
 import * as THREE from "./three.js";
 
+// After the site settles, fixed meshes keep their world transform through every pass.
+// Instance matrices (including boats and moving trees) remain independent.
+export function keepTransforms(...roots) {
+  for (const root of roots) {
+    if (!root) { continue; }
+    root.updateWorldMatrix(true, true);
+    root.traverse(o => {
+      if (o.isMesh && !o.matrixAutoUpdate) { o.matrixWorldAutoUpdate = false; }
+    });
+  }
+}
+
 export function createCuller(camera) {
   const entries = new Set();
   const frustum = new THREE.Frustum(); const last = new THREE.Matrix4().makeScale(0, 0, 0); const now = new THREE.Matrix4();

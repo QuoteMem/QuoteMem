@@ -214,6 +214,10 @@ test('the page: guarded by Host, the one-time code and Origin; save writes the s
   assert.equal(html.status, 200);
   assert.match(html.headers['content-security-policy'], /script-src 'self'/);
   assert.match(html.text, /setup\.js/);
+  assert.match(html.text, /src="\/logo\.svg"/);
+  const mark = await call(page, '/logo.svg');
+  assert.equal(mark.headers['content-type'], 'image/svg+xml');
+  assert.match(mark.text, /prefers-color-scheme: dark/);
   assert.equal((await call(page, '/api/state', { code: 'f'.repeat(64) })).status, 403, 'a wrong code is refused');
   assert.equal((await call(page, '/api/state', { host: `localhost:${page.port}` })).status, 421, 'another Host is refused');
   assert.equal((await call(page, '/api/check', { body: {}, origin: 'http://evil.example' })).status, 403, 'another Origin is refused');

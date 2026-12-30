@@ -20,6 +20,13 @@ const TEXT = {
     permission: 'QuoteMem cannot replace this app. '
       + 'Install it in a writable folder or ask your administrator.',
     intro: 'QuoteMem gives your AI apps a long-term memory that stays on this computer. Choose the models, connect your apps, and save.',
+    sampleTitle: 'Demo mode',
+    sampleHint: 'Explore sample memories in Parallel City. No key needed. '
+      + 'Changes stay in a separate folder. Local search downloads about 667 MB once.',
+    sample: 'Open demo',
+    sampleOpening: 'Opening demo mode…',
+    sampleBlocked: 'Allow pop-ups for this page, then try again.',
+    sampleFailed: 'Could not open the demo. Close any other demo window and try again.',
     models: 'Models',
     presetFast: 'Fast (recommended): DeepSeek V4.1 Flash with thinking off, Qwen3.7 embeddings. Saves memories in seconds.',
     presetDefault: 'Careful: the same models with thinking on. Slower and costs more.',
@@ -31,7 +38,7 @@ const TEXT = {
     minutes: '{n} min', seconds: '{n} s',
     presetLocal: 'Local Qwen3 0.6B embeddings (about 665 MB on first use). DeepSeek chat still uses Model Studio.',
     localChoice: 'Run Qwen3 0.6B embeddings here (about 665 MB download)',
-    localBinding: 'Your memory store was made with another embedding model. Rebuild it for this one with `quotemem rebuild` first. A local model also needs QUOTEMEM_EMBED_COMMAND and QUOTEMEM_EMBED_SEND_DIMENSIONS removed.',
+    localBinding: 'Choose a personal store outside the demo folder. If the store uses another embedding model, rebuild it with `quotemem rebuild` first. A local model also needs QUOTEMEM_EMBED_COMMAND and QUOTEMEM_EMBED_SEND_DIMENSIONS removed.',
     presetCustom: 'Custom: your own OpenAI-compatible endpoints',
     key: 'Alibaba Cloud Model Studio (Bailian) API key',
     keySaved: 'A key is saved. Leave this empty to keep it.',
@@ -169,6 +176,13 @@ const TEXT = {
     stopUpdates: '如需关闭，请在控制台设置的服务一栏关闭自动更新。',
     permission: 'QuoteMem 无法替换这个应用。请安装到可写的文件夹，或联系管理员。',
     intro: 'QuoteMem 为你的 AI 应用提供长期记忆，记忆只保存在这台电脑上。选好模型、连接应用，然后保存。',
+    sampleTitle: '示例模式',
+    sampleHint: '在镜城里体验示例记忆，无需密钥。所有改动都保存在单独的文件夹里。'
+      + '本地搜索首次使用需下载约 667 MB。',
+    sample: '打开示例',
+    sampleOpening: '正在打开示例模式……',
+    sampleBlocked: '请允许此页面打开弹窗，然后重试。',
+    sampleFailed: '示例模式打不开。请先关闭其他示例窗口，再试一次。',
     models: '模型',
     presetFast: '快速（推荐）：DeepSeek V4.1 Flash（不思考）+ Qwen3.7 向量模型，几秒内存好记忆。',
     presetDefault: '细致：同样的模型，打开思考。更慢，费用更高。',
@@ -180,7 +194,7 @@ const TEXT = {
     minutes: '{n} 分钟', seconds: '{n} 秒',
     presetLocal: '本机运行 Qwen3 0.6B 向量模型（首次下载约 665 MB）。DeepSeek 对话仍使用百炼。',
     localChoice: '在本机运行 Qwen3 0.6B 向量模型（下载约 665 MB）',
-    localBinding: '已有的记忆库使用的是另一个向量模型。请先运行 `quotemem rebuild` 为新模型重建记忆库。使用本机模型时，还需移除 QUOTEMEM_EMBED_COMMAND 和 QUOTEMEM_EMBED_SEND_DIMENSIONS。',
+    localBinding: '请选择示例文件夹以外的个人记忆库。如果已有的记忆库使用的是另一个向量模型，请先运行 `quotemem rebuild` 为新模型重建记忆库。使用本机模型时，还需移除 QUOTEMEM_EMBED_COMMAND 和 QUOTEMEM_EMBED_SEND_DIMENSIONS。',
     presetCustom: '自定义：你自己的 OpenAI 兼容接口',
     key: '阿里云百炼（Model Studio）API Key',
     keySaved: '已保存一个 Key，留空则保留。',
@@ -321,7 +335,7 @@ const chosen = {};
 let marked = [];
 const shown = new Map();
 // What runs: one at a time, as the server takes them. A save that finished stays here: the page is done with.
-const running = { check: false, save: false };
+const running = { check: false, save: false, sample: false };
 
 const $ = (id) => document.getElementById(id);
 const t = (name, vars = {}) => (TEXT[lang][name] ?? TEXT.en[name] ?? name).replace(/\{(\w+)\}/g, (_, k) => String(vars[k] ?? ''));
@@ -411,8 +425,8 @@ function closeLabel(name) {
 
 /** A running check or save keeps the server busy: what it would refuse is off until then. */
 function showRunning() {
-  const busy = closed || !state || running.check || running.save;
-  for (const id of ['check', 'uninstall', 'uninstallGo']) $(id).disabled = busy;
+  const busy = closed || !state || running.check || running.save || running.sample;
+  for (const id of ['check', 'uninstall', 'uninstallGo', 'sample']) $(id).disabled = busy;
   $('save').disabled = busy || Boolean(state?.transient);
 }
 
@@ -623,6 +637,39 @@ function followProgress(id, tell, fallback = 'localWait') {
     on = false;
     box.setAttribute('aria-busy', 'false');
   };
+}
+
+async function visitSample() {
+  const tell = (name) => show('sampleStatus', (box) => {
+    box.textContent = name ? t(name) : '';
+    box.className = name && name !== 'sampleOpening' ? 'bad' : '';
+  });
+  // Open on the click so the browser keeps the setup form and allows the new window.
+  const page = window.open('about:blank', '_blank');
+  if (!page) return tell('sampleBlocked');
+  page.opener = null;
+  page.document.documentElement.lang = document.documentElement.lang;
+  page.document.title = t('sampleTitle');
+  page.document.head.append(el('link', {
+    rel: 'stylesheet', href: location.origin + '/setup.css',
+  }));
+  page.document.body.append(el('main', {
+    role: 'status', class: 'sample-wait', text: t('sampleOpening'),
+  }));
+  running.sample = true;
+  showRunning();
+  tell('sampleOpening');
+  try {
+    const { url } = await api('/api/sample', {});
+    if (!closed && !page.closed) page.location.replace(url + '&from=setup&lang=' + lang);
+    tell(null);
+  } catch (error) {
+    page.close();
+    if (!closed) tell(error.message === 'stopped' ? 'page-ended' : 'sampleFailed');
+  } finally {
+    running.sample = false;
+    showRunning();
+  }
 }
 
 async function check() {
@@ -858,6 +905,7 @@ async function load() {
   loadAutostart();
   showPreset();
   translate();
+  showRunning();
 }
 
 document.addEventListener('DOMContentLoaded', () => {
@@ -866,6 +914,7 @@ document.addEventListener('DOMContentLoaded', () => {
     lang = lang === 'zh' ? 'en' : 'zh';
     translate();
   });
+  $('sample').addEventListener('click', visitSample);
   $('check').addEventListener('click', check);
   $('save').addEventListener('click', save);
   // On a Mac the page asks first; on Windows Uninstall QuoteMem.exe asks.

@@ -136,6 +136,8 @@ class LocalFiles:
     weights: Path | None = None
     server: Path | None = None
     source: ModelSource = ModelSource.HUGGING_FACE
+    cache: Path | None = None
+    cancel: Callable[[], bool] | None = None
 
     @classmethod
     def from_environment(cls, environment: Mapping[str, str]) -> LocalFiles:
@@ -267,7 +269,7 @@ def local_files(chosen: LocalFiles, runs: Callable[[Path], None]) -> tuple[Path,
         raise QuoteMemError(
             "provider_unavailable", f"The file that {MODEL_ENV} names is no longer {chosen.model}. "
             "Put that file back, or restart QuoteMem and rebuild the store for the new model")
-    root = Path.home() / ".quotemem-models"
+    root = chosen.cache or Path.home() / ".quotemem-models"
     paths = (chosen.server or root / (server.name if server else ""),
              chosen.weights or root / _WEIGHTS)
     if server is None and weights is None:
@@ -276,7 +278,7 @@ def local_files(chosen: LocalFiles, runs: Callable[[Path], None]) -> tuple[Path,
     while True:
         try:
             with exclusive_owner(root):
-                _download(root, server, weights, paths, runs)
+                _download(root, server, weights, paths, runs, chosen.cancel)
             return paths
         except QuoteMemError as error:
             if error.code != "workspace_locked":
@@ -295,7 +297,8 @@ def local_files(chosen: LocalFiles, runs: Callable[[Path], None]) -> tuple[Path,
 
 
 def _download(root: Path, server: Download | None, weights: Download | None,
-              paths: tuple[Path, Path], runs: Callable[[Path], None]) -> None:
+              paths: tuple[Path, Path], runs: Callable[[Path], None],
+              cancel: Callable[[], bool] | None = None) -> None:
     """Fetch what is missing or damaged. The caller owns ``root``."""
     missing = [(item, path) for item, path in zip((server, weights), paths, strict=True)
                if item is not None and not downloads.matches(path, item)]
@@ -308,7 +311,10 @@ def _download(root: Path, server: Download | None, weights: Download | None,
         for item, path in missing:
             if item is weights:
                 runs(paths[0])
-            downloads.fetch(item, path, report=teller, patience=_PATIENCE)
+            if cancel is None:
+                downloads.fetch(item, path, report=teller, patience=_PATIENCE)
+            else:
+                downloads.fetch(item, path, report=teller, patience=_PATIENCE, cancelled=cancel)
     except downloads.DownloadError as error:
         sites = " and ".join(error.sources)
         raise QuoteMemError(

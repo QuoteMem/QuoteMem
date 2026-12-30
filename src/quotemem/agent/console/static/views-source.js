@@ -101,6 +101,7 @@
   };
 
   view.mount = function (root) {
+    QM.clear(root);
     dom.root = root;
     dom.filter = el("input.input.src-filter", { type: "search", autocomplete: "off",
       "aria-label": t("source.filter"), placeholder: t("source.filter_hint"),
@@ -430,7 +431,7 @@
     }
     if (!s.sessions.length) {
       dom.body.appendChild(pending || (s.query ? el("div.note", icon("info"), el("span", { text: t("source.no_conversation_match") }))
-        : QM.emptyState("quote", t("source.empty"), t("source.empty_line"))));
+        : QM.emptyState("quote", t("source.empty"), t("source.empty_line"), QM.sampleButton?.())));
       return;
     }
     if (pending) { dom.body.appendChild(pending); }

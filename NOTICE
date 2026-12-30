@@ -5,7 +5,7 @@ Licensed under the MIT License (see LICENSE).
 This repository contains QuoteMem's own source code: the Python memory service
 (src/quotemem), the agent adapters and MCP server of the npm package quotemem
 (integrations/), and two benchmark source manifests. It includes HeavenBase,
-three.js with its add-ons and fflate, the BIP-39 English word list and the
+three.js with its add-ons, the BIP-39 English word list and the
 Parallel City look's scene files (below) and no other third-party code or
 benchmark data.
 
@@ -77,22 +77,13 @@ which the Parallel City look loads - MIT License, under the notice in
 three-LICENSE.txt. Each is the package's file with only its import paths
 changed to name the files beside it:
   three-buffer-geometry-utils.js      utils/BufferGeometryUtils.js
-  three-fbx-loader.js                 loaders/FBXLoader.js
   three-gltf-loader.js                loaders/GLTFLoader.js
   three-hdr-loader.js                 loaders/HDRLoader.js
   three-light-probe-grid-utils.js     lighting/LightProbeGridUtils.js
   three-light-probe-grid-webgl.js     lighting/LightProbeGridWebGL.js
-  three-nurbs-curve.js                curves/NURBSCurve.js
-  three-nurbs-utils.js                curves/NURBSUtils.js
   three-skeleton-utils.js             utils/SkeletonUtils.js
   three-sun-light-shadow.js           lights/SunLightShadow.js
   three-sun-light.js                  lights/SunLight.js
-
-three-fflate.js is that package's examples/jsm/libs/fflate.module.js,
-unmodified: fflate 0.8.3 (https://github.com/101arrowz/fflate), which the FBX
-loader uses to inflate compressed data - MIT License. Its copyright and
-permission notice are in
-src/quotemem/agent/console/static/universe/three-fflate-LICENSE.txt.
 
 src/quotemem/cloud/wordlist-english.txt is the English word list of BIP-39
 (https://github.com/bitcoin/bips/blob/master/bip-0039/english.txt), unmodified,
@@ -120,17 +111,37 @@ MIT License:
   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
   SOFTWARE.
 
-src/quotemem/agent/console/static/universe/real-*.fbx, real-*.glb, real-*.webp,
-real-*.hdr and real-avatars.json are the console's Parallel City look's scene
-files, converted (animations resampled, meshes reduced and quantized, images
-re-encoded as WebP) from the Microsoft Rocketbox avatar library
-(https://github.com/microsoft/Microsoft-Rocketbox: six people, their animations,
-two dogs and a sparrow) - MIT License, and from Poly Haven
+The Parallel City scene files in src/quotemem/agent/console/static/universe/
+(real-*.glb, real-*.webp, real-*.hdr and real-avatars.json) use resampled
+animations, reduced and quantized meshes and WebP images. The people, their
+animations, two dogs and a sparrow come from the Microsoft Rocketbox avatar library
+(https://github.com/microsoft/Microsoft-Rocketbox) - MIT License.
+The adult models are
+Female_Adult_01, Female_Adult_11, Female_Adult_14,
+Male_Adult_03, Male_Adult_12, Male_Adult_17,
+Male_Adult_05, Business_Female_02, Male_Adult_04,
+Female_Adult_09, Business_Male_07, Business_Female_01,
+Male_Adult_10, Female_Adult_15. The children are
+Female_Child_01, Male_Child_02, Female_Child_02 and Male_Child_01.
+The other scene assets include models and images from Poly Haven
 (https://polyhaven.com: street furniture, surfaces and a sky panorama) - CC0
 1.0. The copyright and permission notice are in
 src/quotemem/agent/console/static/universe/real-NOTICE.txt.
 
-Textures for streets and squares built in Parallel City
+Parallel City map and textures
+
+The Python distributions include Place Bellecour in Lyon in
+quotemem/agent/places/preset.zip. Geographic data from Métropole de Lyon
+and IGN, 2018 to 2026, under the Etalab Open Licence 2.0. QuoteMem adapted
+the terrain, buildings, street furniture and lighting. See the map's
+ATTRIBUTION.md and SOURCES.json for the sources, dates and licences,
+including assets from Poly Haven (CC0), Three D Scans and lettering
+from Cinzel (The Cinzel Project Authors, SIL Open Font License 1.1).
+https://www.data.gouv.fr/pages/legal/licences/etalab-2-0
+
+The optional Waterfront pack contains street furniture from Poly Haven
+(https://polyhaven.com), CC0 1.0. QuoteMem reduced the meshes and converted
+the images to WebP. The pack includes ATTRIBUTION.md and SOURCES.json.
 
 src/quotemem/agent/places/town.webp contains building fronts and surface
 textures rendered from QuoteMem's waterfront town (real-town.js and

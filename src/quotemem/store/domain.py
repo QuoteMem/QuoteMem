@@ -8,7 +8,7 @@ links, lifecycle transitions) are the single Writer's checks.
 from __future__ import annotations
 
 import hashlib
-from typing import Annotated, Any, Literal, Self, get_args
+from typing import Annotated, Any, Final, Literal, Self, get_args
 
 from pydantic import Field, TypeAdapter, ValidationInfo, model_validator
 
@@ -150,6 +150,9 @@ def _utf8_boundary(encoded: bytes, offset: int) -> bool:
     )
 
 
+FINISHED_DOCUMENT: Final = "quotemem:sample:v1"
+
+
 class EvidenceRowV1(StrictModel):
     """Original bytes, exact source roles, and a closed erased tombstone branch.
 
@@ -253,6 +256,8 @@ class EvidenceRowV1(StrictModel):
         if (
             self.kind in {"user_message", "assistant_message", "system_message"}
             and self.origin_run_id is not None
+            and (self.source_descriptor is None
+                 or self.source_descriptor.document_id != FINISHED_DOCUMENT)
         ):
             raise ValueError("Conversation messages cannot claim a producing Run")
         if self.byte_end - self.byte_start != len(self.text.encode("utf-8")):
@@ -353,7 +358,7 @@ class RevisionRowV2(StrictModel):
     integrity digest and ``evidence_ids`` the sorted unique Evidence its quote
     spans cite. Version 1 creates the memory and only it has no predecessor; only
     a privacy erase writes the erased snapshot, and every revision except a
-    requote, an erase or a rewording is written by its committing candidate. A
+    requote, an erase, a prepared creation or a rewording has a committing candidate. A
     rewording is a ``revise`` with no candidate that rewords a head a
     correction outdated: the correction that caused it wrote its own revision with
     its candidate, in the same transaction. Rows are deleted only by forget or purge; a
@@ -403,11 +408,14 @@ class RevisionRowV2(StrictModel):
             raise ValueError("Exactly a privacy erase writes the erased snapshot")
         if self.op in {"requote", "erase"} and self.source_candidate_id is not None:
             raise ValueError("A requote or an erase names no candidate")
-        if self.source_candidate_id is None and self.op not in {"requote", "erase"} and (
+        prepared = self.op == "create" and self.snapshot.pipeline_version == FINISHED_DOCUMENT
+        if not prepared and self.source_candidate_id is None and self.op not in {
+            "requote", "erase",
+        } and (
             (self.op, self.reason_code) != ("revise", "rewording")
         ):
             raise ValueError(
-                "Every revision but a requote, an erase or a rewording names its candidate")
+                "A pipeline revision names its candidate")
         if self.reason_code == "rewording" and self.source_candidate_id is not None:
             raise ValueError("A rewording names no candidate")
         if isinstance(info.context, ProjectionSnapshots):

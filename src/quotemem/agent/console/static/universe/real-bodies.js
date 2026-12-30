@@ -6,6 +6,10 @@ const { min, max, hypot, sin, cos, abs, atan2 } = Math;
 const H = 1 / 120;
 const G = 15;
 export const TAKEOFF = 7.25; // apex 1.75 m
+export const PUSH_OFF = 8 * H; // s with the feet still on the ground
+// The dip belongs to the jump. Keep its total duration, reach and apex.
+const FLIGHT_RATE = TAKEOFF / (TAKEOFF - G * PUSH_OFF / 2);
+export const LAND = 0.28; // s to absorb the impact
 
 // Strength is the impulse (N s) needed to release a body. Grip is sliding deceleration.
 export const VEHICLE = Object.freeze({
@@ -86,14 +90,19 @@ export function flight(walk, dt, push, angle, sweep) {
       u.vx += dx * share;
       u.vz += dz * share;
     }
-    const floor = sweep(u, h);
-    return gravity(u, h, floor);
+    const time = u.jumping ? h * FLIGHT_RATE : h;
+    const floor = sweep(u, h, (u.vy - G * time / 2) * time);
+    if (u.jumping && u.age <= PUSH_OFF + 1e-8) { return false; }
+    u.clearance = max(0, u.y - floor);
+    return gravity(u, time, floor);
   });
   const speed = hypot(u.vx, u.vz);
+  u.planted = u.jumping && u.age <= PUSH_OFF + 1e-8;
   if (speed > 0.05) { walk.yaw = atan2(u.vx, u.vz) + angle; }
   if (landed) {
     walk.v = speed;
     walk.air = null;
+    walk.landing = LAND;
   }
 }
 
@@ -145,6 +154,7 @@ export function createBodies({ move, ground, finish, reset, pose }) {
   }
   return {
     remember,
+    forget(o) { changed.delete(o); },
     hit(a, b, nx, nz, reduced = false) {
       const response = contact(a, b, nx, nz);
       if (response === "stop") { return response; }

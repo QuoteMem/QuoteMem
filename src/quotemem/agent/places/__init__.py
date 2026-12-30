@@ -1,4 +1,4 @@
-"""One private, replaceable pack per place in the agent data directory."""
+"""Parallel City places in the installation and the private data directory."""
 
 from __future__ import annotations
 
@@ -21,7 +21,16 @@ from quotemem.core import platform_files as fs
 from quotemem.core import service_log
 from quotemem.core.errors import QuoteMemError
 
-from .archive import BLOCK, Pack, PlaceRefusal, installed_size, places_directory, unpack
+from .archive import (
+    BLOCK,
+    Pack,
+    PlaceRefusal,
+    bundled_files,
+    installed_size,
+    managed_download,
+    places_directory,
+    unpack,
+)
 from .archive import PACKS as PACKS
 from .archive import asset as asset
 
@@ -50,7 +59,9 @@ class Failure(StrEnum):
     REFUSED = "refused"
 
 
-WATERFRONT = {"id": "waterfront", "built_in": True, "state": State.READY, "installed_bytes": 0}
+WATERFRONT: dict[str, object] = {
+    "id": "waterfront", "built_in": True, "state": State.READY, "installed_bytes": 0,
+}
 
 
 def private_file(path: Path) -> BinaryIO:
@@ -116,7 +127,7 @@ class Place:
     ) -> dict[str, object]:
         row: dict[str, object] = {
             "id": self.pack.name,
-            "built_in": False,
+            "built_in": self.pack.bundled,
             "version": self.pack.version,
             "credit": self.pack.credit,
             "bytes": self.pack.size,
@@ -124,7 +135,9 @@ class Place:
             "installed_bytes": self.pack.installed,
             "error": error,
         }
-        if state == State.READY:
+        if row["built_in"]:
+            row["installed_bytes"] = self.pack.size
+        elif state == State.READY:
             row["installed_bytes"] = installed_size(self.root, self.pack, verify=verify)
         elif state in (State.ABSENT, State.FAILED) and self.pack.url and self._has_previous():
             row["update"] = f"New version, {(self.pack.size + 500_000) // 1_000_000} MB"
@@ -171,8 +184,38 @@ class Place:
     def _busy(self) -> dict[str, object]:
         return self._row(State.CHECKING if self._done() == self.pack.size else State.DOWNLOADING)
 
+    def _retire_downloads(self) -> None:
+        """Leave active transfers, changed directories and other places alone."""
+        for folder in (self.root, self.folder.parent, self.folder):
+            fs.validate_private_path(folder, directory=True)
+        with private_file(self.folder / ".control") as control:
+            if not try_lock(control):
+                return
+            with private_file(self.folder / ".job") as job:
+                if not try_lock(job):
+                    return
+                retired = self.folder / ".retired"
+                if retired.exists():
+                    fs.validate_private_path(retired, directory=True)
+                    fs.retry_sharing(partial(shutil.rmtree, retired))
+                for path in self.folder.iterdir():
+                    if not _is_digest(path.name):
+                        continue
+                    with suppress(OSError, ValueError, KeyError, TypeError, RecursionError):
+                        if managed_download(self.root, self.pack, path):
+                            fs.retry_sharing(partial(path.rename, retired))
+                            fs.retry_sharing(partial(shutil.rmtree, retired))
+
     def view(self) -> dict[str, object]:
         """Finish abandoned cleanup and report status without starting a download."""
+        if self.pack.bundled:
+            try:
+                bundled_files(self.pack)
+            except (OSError, ValueError):
+                return self._row(State.FAILED, Failure.CHECKSUM)
+            with suppress(OSError, ValueError):
+                self._retire_downloads()
+            return self._row(State.READY)
         try:
             for folder in (self.root, self.folder.parent, self.folder):
                 fs.validate_private_path(folder, directory=True)
@@ -308,6 +351,8 @@ class Place:
         self, action: str, *, local: Path | None = None, background: bool = False
     ) -> dict[str, object]:
         """Install, cancel or remove under the command lock; workers can outlive pages."""
+        if self.pack.bundled:
+            raise PlaceRefusal("built_in")
         try:
             self.root.parent.mkdir(parents=True, exist_ok=True)
             for folder in (self.root, self.folder.parent, self.folder):
@@ -361,11 +406,30 @@ class Place:
             return self._row(State.FAILED, failure_code(error))
 
 
+def stop_installs(root: Path) -> None:
+    """Cancel active downloads and wait until workers release their last file handle."""
+    for pack in PACKS.values():
+        place = Place(root, pack)
+        if not (place.folder / ".job").is_file():
+            continue
+        try:
+            with private_file(place.folder / ".control") as control:
+                _wait_lock(control)
+                with private_file(place.folder / ".job") as job:
+                    if not try_lock(job):
+                        place.status.unlink(missing_ok=True)
+                        _wait_lock(job)
+        except PlaceRefusal:
+            raise QuoteMemError("workspace_locked", "A map download is still stopping") from None
+
+
 def listing(data_dir: Path) -> dict[str, object]:
     """List built-in and optional places for the console and CLI."""
     from .local import local_packs
 
-    rows = [WATERFRONT, *(Place(data_dir, pack).view() for pack in PACKS.values())]
+    rows = [Place(data_dir, pack).view() for pack in PACKS.values()]
+    if WATERFRONT["id"] not in PACKS:
+        rows.insert(1 if rows and rows[0]["built_in"] else 0, WATERFRONT)
     for pack in local_packs(data_dir):
         row = Place(data_dir, pack).view()
         if row["state"] != State.ABSENT:

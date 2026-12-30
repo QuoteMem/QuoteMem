@@ -50,6 +50,7 @@ _PLACE_SAYS: Final[Mapping[str, str]] = {
                 "the command again",
     "disk_full": "The disk is full. Free some space, then run the command again",
     "cancelled": "It was stopped before its end. Run the command again",
+    "built_in": "This place comes with QuoteMem, so there is nothing to install or remove",
     "refused": "A value of the command or a file of the place cannot be used. "
                "`quotemem place --help` tells what it takes",
     "timeout": "The map took too long to arrive. Run the command again later",

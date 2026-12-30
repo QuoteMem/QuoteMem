@@ -26,7 +26,7 @@ AND (
     (osm_type IN ('W','R') AND tags ? 'building')
     OR tags->>'amenity' = 'place_of_worship'
     OR (osm_type IN ('N','W') AND (
-        tags->>'amenity' = 'fountain' OR tags ? 'tower:type'
+        tags->>'amenity' IN ('fountain','bicycle_parking') OR tags ? 'tower:type'
         OR tags->>'man_made' IN ('tower','obelisk','city_gate','paifang')
         OR tags->>'historic' IN ('monument','memorial','city_gate','paifang')))
     OR (osm_type = 'W' AND (

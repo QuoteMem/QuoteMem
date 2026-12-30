@@ -148,7 +148,8 @@ if (process.argv.includes('--pack') || process.argv.includes('--install')) {
   const packed = new Set(packInfo.files.map((f) => f.path));
   const required = [
     'package.json', 'README.md', 'LICENSE', 'NOTICE', 'plugin.json', 'mcp.json',
-    'integrations/cli/setup-ui/desktop-assets.json',
+    'integrations/cli/setup-ui/desktop-assets.json', 'integrations/cli/setup-ui/logo.svg',
+    'integrations/claude-code/assets/icon.png', 'integrations/codex/assets/icon.png',
     ...Object.values(pkg.bin ?? {}), pkg.main, patch.replace(/^\.\//, ''),
     ...Object.values(pkg.exports ?? {}).map((target) => target.replace(/^\.\//, '')),
     ...['core', ...TARGETS].flatMap((dir) =>

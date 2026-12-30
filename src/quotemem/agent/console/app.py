@@ -186,6 +186,7 @@ from quotemem.service.listener import PEER_SCOPE
 
 if TYPE_CHECKING:
     from quotemem.agent.admin import AgentStore
+    from quotemem.agent.demo_control import DemoControl
     from quotemem.agent.gateway import AgentGateway
     from quotemem.agent.place_models import PlaceModels
     from quotemem.agent.routing import Conversation
@@ -212,13 +213,13 @@ MAX_ADD_BODY: Final = 262_144
 MAX_PHOTO_BODY: Final = 6 * 1_048_576
 """A photo upload: a picture of at most 4 MiB and its thumbnail, in base64 (``agent.photos``)."""
 MAX_STATIC_BYTES: Final = 32 * 1_048_576
-"""The most the page's files may hold together; a file beyond it is not served, and
-`static_files` writes a ``console_file_skipped`` line for it. The Parallel City look's files
-(its sky, clips, pets, props and surfaces, beside its modules) are most of it."""
+"""The page files include all the Parallel City figures, their textures and the lighter
+models for traffic, even when the browser needs only a few. Beyond this total,
+`static_files` skips the file and writes a ``console_file_skipped`` line."""
 NESTED_DIRS: Final = frozenset({"universe/audio"})
 """The folders two levels down whose files are listed too (not their subfolders): the
 universe page's sounds."""
-GZIP_SCENE_TYPES: Final = frozenset({".glb", ".fbx", ".hdr", ".json", ".js"})
+GZIP_SCENE_TYPES: Final = frozenset({".glb", ".hdr", ".json", ".js"})
 NO_STORE_FILES: Final = frozenset({"universe/index.html"})
 """Pages answered ``no-store`` instead of ``no-cache``: the browser keeps no copy of them,
 not even for going back, as they show memories that a forget may have removed since."""
@@ -271,8 +272,8 @@ MIME_TYPES: Final[Mapping[str, str]] = {
     ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon",
     ".webp": "image/webp", ".woff2": "font/woff2", ".txt": "text/plain; charset=utf-8",
     ".webmanifest": "application/manifest+json", ".ogg": "audio/ogg", ".m4a": "audio/mp4",
-    # the Parallel City look's scene files: the people (FBX), binary glTF models and the HDR sky
-    ".fbx": "application/octet-stream", ".glb": "model/gltf-binary", ".hdr": "image/vnd.radiance",
+    # Parallel City's binary glTF models and HDR sky
+    ".glb": "model/gltf-binary", ".hdr": "image/vnd.radiance",
 }
 PLACES_API: Final = "places"
 STOPPING: Final = "stopping"
@@ -299,6 +300,7 @@ API_ROUTES: Final[Mapping[str, str]] = {
     **{route: "POST" for route in _ATTACHMENTS},
     **PHONE_ROUTES, PHONE_API: "POST", PAIR_API: "POST",
     "session": "POST", REOPEN_API: "POST", "logout": "POST", "overview": "GET", "clients": "GET",
+    "demo": "GET",
     PLACES_API: "GET", FIGURES_API: "POST", "figures/index": "POST", "people": "POST",
     "activity": "GET", "delete-user": "POST", "tray": "POST", "providers": "GET",
     SETTINGS_API: "POST",
@@ -627,8 +629,11 @@ class ConsoleApp:
         tray: TrayLike | None = None,
         peer_uid: Callable[[tuple[str, int], tuple[str, int]], int | None] = peer.peer_uid,
         photos: SubjectPhotos | None = None,
+        demo: bool = False,
     ) -> None:
         self.gateway = gateway
+        self.demo: DemoControl | None = None
+        self.in_demo = demo
 
         self.photos = photos
         self.auth = auth
@@ -637,14 +642,18 @@ class ConsoleApp:
         self.builds = Builds(lambda: self.gateway.state.phase == STOPPING)
         # Recover a stopped install or removal even if the city is never opened.
         data_dir = info().get("data_dir")
-        self.phone = Phone(Path(data_dir).expanduser(), self.phone_request) if isinstance(
-            data_dir, str) else None
+        self.phone = (Phone(Path(data_dir).expanduser(), self.phone_request)
+                      if isinstance(data_dir, str) and not demo else None)
         if isinstance(data_dir, str):
             recover_build(Path(data_dir).expanduser())
             listing(Path(data_dir).expanduser())
         self.tray = tray
         self.peer_uid = peer_uid
         files = static_files(static_dir)
+        if demo:
+            files = {name: (data.replace(b"<html ", b"<html data-demo ", 1)
+                            if name.endswith(".html") else data, kind)
+                     for name, (data, kind) in files.items()}
         self.version = versioned.files_digest({name: data for name, (data, _) in files.items()})
         self.files = {
             name: (versioned.versioned_page(name, data, files, self.version), kind)
@@ -684,6 +693,9 @@ class ConsoleApp:
             return
         server = cast(tuple[str, int], scope["server"])
         path, method = cast(str, scope["path"]), cast(str, scope["method"])
+        if self.in_demo and not path.startswith(f"{CONSOLE_ROOT}/"):
+            await self._error(send, 404, "not_found", "Not found")
+            return
         if path == CODE_ROUTE and asked_directly(scope):
             await self._code(scope, receive, send, server)
             return
@@ -970,7 +982,7 @@ class ConsoleApp:
         if wanted is None:
             await self._error(send, 404, "not_found", "Not found")
             return
-        if method != wanted and not (route == PLACES_API and method == "POST"):
+        if method != wanted and not (route in (PLACES_API, "demo") and method == "POST"):
             await self._error(send, 405, "method_not_allowed", "Method not allowed")
             return
         port = cast(tuple[str, int], scope["server"])[1]
@@ -998,10 +1010,26 @@ class ConsoleApp:
             await self._error(send, 401, "console_session_required",
                               "Open QuoteMem from the tray icon, or run `quotemem open`")
             return
+        if self.in_demo and route.startswith("cloud/"):
+            from quotemem.agent.demo_control import DEMO_BACKUP
+
+            await self._error(send, 404, "demo_backup", DEMO_BACKUP)
+            return
+        if self.in_demo and (route.startswith(("import/", REMOVAL_API))
+                             or route in {PHONE_API, SETTINGS_API, "imports", "providers",
+                                          "delete-user", "tray"}):
+            await self._error(send, 404, "not_found", "Not found")
+            return
+        if route == "demo" and (self.demo is None or device is not None):
+            await self._error(send, 404, "not_found", "Not found")
+            return
         if self.gateway.state.opening_refusal:
             await self._answer(send, 503, self.gateway.state.opening_refusal)
             return
         if method == "GET":
+            if route == "demo" and self.demo is not None:
+                await self._answer(send, 200, await asyncio.to_thread(self.demo.status))
+                return
             if device is not None and route == "assist/status":
                 await self._answer(send, 200, {"available": bool(
                     self.assistant and self.assistant.status()["available"])})
@@ -1023,6 +1051,12 @@ class ConsoleApp:
         if request is None:
             message = "Invalid review request" if review else "The body is one JSON object"
             await self._error(send, 400, "invalid_request", message)
+            return
+        if route == "demo" and self.demo is not None:
+            await self._answer(send, *await asyncio.to_thread(self.demo.act, request))
+            return
+        if self.in_demo and self.demo and self.demo.needs_chat(route, request):
+            await self._error(send, 409, "chat_required", "Set up a chat model in demo mode")
             return
         if route == PHONE_API:
             if self.phone is None:
@@ -1222,12 +1256,15 @@ class ConsoleApp:
 
         try:
             users = await asyncio.to_thread(listing)
+            demo = (await asyncio.to_thread(self.demo.status)
+                    if self.demo and scope.get("scheme") != "https" else None)
         except QuoteMemError as error:
             await self._error(send, 503, error.code, "The store cannot list its users",
                               [(b"retry-after", b"5")])
             return
         settings = self.gateway.settings
         await self._answer(send, 200, {"default_user_id": default,
+                                       **({"demo": demo} if demo else {}),
                                        # All that a phone gets of the settings: when to read again.
                                        "revision": settings.now().revision if settings else 0,
                                        "multi_user": self.gateway.main_user is None,
@@ -1325,14 +1362,15 @@ class ConsoleApp:
                     or name != WATERFRONT["id"] and
                     (pack is None or not pack.url and action != Action.REMOVE)):
                 await self._error(send, 400, "invalid_request", "Unknown place or action")
-            elif pack is None:
-                await self._error(send, 409, "built_in", "The waterfront is built in")
+            elif pack is None or pack.bundled:
+                await self._error(send, 409, "built_in", "This place comes with QuoteMem")
             else:
                 place = Place(self._data_dir(), pack)
                 if action == Action.INSTALL:
                     await self._answer(send, *await asyncio.to_thread(install, place))
                 else:
-                    if action == Action.REMOVE and isinstance(name, str):
+                    if (action == Action.REMOVE and isinstance(name, str)
+                            and name != WATERFRONT["id"]):
                         # The models first: a removal cut short leaves no model of a place
                         # that is gone (the service's sweep finishes either half).
                         await self._remove_place_models(name)
@@ -1827,6 +1865,8 @@ class ConsoleApp:
                                       "This memory has no readable current version")
                     return
             body["expected_revision_id"] = revision
+            if self.in_demo and self.demo and not self.demo.routes.chat.api_key:
+                body["local_only"] = True
         status, headers, answer = await self._proxy(scope, "/memory/forget/prepare", body)
         prepared = json_object(answer) if status == 200 else None
         if prepared is None or not prepared.get("confirmation"):

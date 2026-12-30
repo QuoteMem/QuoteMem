@@ -96,7 +96,7 @@ p { text-wrap: pretty; }
 /* The bar: a small mark, one way in. */
 .site-header { border-block-end: 1px solid var(--rule); }
 .bar { display: flex; align-items: center; justify-content: space-between; gap: 1rem; min-block-size: 3.5rem; }
-.brand img { inline-size: 6.5rem; }
+.brand img { inline-size: 7rem; }
 .bar nav { display: flex; align-items: center; gap: .75rem 1.5rem; font-size: 1rem; font-weight: 620; }
 .bar nav a { display: inline-flex; align-items: center; min-block-size: 2.75rem; text-decoration: none; white-space: nowrap; }
 .bar nav a:hover { text-decoration: underline; }
@@ -258,7 +258,7 @@ mark { background: none; color: inherit; border-block-end: 3px solid var(--mark)
 @media (max-width: 37.5rem) {
   body { font-size: 1rem; }
   .bar nav { gap: .75rem; font-size: .9375rem; }
-  .bar .brand img { inline-size: 5.75rem; }
+  .bar .brand img { inline-size: 6.25rem; }
   .bar .repo { display: none; }
   .bar nav .go { padding-inline: .75rem; }
   .rules { grid-template-columns: minmax(0, 1fr); gap: 1.25rem; }

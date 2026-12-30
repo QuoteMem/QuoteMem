@@ -1,6 +1,6 @@
 [project]
 name = "quotemem"
-version = "0.7.3"
+version = "0.8.0"
 description = "QuoteMem: auditable agent memory with quoted evidence, versioned supersession and forgetting"
 readme = "README.md"
 license = "MIT"
@@ -68,11 +68,23 @@ build-backend = "hatchling.build"
 required-version = ">=0.11.21"
 constraint-dependencies = ["fastmcp-slim>=4.0.0b1"]
 
+[tool.hatch.build]
+# The waterfront pack supplies the other street furniture on demand.
+exclude = [
+  "real-prop-*",
+  "!real-prop-painted_wooden_bench*",
+  "!real-prop-street_lamp_01*",
+]
+
+[tool.hatch.build.hooks.custom]
+path = "src/place_build.py"
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/quotemem"]
 
 [tool.hatch.build.targets.sdist]
 only-include = [
+  "src/place_build.py",
   "src/quotemem",
   "benchmarks/sources.json",
   "benchmarks/sources-additional.json",

@@ -19,6 +19,7 @@
    the graph was read at; a moved mark reloads the page anyway, main.js), and only memories the
    page's graph holds are kept. */
 
+import { createFrameLoop } from "./frames.js";
 import { t } from "./i18n.js";
 import { SKIN, REAL } from "./skin.js";
 
@@ -154,7 +155,14 @@ function createOverlay(state, host, pointOf) {
   box.appendChild(tag);
   host.appendChild(box);
   const strands = new Map(); // sibling id → {g, under, line, end}
-  let raf = 0;
+  function drift(value) {
+    for (const { line } of strands.values()) { line.style.animationPlayState = value; }
+  }
+  const loop = createFrameLoop(draw, {
+    still: () => state.reducedMotion,
+    pause: () => drift("paused"),
+    resume: () => drift(""),
+  });
 
   function strand(id) {
     let s = strands.get(id);
@@ -182,10 +190,9 @@ function createOverlay(state, host, pointOf) {
   }
 
   function draw() {
-    raf = 0;
     const tg = state.together;
     const sel = state.selection;
-    const live = tg && sel && sel.kind === "memory" && sel.id === tg.id && doc.visibilityState !== "hidden";
+    const live = tg && sel && sel.kind === "memory" && sel.id === tg.id;
     const cls = `together look-${lookOf(state.view)}` + (state.reducedMotion ? " is-reduced" : "");
     if (box.className !== cls) { box.className = cls; }
     const keep = new Set();
@@ -220,17 +227,11 @@ function createOverlay(state, host, pointOf) {
       const move = `translate(${Math.round(first.x)}px, ${Math.round(first.y)}px) translate(-50%, 9px)`;
       if (tag.style.transform !== move) { tag.style.transform = move; }
     }
-    if (live) { raf = window.requestAnimationFrame(draw); } // follow the picture while it moves
+    if (live) { loop.start(); } else { loop.stop(); }
   }
 
   return {
-    update() {
-      if (raf) { window.cancelAnimationFrame(raf); raf = 0; }
-      draw();
-    },
-    dispose() {
-      if (raf) { window.cancelAnimationFrame(raf); raf = 0; }
-      box.remove();
-    },
+    update: draw,
+    dispose() { loop.dispose(); box.remove(); },
   };
 }

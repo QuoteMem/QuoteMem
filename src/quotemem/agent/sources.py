@@ -247,6 +247,7 @@ class MemorySources:
         self._written = 0
         self._stamped = 0
         self._stamp_lock = threading.Lock()
+        self.published: dict[tuple[str, str], Source] = {}
 
     # Connection ---------------------------------------------------------------------
     def _open(self, *, create: bool) -> sqlite3.Connection | None:
@@ -465,7 +466,12 @@ class MemorySources:
     def lookup(self, user_id: str, memory_ids: Iterable[str]) -> dict[str, Source]:
         """The rows of ``memory_ids`` of the user that have one; unreadable rows are left out."""
         wanted = sorted(set(memory_ids))
-        return self._read(lambda connection: _rows(connection, user_id, wanted), {})
+        found = self._read(lambda connection: _rows(connection, user_id, wanted), {})
+        if self.published:
+            for memory in wanted:
+                if source := self.published.get((user_id, memory)):
+                    found.setdefault(memory, source)
+        return found
 
     def users(self) -> list[str]:
         """The users that have rows or pending Adds."""

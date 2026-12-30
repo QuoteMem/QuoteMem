@@ -12,6 +12,7 @@ body[data-view="transit"] {
   --tm-outline: #B4B2A9;
 }
 body[data-view="transit"][data-transit-theme="light"] {
+  --brand-mark: url("../logo.svg");
   --tm-page: #f6f4ee;
   --tm-surface: #fffdf8;
   --tm-border: rgba(0, 0, 0, 0.14);

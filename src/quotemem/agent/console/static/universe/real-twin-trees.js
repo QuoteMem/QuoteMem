@@ -22,6 +22,7 @@ import * as THREE from "./three.js";
 import { CROWNS, LOW_EL, MID_EL, SUN_LOW, SUN_MID } from "./real-twin-crown.js";
 import { QM_STILL_SOFT_GLSL } from "./real-twin-shade.js";
 import { hashString } from "./real-veg-grow.js";
+import { LEAF_CLEARANCE } from "./real-edge.js";
 
 const TAU = Math.PI * 2; const UP = new THREE.Vector3(0, 1, 0);
 // the near level within NEAR metres (at most so many trees), the middle one to FAR
@@ -92,6 +93,9 @@ const FRAGMENT = /* glsl */ `
     T = q0 * s1.y - q1 * s0.y; B = q1 * s0.x - q0 * s1.x; T *= k / max( length( T ), 1e-9 ); B *= k / max( length( B ), 1e-9 );
   }`;
 const LEAF_FRAGMENT = FRAGMENT + /* glsl */ `
+  #ifndef QM_BAKE
+    ${LEAF_CLEARANCE}
+  #endif
   void main() {
     vec4 tx = texture2D( uMap, vUv );
     #ifdef QM_BAKE
@@ -100,6 +104,7 @@ const LEAF_FRAGMENT = FRAGMENT + /* glsl */ `
     #else
       float a = smoothstep( 0.4, 0.4 + max( fwidth( tx.a ), 0.02 ), tx.a );
       if ( a <= 0.0 ) { discard; }
+      clearView((viewMatrix * vec4(vW, 1.0)).xyz);
     #endif
     #ifdef QM_BAKE
       float through = max( vLit.x, 0.0 );
@@ -198,7 +203,7 @@ function geometryOf(part) {
 const tris = (g) => g.index.count / 3;
 
 export function createTwinTrees({ renderer, camera, parent, quality = "high", keep = (x) => x,
-  culler, grower, arrivals, light, air = (m) => m, seed = 7, onTree }) {
+  culler, grower, arrivals, light, air = (m) => m, seed = 7, onTree, walkEye }) {
   const Q = NEAR[quality] ? quality : "high"; const many = (kind) => (VARIANTS[Q] || {})[kind] || 1;
   const group = new THREE.Group(); group.name = "vegetation"; group.visible = false; parent.add(group); // until everything here is ready
   const own = (x) => { mine.push(x); keep(x); return x; }; const mine = [];
@@ -229,6 +234,7 @@ export function createTwinTrees({ renderer, camera, parent, quality = "high", ke
       defines: bake ? { QM_BAKE: "" } : {},
       uniforms: { ...noFog(), ...U, uMap: { value: leaf ? twigs : b.map }, uTilt: { value: leaf ? tilt : b.tilt }, uCrownC: { value: new THREE.Vector3(tp.crown.x, tp.crown.y, tp.crown.z) }, uCrownR: { value: new THREE.Vector3(tp.crown.rx, tp.crown.ry, tp.crown.rx) }, uView: bakeView, uPass: bakePass, ...(bake ? { uQmSunW: U.uSunS, uTime: { value: 0 } } : {}) },
     });
+    if (leaf && !bake) { m.uniforms.uWalkEye = { value: walkEye }; }
     m.alphaToCoverage = leaf && !bake; m.userData.pictures = [m.uniforms.uMap.value, m.uniforms.uTilt.value];
     return own(bake ? m : air(m, leaf ? "twin-leaf" : "twin-bark"));
   }

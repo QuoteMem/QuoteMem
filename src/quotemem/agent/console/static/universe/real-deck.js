@@ -29,7 +29,7 @@ function newestFirst(a, b) {
 }
 
 // the moment's memories → decks, strongest first. `list` holds {m, st, anchors, shared, own, off}.
-export function buildDecks(list, isPresent, userK = -1) {
+export function buildDecks(list, isPresent, userK = -1, matches = null, selected = null) {
   const decks = new Map();
   for (const mm of list) {
     if (!mm || !mm.m || !mm.st || mm.off || mm.m.forgotten || !LIVE.has(mm.st.status)) { continue; }
@@ -43,8 +43,17 @@ export function buildDecks(list, isPresent, userK = -1) {
     d.weight += Number.isFinite(mm.st.value) ? mm.st.value : 0;
   }
   const out = [...decks.values()];
-  for (const d of out) { d.items.sort(newestFirst); d.ids = d.items.map((mm) => mm.m.id); }
-  return out.sort((a, b) => b.weight - a.weight || (a.key < b.key ? -1 : 1));
+  for (const d of out) {
+    // A shared stack may straddle a date boundary. Never turn back to an excluded card.
+    const found = matches && d.items.filter(mm => matches.has(mm.m.id));
+    d.match = Boolean(found?.length);
+    if (d.match) { d.items = found; }
+    d.items.sort(newestFirst);
+    d.ids = d.items.map(mm => mm.m.id);
+    d.priority = selected && d.ids.includes(selected) ? 2 : Number(d.match);
+  }
+  return out.sort((a, b) => b.priority - a.priority || b.weight - a.weight ||
+    (a.key < b.key ? -1 : 1));
 }
 
 // after a rebuild, keep showing the memory that was in front (it may have moved: a newer one

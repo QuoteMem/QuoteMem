@@ -49,7 +49,6 @@ body.skin-pixel:where(:not([data-view="transit"])) .brand-mark { image-rendering
 body.skin-pixel:where(:not([data-view="transit"])) .topbar {
   background: var(--px-night-2); border-bottom: 2px solid var(--px-violet); box-shadow: 0 2px 0 var(--px-ink);
 }
-body.skin-pixel:where(:not([data-view="transit"])) .brand-mark { border-radius: 0; }
 body.skin-pixel:where(:not([data-view="transit"])) .brand-name {
   font-family: var(--px-letter); font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase;
   color: var(--px-text); text-shadow: 2px 2px 0 var(--px-violet);
@@ -480,7 +479,9 @@ body.skin-pixel:is([data-view="web"], [data-view="universe"]) {
 }
 body.skin-pixel:is([data-view="web"], [data-view="universe"]) .topbar,
 body.skin-pixel:is([data-view="web"], [data-view="universe"]) .timebar { background: var(--px-day); border-color: var(--px-ink); box-shadow: none; }
-body.skin-pixel:is([data-view="web"], [data-view="universe"]) .topbar { border-bottom: 2px solid var(--px-ink); }
+body.skin-pixel:is([data-view="web"], [data-view="universe"]) .topbar {
+  --brand-mark: url("../logo.svg"); border-bottom: 2px solid var(--px-ink);
+}
 body.skin-pixel:is([data-view="web"], [data-view="universe"]) .timebar { border-top: 2px solid var(--px-ink); }
 body.skin-pixel:is([data-view="web"], [data-view="universe"]) .brand-name { color: var(--px-ink); text-shadow: 2px 2px 0 var(--px-day-2); }
 body.skin-pixel:is([data-view="web"], [data-view="universe"]) .brand-sub { color: var(--px-day-text); }

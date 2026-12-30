@@ -40,10 +40,13 @@ import {
 } from "./web-kit.js";
 import { createDeepSky, skyTurn, createStarfield as createStillStars, entityHues, ownFromQuotes, phoneFrame } from "./common.js"; // the Universe's calm sky and still stars; the identity hues (the real skin's cards); the own-words rule; a narrow phone's free part of the view
 import { cue } from "./sound.js";
+import { shortcut } from "./keys.js";
 import { clearAssistant, onAssistant, panelOffset, panelSpace } from "./assist.js";
 import { COMIC, PIXEL, REAL as REAL_LOOK } from "./skin.js";
 import { ISLES } from "./skin.js";
 import { createArrival } from "./gather.js";
+import { createRecall } from "./recall.js";
+import { matchingMemories } from "./recall-query.js";
 import { HOME_FRAME, SUN_DIR } from "./home.js";
 
 /* The comic skin's shaders for the fabric and the wakes, fetched only when that skin is on. */
@@ -1353,7 +1356,6 @@ export function create(container, state, opts = {}) {
   const local = opts.choice?.site;
   // Keep the layout's projection separate from the pedestrian's line of sight.
   const slope = (3 - 1.65) / 24;
-  const VIEW_DIR = local ? TOWARD.clone().setY(-slope).normalize() : PIXEL ? TOWARD.clone().multiplyScalar(Math.cos(ELV)).addScaledVector(UP, Math.sin(ELV)).normalize() : CAM_DIR;
   // the Cloud Isles skin: on a portrait screen the figures and their props stand larger, so a person,
   // a pet and a building still read at a glance (isles.js reads it each frame)
   const isleFigK = () => { const { width, height } = stage.size(); return width < height ? ISLE_FIG_PHONE : 1; };
@@ -1444,6 +1446,7 @@ export function create(container, state, opts = {}) {
   const userK = entIndex.get("user");
   const black = new THREE.Color(0, 0, 0); // the user's filament branches: starlight only, dimmer
   const newEntity = (e, k) => ({
+    muted: Boolean(state.recall && !state.recall.subjects.has(e.id)),
     e, id: e.id, k, color: typeColor(e.type), pos: new THREE.Vector3(), present: false, presence: 0,
     radius: 0.4, mass: 0, count: 0, first: Infinity, created: data.memoriesOf(e.id).map((m) => m.created_at_ms),
     planet: null, path: null, dim: 0, label: { text: "", sub: "", position: new THREE.Vector3(), priority: 0, kind: "planet" },
@@ -1772,11 +1775,11 @@ export function create(container, state, opts = {}) {
     // a tap on a deck opens its shown memory; a flip under a still pointer refreshes the hover
     open: (id) => state.select({ kind: "memory", id }),
     meet: (g) => state.emit("meet", g), // the group's hellos, once they stand together (sound.js gives them a voice)
-    words: (id) => (state.figures ? state.figures.words(id) : undefined), // a woman or a man, where the user said so
-    figure: (id, free) => (state.figures ? state.figures.of(id, free) : free),
+    preference: state.figures?.preference,
+    figure: state.figures?.of,
     closeCard: () => { if (state.selection) { state.select(null); } }, // a place model's card opens alone (real-models.js)
-    recall: (id) => M.filter(mm => mm.m.created_at_ms <= state.time && mm.m.statement && !mm.m.source_removed &&
-      (!id || mm.m.entity_id === id || mm.m.about_entity_ids.includes(id))).map(mm => mm.m),
+    recall: (id) => matchingMemories(data, id ? [id] : [], -Infinity, state.moment.at)
+      .filter(m => !state.recall || state.recall.ids.has(m.id)),
     user: state.photoUser, // whose place models (the user the page shows)
     subject: (id) => ({ name: data.displayName(id), hue: entityHues(data).css.get(id) }), // a card's chips: names and identity hues
     rehover: () => { const h = hoverHit; if (h && h.card && h.card.rep && h.card.rep.m.id !== h.id) { setHover({ ...h, id: h.card.rep.m.id, point: h.card.world.clone() }); } },
@@ -1805,7 +1808,7 @@ export function create(container, state, opts = {}) {
     ISL.setIsleFacing(Math.atan2(TOWARD.x, TOWARD.z));
   }
   const heads = REAL ? [] : null;
-  const labels = createLabelLayer(container, { heads });
+  const labels = createLabelLayer(container, { heads, decorate: state.portraits?.decorate });
   if (PIXEL) { labels.setLines((out) => bonds.screenLines(out)); } // the pixel skin: a picked plate's sub-line keeps off the bridges
   const hover = createHud(container);
   const chosen = createHud(container, { variant: "selection" });
@@ -2021,7 +2024,7 @@ export function create(container, state, opts = {}) {
       if (forced.has(ent.k)) { ent.drawn = true; room -= 1; continue; }
       drawSeq.push(ent);
     }
-    drawSeq.sort((a, b) => b.mass - a.mass || a.k - b.k);
+    drawSeq.sort((a, b) => a.muted - b.muted || b.mass - a.mass || a.k - b.k);
     drawSeq.forEach((ent, i) => { ent.drawn = i < room; });
   }
   const drawable = (mm) => {
@@ -2043,8 +2046,7 @@ export function create(container, state, opts = {}) {
     for (const mm of M) {
       mm.slotIn = true;
       if (!mm.st || !drawable(mm) || (mm.shared ? !overBonds : !overArcs)) { continue; }
-      let lit = false;
-      for (const k of mm.anchors) { if (focusK.has(k)) { lit = true; break; } }
+      const lit = inFocus(mm);
       mm.slotRank = (mm.m.id === sel ? 4 : 0) + (lit ? 2 : 0) + mm.st.value;
       mm.slotIn = false;
       (mm.shared ? bondSeq : arcSeq).push(mm);
@@ -2363,12 +2365,20 @@ export function create(container, state, opts = {}) {
   // picked planets. With a focus, their memories light and everything else dims (as hover
   // does); a picked planet's arcs and its ends of filaments take its pick colour. No focus: the calm default.
   const focusK = new Set();
+  function inFocus(mm) {
+    if (state.recall) { return state.recall.ids.has(mm.m.id); }
+    return mm.anchors.some(k => focusK.has(k));
+  }
   function computeFocus() {
     focusK.clear();
     if (hoverEnt >= 0) { focusK.add(hoverEnt); }
     const sel = state.selection;
     if (sel && sel.kind === "entity" && entIndex.has(sel.id)) { focusK.add(entIndex.get(sel.id)); }
     for (const p of state.picks) { if (entIndex.has(p.id)) { focusK.add(entIndex.get(p.id)); } }
+    if (state.recall) {
+      focusK.clear();
+      for (const ent of E) { if (!ent.muted) { focusK.add(ent.k); } }
+    }
     for (const ent of E) {
       const c = state.pickColor(ent.id);
       if (c !== ent.pickCss) { ent.pickCss = c; ent.pickCol = c ? new THREE.Color(c) : null; }
@@ -2382,15 +2392,18 @@ export function create(container, state, opts = {}) {
   function drawLooks() {
     const sel = selectedId();
     computeFocus();
-    if (REAL) { world.setLooks({ E, M, userK, focusK, selId: sel, picks: state.picks.map((p) => p.id), at: state.moment.at }); }
-    const focusing = focusK.size > 0;
+    if (REAL) {
+      world.setLooks({ E, M, userK, focusK, selId: sel, matches: state.recall?.ids,
+        picks: state.picks.map(p => p.id), at: state.moment.at });
+    }
+    const focusing = Boolean(state.recall || focusK.size);
     for (let i = 0; i < arcCount; i++) {
       if (ISLES) { break; } // the islands: coins instead of arcs (placeCoins below)
       const mm = arcMem[i];
       const d = mm.draw;
       Object.assign(d, mm.base);
       d.width = mm.base.width * ARC_WIDEN;
-      const mine = !focusing || focusK.has(mm.anchors[0]);
+      const mine = !focusing || inFocus(mm);
       d.brightness = mm.base.brightness * (!focusing ? 1 : mine ? 1.2 : 0.2) * arcShare[mm.anchors[0]];
       shownColor(mm.anchors[0], mm.color0, mm.color);
       arcOpt.center = E[mm.anchors[0]].pos; arcOpt.orbit = mm.orbit; arcOpt.look = d; arcOpt.color = mm.color;
@@ -2406,8 +2419,7 @@ export function create(container, state, opts = {}) {
       const d = mm.draw;
       Object.assign(d, mm.base);
       d.width = mm.base.width * BOND_WIDEN;
-      let mine = false;
-      for (const k of mm.anchors) { if (focusK.has(k)) { mine = true; break; } }
+      const mine = inFocus(mm);
       const dim = !focusing ? 1 : mine ? 1 : 0.15;
       if (mm.plank) { mm.plank[3] = dim < 0.5 ? 1 : 0; } // the pixel skin: an out-of-focus bridge or deck fades
       if (mm.deck) { mm.deck[3] = dim < 0.5 ? 1 : 0; }
@@ -2419,7 +2431,8 @@ export function create(container, state, opts = {}) {
         s.width = d.width * 0.7;
         s.haze = d.haze;
         s.bow = 0.6;
-        s.brightness = mm.base.brightness * SPOKE_GAIN * (focusK.has(userK) ? 2.2 : dim) * bondShare[userK];
+        const gain = focusK.has(userK) && !state.recall ? 2.2 : dim;
+        s.brightness = mm.base.brightness * SPOKE_GAIN * gain * bondShare[userK];
         mm.spokeColors[0] = E[userK].pickCol || black;
       }
     }
@@ -2794,7 +2807,7 @@ export function create(container, state, opts = {}) {
       const ent = E[mm.anchors[0]];
       coinOpt.center = ent.pos; coinOpt.r = ent.planet ? ent.planet.radius : ent.radius; coinOpt.id = mm.m.id; coinOpt.own = mm.own;
       coinOpt.status = mm.st ? mm.st.status : "current"; coinOpt.highlight = mm.m.id === sel ? 2 : 0;
-      coinOpt.dim = focusK.size > 0 && !focusK.has(mm.anchors[0]);
+      coinOpt.dim = Boolean(state.recall || focusK.size) && !inFocus(mm);
       coins.set(i, coinOpt);
     }
     coins.setCount(arcCount);
@@ -3015,6 +3028,7 @@ export function create(container, state, opts = {}) {
   }
 
   function pointOfMemory(mm, out) {
+    if (!mm.anchors.length) { return out.copy(controls.target); }
     if (REAL && world.cardPoint(mm.m.id, out)) { return out; } // the real skin: its card
     if (mm.shared) {
       const i = mm.slots[0];
@@ -3084,9 +3098,10 @@ export function create(container, state, opts = {}) {
     const k = stage.reducedMotion ? 1 : 1 - Math.exp(-dt * 5);
     focus.amount += ((has ? 1 : 0.5) - focus.amount) * k;
     for (const s of starShells) { s.u.value = s.base * (1 - 0.6 * focus.amount); }
+    if (REAL) { return; }
     for (const ent of E) {
       if (!ent.present) { continue; }
-      const dim = focusK.size && !focusK.has(ent.k) ? 0.55 : 0;
+      const dim = ent.muted || (focusK.size && !focusK.has(ent.k)) ? 0.55 : 0;
       if (Math.abs(dim - ent.dim) > 0.01) { ent.dim = dim; ent.planet.setDim(dim); }
     }
   }
@@ -3371,7 +3386,8 @@ export function create(container, state, opts = {}) {
       setHover(hit);
     },
     leave() { setHover(null); },
-    click(x, y) {
+    click(x, y, ev) {
+      if (ev.button !== 0 || ev.ctrlKey || recall.consumed()) { return; }
       const hit = pick(x, y);
       // the real skin: no subject and no card there, then a place model (its card), else nothing is selected
       if (REAL && !hit) { if (world.models.click(x, y)) { return; } world.models.close(false); }
@@ -3515,6 +3531,10 @@ export function create(container, state, opts = {}) {
   /* The two modes and the best view ---------------------------------------------------------------- */
   const lensK = () => tanHalf(FOV3) / tanHalf(stage.camera.fov); // distances in the 3D lens → the current lens
   const quatOf = (dir, up) => new THREE.Quaternion().setFromRotationMatrix(oM.lookAt(dir, ORIGIN, up));
+  const VIEW_DIR = world?.env.twin?.season?.direction(TOWARD)
+    ?? (local ? TOWARD.clone().setY(-slope).normalize()
+      : PIXEL ? TOWARD.clone().multiplyScalar(Math.cos(ELV))
+        .addScaledVector(UP, Math.sin(ELV)).normalize() : CAM_DIR);
   const Q3 = quatOf(VIEW_DIR, UP);
   const Q2 = quatOf(UP, TOP_UP);
   // OrbitControls per mode: 2D pans with one finger or the left button and zooms toward the pointer;
@@ -3692,11 +3712,14 @@ export function create(container, state, opts = {}) {
     introSize = stage.size();
   }
   function onOrbitKey(ev) {
-    if (roam?.active || state.view !== "web" || ev.defaultPrevented || ev.metaKey || ev.ctrlKey || ev.altKey) { return; }
-    const tag = (ev.target && ev.target.tagName) || "";
-    if (["INPUT", "SELECT", "TEXTAREA"].includes(tag)) { return; }
-    if (ev.key === "Home" || (ev.key === "Escape" && !state.selection)) { ev.preventDefault(); bestView(); cue("sweep", { best: true }); }
-    else if (ev.key === "v" || ev.key === "V") { ev.preventDefault(); state.setWebMode(mode === "3d" ? "2d" : "3d"); }
+    if (roam?.active || state.view !== "web") { return; }
+    const key = shortcut(ev);
+    if (key === "Home" || (key === "Escape" && !state.selection)) {
+      ev.preventDefault(); bestView(); cue("sweep", { best: true });
+    } else if (key === "v") {
+      ev.preventDefault();
+      if (!ev.repeat) { state.setWebMode(mode === "3d" ? "2d" : "3d"); }
+    }
   }
   document.addEventListener("keydown", onOrbitKey);
   // The controls, as in the Universe (same place and look, app.css): bottom right of the view, the
@@ -3747,9 +3770,68 @@ export function create(container, state, opts = {}) {
     moved = lookDirty = labelsDirty = offset.dirty = true;
     if (back) {
       const eye = back.eye.sub(back.target);
-      glideTo({ q: quatOf(eye.clone().normalize(), UP), d: eye.length(), fov: stage.camera.fov, target: back.target }, 1600);
+      glideTo({
+        q: quatOf(eye.clone().normalize(), UP), d: eye.length(),
+        fov: stage.camera.fov, target: back.target,
+      }, 3000);
     }
   }, () => mode, () => Boolean(orbit.glide)) : null;
+  const recall = createRecall(container, state, {
+    canvas: stage.canvas,
+    hue: id => entityHues(data).css.get(id),
+    hit(x, y) {
+      if (!roam?.active) {
+        for (const label of container.querySelectorAll(".label[data-label]:not(.is-hidden)")) {
+          const b = label.getBoundingClientRect();
+          if (x >= b.left && x <= b.right && y >= b.top && y <= b.bottom &&
+              data.entity(label.dataset.label)) { return label.dataset.label; }
+        }
+      }
+      const r = stage.canvas.getBoundingClientRect();
+      if (REAL) { return world.subjectAt(x - r.left, y - r.top); }
+      return E[pickPlanet(stage, planetList, x - r.left, y - r.top)]?.id ?? null;
+    },
+    pause(on) {
+      if (roam?.active) { roam.pause(on); return; }
+      if (on) {
+        setHover(null);
+        if (state.selection) { state.select(null); }
+        world?.models.close(false);
+      }
+      stage.setIdleDrift(!on && !local && mode === "3d" && !world?.anchored);
+    },
+    change(filter) {
+      if (!roam?.active && big) {
+        for (const id of filter?.who || []) { admit(id); }
+      }
+      for (const ent of E) {
+        const muted = Boolean(filter && !filter.subjects.has(ent.id));
+        if (muted === ent.muted) { continue; }
+        ent.muted = muted;
+        if (REAL) { ent.planet?.setDim(); }
+      }
+      lookDirty = labelsDirty = true;
+    },
+    choose(m, who) {
+      if (roam?.active) {
+        const id = [...who, ...data.anchors(m)].find(id => world.walking(id));
+        roam.guide(id, id && data.displayName(id), m);
+        return;
+      }
+      state.select({ kind: "memory", id: m.id });
+      // Selection can admit new subjects. Aim once their deck or arc has a world position.
+      const off = stage.onRender(() => {
+        off();
+        if (state.selection?.id !== m.id) { return; }
+        const mm = memById.get(m.id);
+        if (!mm?.st || !mm.anchors.length) { return; }
+        const target = new THREE.Vector3();
+        if (!world?.cardPoint(m.id, target, true)) { pointOfMemory(mm, target); }
+        orbit.best = false;
+        stage.flyTo(target, REAL ? 8 * world.M : 16 * lensK(), 750);
+      });
+    },
+  });
   function labelControls() {
     bestText.textContent = t("web.best");
     bestBtn.setAttribute("aria-label", t("web.best"));
@@ -3776,7 +3858,7 @@ export function create(container, state, opts = {}) {
   }
 
   /* Camera ---------------------------------------------------------------------------------------- */
-  const offset = { y: 0, ty: 0, w: 0, dirty: true };
+  const offset = { y: 0, ty: 0, w: 0, h: 0, dirty: true };
   const panels = panelOffset(stage, state, (id) => {
     const ent = E[entIndex.get(id)];
     return ent && ent.present ? ent.pos : null;
@@ -3791,9 +3873,12 @@ export function create(container, state, opts = {}) {
   }
   function applyOffset(dt) {
     if (orbit.pointers.size || (!freeFrame() && (orbit.glide || stage.flying || arrival))) { return; }
-    if (offset.dirty) { measureOffset(); }
+    const { width, height } = stage.size();
+    // The card changes its side when a phone is turned: measure again at every new size.
+    if (offset.dirty || offset.w !== width || offset.h !== height) { measureOffset(); }
     const k = stage.reducedMotion || (offset.w === 0 && freeFrame()) ? 1 : 1 - Math.exp(-dt * 6); // (a narrow phone's first frame: there at once)
-    offset.w = stage.size().width;
+    offset.w = width;
+    offset.h = height;
     offset.y = Math.abs(offset.ty - offset.y) < 0.5 ? offset.ty : offset.y + (offset.ty - offset.y) * k;
     panels.apply(k, offset.y);
   }
@@ -3944,6 +4029,7 @@ export function create(container, state, opts = {}) {
       const ent = id && entIndex.has(id) ? E[entIndex.get(id)] : null;
       if (ent && ent.planet && ent.planet.refigure) { ent.planet.refigure(); }
     }),
+    state.on("portrait", id => labels.redecorate(id)),
     state.on("lang", () => { langDirty = true; selDirty = true; labelControls(); roam?.label(); if (hoverHit) { const h = hoverHit; hoverHit = null; setHover(h); } }),
     state.on("motion", (v) => { stage.setReducedMotion(v); offset.dirty = true; M.forEach((mm) => { mm.birth = BIRTH_NONE; }); lookDirty = true; }),
   ];
@@ -4213,6 +4299,7 @@ export function create(container, state, opts = {}) {
       makeFlatSoon();
     },
     hide({ contextLost = false } = {}) {
+      recall.hide();
       roam?.exit();
       stage.stop();
       places?.hide();
@@ -4225,6 +4312,7 @@ export function create(container, state, opts = {}) {
     resize() { stage.resize(); offset.dirty = true; offset.w = 0; if (arrival) { arrival.resize(); } },
     dispose() {
       flatStop();
+      recall.dispose();
       roam?.dispose();
       places?.dispose();
       if (REAL) { document.removeEventListener("visibilitychange", webVisibility); }

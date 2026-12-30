@@ -300,12 +300,13 @@ def _keyed(resolved: ResolvedRole) -> str:
     return resolved.api_key
 
 
-def _chat_endpoint(environment: Mapping[str, str], resolved: ResolvedRole) -> ChatEndpoint:
+def _chat_endpoint(environment: Mapping[str, str], resolved: ResolvedRole, *,
+                   optional: bool = False) -> ChatEndpoint:
     managed = host_managed(environment)
     options = read_start({}, environment, only=_CHAT_OPTIONS)
     return ChatEndpoint(
         base_url=resolved.base_url, model=resolved.model, managed=managed,
-        api_key=(resolved.api_key or "") if managed else _keyed(resolved),
+        api_key=(resolved.api_key or "") if managed or optional else _keyed(resolved),
         structured_output=cast(StructuredOutput, options["chat_structured_output"]),
         reasoning=cast(ReasoningParameters, options["chat_reasoning"]),
         model_pattern=resolved.pattern,
@@ -314,7 +315,9 @@ def _chat_endpoint(environment: Mapping[str, str], resolved: ResolvedRole) -> Ch
     )
 
 
-def resolve_endpoints(environment: Mapping[str, str]) -> tuple[ChatEndpoint, EmbeddingEndpoint]:
+def resolve_endpoints(
+    environment: Mapping[str, str], *, optional_chat: bool = False,
+) -> tuple[ChatEndpoint, EmbeddingEndpoint]:
     """Resolve the chat and embedding endpoints, without network access.
 
     Each role resolves its preset, model and provider (``core/model_identity.resolve_role``):
@@ -326,7 +329,7 @@ def resolve_endpoints(environment: Mapping[str, str]) -> tuple[ChatEndpoint, Emb
         QuoteMemError: ``provider_unavailable`` naming a missing key, or ``schema_invalid``
             naming a malformed variable. Values are never named.
     """
-    chat = _chat_endpoint(environment, _role(environment, "chat"))
+    chat = _chat_endpoint(environment, _role(environment, "chat"), optional=optional_chat)
     embed = _role(environment, EMBED_ROLE_NAME)
     options = read_start({}, environment, only=_EMBED_OPTIONS)
     timeout = options.amount("embed_timeout_seconds")
@@ -386,7 +389,7 @@ RESTORING: Final = "restoring"
 """A file in a data folder while ``quotemem cloud restore`` fills it; the last thing to go."""
 
 
-def prepare_data_dir(data_dir: Path, *, restoring: bool = False) -> Path:
+def prepare_data_dir(data_dir: Path, *, restoring: bool = False, demo: bool = False) -> Path:
     """Create the private data directory and its workspace directory.
 
     Args:
@@ -402,6 +405,9 @@ def prepare_data_dir(data_dir: Path, *, restoring: bool = False) -> Path:
             ``cloud_restore_unfinished`` for a folder that a restore fills, or was filling when
             it was cut off.
     """
+    from quotemem.agent.demo_control import check_folder
+
+    check_folder(data_dir, demo=demo)
     data_dir = storage_path(data_dir.expanduser())
     workspace = data_dir / "workspace"
     try:

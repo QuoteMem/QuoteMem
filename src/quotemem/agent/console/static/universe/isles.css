@@ -40,9 +40,10 @@ html[lang|="zh"] body.skin-isles { --isl-letter: var(--font); }
 /* ---- The bars: top bar and time bar -------------------------------------------------------- */
 body.skin-isles:where(:not([data-view="transit"])) .topbar,
 body.skin-isles:where(:not([data-view="transit"])) .timebar { background: var(--isl-cream); box-shadow: none; }
-body.skin-isles:where(:not([data-view="transit"])) .topbar { border-bottom: 2px solid var(--isl-ink); }
+body.skin-isles:where(:not([data-view="transit"])) .topbar {
+  --brand-mark: url("../logo.svg"); border-bottom: 2px solid var(--isl-ink);
+}
 body.skin-isles:where(:not([data-view="transit"])) .timebar { border-top: 2px solid var(--isl-ink); }
-body.skin-isles:where(:not([data-view="transit"])) .brand-mark { border-radius: var(--isl-r-sm); }
 body.skin-isles:where(:not([data-view="transit"])) .brand-name {
   font-family: var(--isl-letter); font-weight: 800; letter-spacing: 0.08em; text-transform: uppercase;
   color: var(--isl-ink); text-shadow: 2px 2px 0 var(--isl-cream-2);

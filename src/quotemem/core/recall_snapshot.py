@@ -439,6 +439,8 @@ class SourceRowV2:
     clock_ahead_ms: _Nonnegative = 0
     forget_turn_binding: str | None = None
     after_write_ms: SystemTimestamp | None = None
+    published: bool = False
+    """This row is a Run's output. No incoming Add is processing it."""
 
     def __post_init__(self) -> None:
         """Keep the vector dimension, the part range and its spans and bindings coherent."""
@@ -475,9 +477,10 @@ class SourceRowV2:
             for field in fields(cls)
             if field.name not in {
                 "source_participant", "withheld_spans", "entity_bindings", "utc_offset_minutes",
-                "clock_ahead_ms", "forget_turn_binding", "after_write_ms",
+                "clock_ahead_ms", "forget_turn_binding", "after_write_ms", "published",
             }
         }
+        values["published"] = row.get("origin_run_id") is not None
         descriptor = cast(Mapping[str, Any] | None, row.get("source_descriptor"))
         if descriptor is not None:
             values["utc_offset_minutes"] = descriptor.get("utc_offset_minutes")

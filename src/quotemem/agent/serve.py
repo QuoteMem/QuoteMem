@@ -340,6 +340,7 @@ class AgentService:
     cloud: CloudService | None = None
     """The cloud copy (``quotemem.cloud``); its scheduler starts once the store is attached."""
     trial: bool = False
+    demo_owner: contextlib.ExitStack | None = None
 
     def core_environment(self) -> RoutedEnvironment:
         """The core's environment: the placeholder keys and the current chat model."""
@@ -365,10 +366,12 @@ class AgentService:
                 file.close()
             except (OSError, sqlite3.Error) as error:
                 service_log.fault(Place.FILE_CLOSE, error, file=type(file))
+        if self.demo_owner:
+            self.demo_owner.close()
 
 
 def compose(options: AgentServeOptions, environment: Mapping[str, str],
-            settings: Settings | None = None) -> AgentService:
+            settings: Settings | None = None, *, demo: LocalModel | None = None) -> AgentService:
     """Resolve and bind everything the service needs, without network access.
 
     Args:
@@ -384,20 +387,27 @@ def compose(options: AgentServeOptions, environment: Mapping[str, str],
             an unfinished rebuild (``agent.rebuild.settle``).
         OSError: When the data directory cannot be made private.
     """
+    from quotemem.agent.demo_control import DemoControl, check_folder, installation
+
+    check_folder(options.data_dir, demo=demo is not None, environment=environment)
+    if bool(installation(options.data_dir.expanduser())) != (demo is not None):
+        raise QuoteMemError("workspace_unsafe", "Open a demo folder with quotemem sample")
     closed = closings()
     start = started(options, environment)
     # Before anything is written: a start that cannot serve leaves no new folder.
     remembered, served = _remembered(
         start, environment, options.data_dir, resuming=settings is not None)
+    if demo is not None:
+        served = ServiceModels(environment, demo.files.model, local=demo)
     settings = settings or remembered
     models = served.of(settings.now())
     early_search = start.on("early_search")
     own_new_files()
-    workspace = prepare_data_dir(options.data_dir)
+    workspace = prepare_data_dir(options.data_dir, demo=demo is not None)
     if workspace.parent != options.data_dir:
         options = replace(options, data_dir=workspace.parent)
     service_log.open_folder(options.data_dir)
-    if closings() != closed:
+    if demo is None and closings() != closed:
         service_log.phase("closed_to_others", told=True)
         notice({"status": "closed_to_others", "path": str(local_path(options.data_dir)),
                 "message": CLOSED_TO_OTHERS})
@@ -421,7 +431,10 @@ def compose(options: AgentServeOptions, environment: Mapping[str, str],
     if previous:
         check_binding(previous, embedding_model=embedding.model,
                       dimensions=config.embedding_dimensions)
-    if isinstance(embedding.command, LocalModel):
+    if demo is not None:
+        if embedding.command is not demo or embedding.model != demo.files.model:
+            raise QuoteMemError("binding_mismatch", "Demo mode requires its local model")
+    elif isinstance(embedding.command, LocalModel):
         embedding.command.prepare()
     token, token_source = load_token(options.data_dir, environment)
     binding = bind_store(
@@ -456,7 +469,7 @@ def compose(options: AgentServeOptions, environment: Mapping[str, str],
     )
     main_user = (options.default_user_id if options.multi_user or options.user_configured
                  else kept_main_user(options.data_dir.expanduser(), options.default_user_id))
-    store = AgentStore()
+    store = AgentStore(demo=demo is not None)
     store.capped = spend.exhausted
     gateway = AgentGateway(
         credentials, state, default_user_id=main_user,
@@ -478,7 +491,8 @@ def compose(options: AgentServeOptions, environment: Mapping[str, str],
     def ask(now: Snapshot) -> None:
         # Everything that waits goes on with these models. The store's record of the latest
         # chat model comes last: it only informs.
-        models = served.of(now)
+        # A demo rebuild has its own temporary key for replay.
+        models = routes.models if demo is not None and settings.stopped else served.of(now)
         routes.use(models)
         check.use(models, share=routes)
         state.endpoints = _endpoints(models)
@@ -531,13 +545,15 @@ def compose(options: AgentServeOptions, environment: Mapping[str, str],
         gateway, ConsoleAuth(),
         ClientTracker(data_dir / CLIENTS_FILE, names=gateway.tool_names), STATIC_DIR,
         info=lambda: {**facts, **settings.now().all_marked(_asked(routes.models))}, tray=None,
-        photos=gateway.photos,
+        photos=gateway.photos, demo=demo is not None,
     )
     gateway.console.assistant = Assistant(routes)
+    gateway.console.demo = DemoControl(gateway.console, routes, data_dir, demo, environment)
     from quotemem import __version__
 
-    cloud = CloudService(data_dir, store, release=__version__, main_user=gateway.main_user,
-                         settle_photos=partial(gateway.photos.sweep, store))
+    cloud = None if demo is not None else CloudService(
+        data_dir, store, release=__version__, main_user=gateway.main_user,
+        settle_photos=partial(gateway.photos.sweep, store))
     gateway.cloud = cloud
     gateway.disk = DiskState(data_dir)
     gateway.imports = HistoryImports(
@@ -687,6 +703,9 @@ def check(
     Returns:
         The report: ``ok``, the failing role and hint, the store and providers.
     """
+    from quotemem.agent.demo_control import check_folder
+
+    check_folder(options.data_dir, demo=False)
     start = started(options, environment)
     settings, served = _remembered(start, environment, options.data_dir, probing=True)
     models = served.of(settings.now())
@@ -1351,6 +1370,8 @@ async def _serve_bound(
     async def leave() -> None:
         # The next service may open the folder once the store's lock is free, so every write
         # beside the store ends before.
+        if console and console.demo:
+            await asyncio.to_thread(console.demo.close)
         if importing is not None:
             importing.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -1424,6 +1445,9 @@ def run_agent(
         transport: A provider transport replacing the network (tests).
         async_transport: Its asynchronous counterpart.
     """
+    from quotemem.agent.demo_control import check_folder
+
+    check_folder(options.data_dir, demo=False)
     limit_malloc_arenas()
     raise_descriptor_limit()
     with service_log.installed(ignored=told_by_the_listener, data_dir=options.data_dir):

@@ -806,7 +806,9 @@ def main(
             help="The cumulative source bytes of a user from which the fast tier runs",
         )
     args = sys.argv[1:]
-    if args[:1] == [PLACE_COMMAND]:
+    if args[:2] == ["import", "sample"]:
+        args[:2] = ["sample"]
+    elif args[:1] == [PLACE_COMMAND]:
         from quotemem.agent.places.local import build_args
 
         args = build_args(args)

@@ -15,6 +15,7 @@
 
 import * as THREE from "./three.js";
 import { strideStart } from "./real-gait.js";
+import { createPoses } from "./real-poses.js";
 
 const { abs, acos, atan2, cos, exp, hypot, max, min, sin, sqrt } = Math;
 const clamp = (x, a, b) => min(b, max(a, x));
@@ -38,6 +39,7 @@ const NARROW = 0.1;      // and in the air it passes the other foot so far on it
 const STEP = 0.3;        // s: a step of one who stands
 const FADE = 0.02;       // m/s, and rad/s ten times that: what is left of a step goes
 const BEND = 22;         // rad/s: a knee turns no faster (in the recordings up to 20)
+const DROP = 4.6;        // m/s down from a high backswing while the stride shortens
 const JUMP = 0.3;        // m at once: it was set down there
 
 /* A recording of a walk or a run: its way forward is taken out of the clip and goes to the body (left in,
@@ -70,7 +72,78 @@ export function takeStride(scene, clip) {
       return n / moments;
     });
   });
+  const speed = (way[way.length - 1] - way[0]) / (100 * clip.duration);
+  if (speed > 1.5) { balance(scene, clip, times, speed); }
   return { times, way, start, down };
+}
+
+// Match the arm drive to the opposite foot on the same sample of the recording.
+// Work in figure axes (cm). Neither the mixer nor the foot solver needs a second clock.
+function balance(scene, clip, times, speed) {
+  const bone = name => scene.getObjectByName("Bip01_" + name);
+  const back = bone("Spine1"), head = bone("Head");
+  const run = smooth((speed - 2) / 3);
+  const arms = [bone("L_UpperArm"), bone("R_UpperArm")];
+  const elbows = [bone("L_Forearm"), bone("R_Forearm")];
+  const hands = [bone("L_Hand"), bone("R_Hand")];
+  const feet = [bone("L_Foot"), bone("R_Foot")];
+  const curves = [back, head, ...arms, ...elbows].map(b => ({
+    bone: b, track: clip.tracks.find(t => t.name === b.name + ".quaternion"),
+    saved: quat(), keys: [],
+  }));
+  const mixer = new THREE.AnimationMixer(scene);
+  const action = mixer.clipAction(clip).play();
+  action.setLoop(THREE.LoopOnce, 1);
+  action.clampWhenFinished = true;
+  const across = new THREE.Vector3(1, 0, 0), v = v3(), q = quat();
+  const z = b => b.getWorldPosition(v).z;
+  const y = b => b.getWorldPosition(v).y;
+  const gap = pair => z(pair[1]) - z(pair[0]);
+  const rotate = (b, axis, angle) => {
+    v.copy(axis).applyQuaternion(b.parent.getWorldQuaternion(q).invert());
+    b.quaternion.premultiply(q.setFromAxisAngle(v, angle));
+  };
+  // Remove the average backward tilt, keeping the recorded rise and nod.
+  let lean = 0;
+  for (const t of times) {
+    action.time = t; mixer.update(0);
+    lean += z(head) - z(back);
+  }
+  const pitch = clamp((4 + run * 6 - lean / times.length) / 41, 0, 0.28);
+  action.reset().play();
+  for (const t of times) {
+    action.time = t; mixer.update(0);
+    for (const c of curves) { c.saved.copy(c.bone.quaternion); }
+    const stride = gap(feet);
+    rotate(back, across, pitch);
+    const twist = clamp((gap(arms) + (0.07 + run * 0.06) * stride) / 36, -0.24, 0.24);
+    rotate(back, UP, -twist);
+    rotate(head, UP, twist * 0.8);
+    rotate(head, across, -pitch * 0.48);
+    const span = y(arms[0]) + y(arms[1]) - y(hands[0]) - y(hands[1]);
+    const drive = clamp((0.66 * stride + gap(hands)) / max(span, 42), -0.56, 0.56);
+    rotate(arms[0], across, -drive);
+    rotate(arms[1], across, drive);
+    // An elbow swept back above the ribs brings its hand up behind the shoulder.
+    // Keep that hand low and let the other complete the forward swing.
+    if (run) {
+      const lift = arms.map((a, i) => atan2(z(elbows[i]) - z(a), y(a) - y(elbows[i])));
+      for (let i = 0; i < 2; i++) {
+        const reach = max(0, -1 - lift[1 - i]) * 0.65;
+        rotate(arms[i], across, run * (lift[i] - clamp(lift[i] + reach, -1, 0.83)));
+        rotate(elbows[i], across, run * max(0, -1 - lift[i]) * 0.62);
+      }
+    }
+    for (const c of curves) { c.keys.push(...c.bone.quaternion.toArray()); }
+    // The mixer only writes changed tracks, including at the loop seam.
+    for (const c of curves) { c.bone.quaternion.copy(c.saved); }
+  }
+  mixer.stopAllAction();
+  mixer.uncacheRoot(scene);
+  for (const c of curves) {
+    c.track.times = new Float32Array(times);
+    c.track.values = new Float32Array(c.keys);
+  }
 }
 
 /* The bones that carry the feet, followed by hand from the figure's own origin (cm): a frame needs these few only,
@@ -113,6 +186,7 @@ export function createFeet(figure) {
   const arms = ["L", "R"].map(side => ["UpperArm", "Forearm"].map(name =>
     person.getObjectByName("Bip01_" + side + "_" + name)));
   for (const bone of arms.flat()) { if (bone) { moved.push(bone.quaternion); } }
+  let poses;
   moved.push(root.quaternion);
   const given = moved.map((o) => o.clone()); // what the clips gave them: a mixer writes only what changes
   let held = false; let known = false; let idle = true;
@@ -199,7 +273,8 @@ export function createFeet(figure) {
       if (f.down) {
         const other = feet[1 - f.side]; const up = goes && f.next > SOON && !gait.stands(legs.shares, legs.phase, f.side);
         const across = f.outward * (b.ankle.x * s + f.x) < -OVER; f.early &&= up;
-        if (goes ? across || (up && (!f.early || hypot(f.x, f.z) > LEAD))
+        const pivoting = other.down && abs(turn) > dt && abs(f.twist) > TWIST * 0.75;
+        if (goes ? across || pivoting || (up && (!f.early || hypot(f.x, f.z) > LEAD))
           : amiss(f) && other.down && (f.side || off(f) + abs(f.twist) / 4 > off(other) + abs(other.twist) / 4)) {
           f.down = false; f.part = 0;
           for (const k in f.from) { // it comes down as far ahead as it stays behind while it stands
@@ -207,7 +282,7 @@ export function createFeet(figure) {
           }
         }
       } else { // as far as the gait says; one who comes to a stand does not wait for it
-        const own = (dt / STEP + abs(turn) / (4 * STEP)) * (1 - goes);
+        const own = (dt / STEP) * (1 - goes) + abs(turn) / (4 * STEP);
         const walked = !goes || !was ? 0 : f.next > was + 0.5 ? 1 : (1 - f.part) * max(0, 1 - f.next / was);
         f.early = own > walked; f.part += max(own, walked);
         // A low heel can touch in the last frame before the recorded landing.
@@ -226,7 +301,12 @@ export function createFeet(figure) {
       if (f.down && still && !amiss(f)) { // the rest of a step
         const left = 1 - FADE * dt / max(1e-9, off(f), abs(f.twist) / 10); for (const k in stay) { f[k] *= left < 0.02 ? 0 : left; }
       } else if (f.down) { Object.assign(f, stay); } else {
-        for (const k in stay) { const free = f.from[k] + (f.lead[k] * goes - f.from[k]) * smooth(part); f[k] = free + (stay[k] - free) * stays; }
+        // Let the recording pass the other leg freely between release and landing.
+        for (const k in stay) {
+          const free = f.from[k] * (1 - smooth(2 * part))
+            + f.lead[k] * goes * smooth(2 * part - 1);
+          f[k] = free + (stay[k] - free) * stays;
+        }
         const other = feet[1 - f.side]; const room = f.outward * ((b.ankle.x - other.b.ankle.x) * s + f.x - other.x);
         if (room < NARROW) { f.x += f.outward * (NARROW - room) * (1 - stays) * (other.down ? 1 : 0.5); }
         up = min(LIFT[2], LIFT[0] + LIFT[1] * hypot(f.from.x, f.from.z)) * (1 - stays) * (part < 0.5 ? 1 : goes * (1 - (2 * part - 1) ** 4) + (1 - goes) * smooth(2 - 2 * part));
@@ -239,7 +319,7 @@ export function createFeet(figure) {
       f.level = floor ? f.level + clamp(level - f.level, -climb, climb) : level;
       const a = cos(f.twist); const d = sin(f.twist); x = b.ankle.x - pivot.x; z = b.ankle.z - pivot.z;
       const high = (recorded + tip * (1 - stays) - chain.sole) * s;
-      f.above = max(high, up) / s;
+      f.above = max(high, up, f.down ? 0 : f.above * s - DROP * dt) / s;
       f.to.set(pivot.x + x * a + z * d + f.x / s,
         b.ankle.y + recorded - pivot.y + (f.level - at.y - high) / s + f.above,
         pivot.z - x * d + z * a + f.z / s);
@@ -282,7 +362,6 @@ export function createFeet(figure) {
     if (abs(late) < 1e-4) { late = 0; }
     if (!sink && low < 0.01) { low = 0; }
     Object.assign(last, at); idle = done && !goes && !low && !late;
-    moved.forEach((o, i) => given[i].copy(o)); held = true;
     root.position.y += late / s - low;
     for (const f of feet) { bend(f, late / s - low, BEND * dt); }
   }
@@ -329,28 +408,29 @@ export function createFeet(figure) {
     root.position.y *= 1 - 0.78 * down - 0.12 * brace;
   }
 
-  // Bend at the hip in figure axes. Each knee folds about its own hinge.
-  function spring(air) {
-    moved.forEach((o, i) => given[i].copy(o)); held = true;
-    if (air.recovery) { tumble(air); return; }
-    const fold = smooth(air.age * 8) * smooth((air.vy + 6.8) / 5);
-    chain.read();
-    chain.legs.forEach((b, i) => {
-      const lift = fold * (i ? 0.43 : 0.96);
-      const swing = v.set(1, 0, 0).applyQuaternion(q.copy(chain.turned).invert());
-      b.thigh.quaternion.premultiply(p.setFromAxisAngle(swing, -lift));
-      b.calf.rotateZ(-fold * (i ? 1.25 : 1.1));
-      b.foot.rotateZ(0.26 * fold);
-      arms[i][0]?.rotateY((i ? 0.65 : -0.45) * fold);
-      arms[i][1]?.rotateZ(-0.68 * fold);
-    });
-  }
   return {
-    step(dt, legs, at, floor, air) { // (a frame without time shows the last one again)
-      if (held && (dt > 0 || !at)) { held = false; moved.forEach((o, i) => o.copy(given[i])); }
-      play(figure, legs); figure.mixer.update(dt); figure.posture?.apply();
-      if (at) { hold(dt, at, legs, floor); } else { known = false; }
-      if (air) { spring(air); }
+    step(dt, legs, at, floor, air, walk) {
+      if (held && !dt && at && !walk?.posture?.depth) { return; }
+      if (held) { held = false; moved.forEach((o, i) => o.copy(given[i])); }
+      play(figure, legs); figure.mixer.update(dt);
+      figure.posture?.apply(1 - (legs?.weight || 0));
+      const pose = walk?.posture;
+      if (!poses && ((air && !air.recovery) || walk?.landing || pose?.depth)) {
+        poses = createPoses(person);
+        for (const b of poses.extra) {
+          moved.push(b.quaternion);
+          given.push(b.quaternion.clone());
+        }
+      }
+      if (at || air || walk?.landing || pose?.depth) {
+        moved.forEach((o, i) => given[i].copy(o));
+        held = true;
+      }
+      if (at && !(pose?.depth >= 1)) { hold(dt, at, legs, floor); }
+      else { known = false; }
+      if (air?.recovery) { tumble(air); }
+      else if (pose?.depth) { poses.low(pose, at, floor); }
+      else if (air || walk?.landing) { poses.jump(air, walk?.landing); }
     },
   };
 }

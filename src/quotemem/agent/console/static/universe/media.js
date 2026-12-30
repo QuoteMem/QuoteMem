@@ -256,7 +256,7 @@
   }
 
   function changed() {
-    try { window.localStorage.setItem("quotemem.console.changed", String(Date.now())); } catch (error) { /* tab only */ }
+    globalThis.QMPrefs?.setItem("quotemem.console.changed", String(Date.now()));
     redraw();
   }
 

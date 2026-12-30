@@ -4,13 +4,14 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>QuoteMem setup</title>
+<link rel="icon" href="/logo.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/setup.css">
 <script src="/setup.js" defer></script>
 </head>
 <body>
 <main>
   <header>
-    <h1>QuoteMem <span data-t="title"></span></h1>
+    <h1><img src="/logo.svg" width="32" height="32" alt="">QuoteMem <span data-t="title"></span></h1>
     <button type="button" id="lang" class="link"></button>
   </header>
   <section id="update" hidden>
@@ -19,6 +20,22 @@
   </section>
   <p id="intro" data-t="intro"></p>
   <p id="fatal" class="bad" hidden></p>
+
+  <section class="visit" aria-labelledby="sampleTitle">
+    <svg viewBox="0 0 64 48" width="60" height="45" fill="none" aria-hidden="true"
+      stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round">
+      <circle cx="46" cy="11" r="6" fill="currentColor" opacity=".4" stroke="none"/>
+      <path d="M4 38h56M11 38V22h10v16M21 38V11l12-5v32M26 16h2m-2 5h2m-2 5h2"/>
+      <path d="M33 27h8v11M41 38V26l7-6 7 6v12M46 38v-7h4v7M10 43h16m12 0h14"/>
+    </svg>
+    <div>
+      <h2 id="sampleTitle" data-t="sampleTitle"></h2>
+      <p id="sampleHint" data-t="sampleHint"></p>
+    </div>
+    <button type="button" id="sample" aria-describedby="sampleHint" data-t="sample" disabled>
+    </button>
+    <div id="sampleStatus" role="status"></div>
+  </section>
 
   <section id="models">
     <h2 data-t="models"></h2>

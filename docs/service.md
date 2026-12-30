@@ -1129,7 +1129,9 @@ memories these are. It shows:
 
 `quotemem open` ([Open the memory console](cli.md#open-the-memory-console))
 opens it with a fresh sign-in, and so does the tray icon the service shows in
-a desktop session ([Tray icon](configuration.md#tray-icon)).
+a desktop session ([Tray icon](configuration.md#tray-icon)). Look for two
+quotation corners holding a short amber line. On the Mac menu bar, the
+whole mark takes the menu text colour.
 
 The console signs in without the token reaching the page. `POST
 /agent/console/code` (with the token) returns a one-time code, valid for 60
@@ -1183,6 +1185,61 @@ The desktop console on the main service has the following protections.
 - Memory reads such as Search use the same routes and checks as a tool's.
   The request log omits their content. They are listed
   as the client `console`, which no other request can claim.
+
+### Sample memories
+
+Choose **Open demo** in setup, **Demo mode** in Memories or
+[`quotemem sample`](cli.md#try-sample-memories). The import page, empty
+views and the city picker also offer a way in. The demo opens in its own
+window or tab. The strip at the top stays visible in Free walk.
+
+If you opened the demo from setup, setup stays open while you explore.
+Using the close button in setup also ends its demo. If you close the demo
+tab, the demo stops after three minutes without a status request and
+setup then waits 15 minutes for activity.
+
+Choose **Look around without a key** to enter Parallel City. The first
+visit downloads about 667 MB for local search. You can walk, open quotes
+and search by word while Qwen3 Embedding 0.6B loads. If the download
+stops, use **Retry download**. The model runs on your computer.
+
+Alex's fictional story runs from July 2024 through July 5, 2026. Move
+back along the timeline to see how friends met. In the Memory list, ask
+**What luggage did I bring to France?** Open a result and follow **Open
+in original text** to read Alex's own words. Try **door code** to see a
+withheld detail. A selected memory can be forgotten locally. Checking
+other mentions, forgetting by description, adding chats and using the
+assistant need a chat model.
+
+For chat, enter an Alibaba Cloud Model Studio key at the welcome screen
+or when prompted later. You can also choose to use an existing Model
+Studio key. QuoteMem checks it with a short request. The demo uses
+DeepSeek V4.1 Flash with thinking off. Chat requests go to the provider
+and may cost money. The demo keeps the checked key in its own settings,
+including a copy if you chose your existing key. Next time it opens
+directly in Parallel City without another check. If the provider refuses
+the key or the balance runs out, you can enter a key again or keep
+exploring without chat.
+
+**Exit demo** returns to the previous tab. Edits, photos, figures and
+new memories stay in the demo folder. New entries use the actual date.
+**Clear sample data** removes that folder, including its key and local model.
+You can also clear it from Memories or Settings. Opening it again starts
+the story afresh. Keep demo folders apart from personal stores and service
+settings. Clear checks for unrelated files and waits for map downloads to
+stop before moving the folder aside. If interrupted, the next open or
+Clear finishes removing that same demo. Open demo tabs discard their
+contents if a different demo answers or the service stays offline through
+several retries. A brief interruption keeps your page open.
+The memory list’s **Export JSON** saves only the loaded rows. Cloud copy
+is unavailable in demo mode.
+To keep your edits and photos, [export the demo](cli.md#try-sample-memories)
+before clearing. Store the export and its passphrase outside the demo folder.
+
+The second service accepts only local console visits with the usual
+sign-in. Your own tab, connected apps, MCP tools, search, exports and
+backups keep using your personal store. A paired phone keeps its usual
+limited pages. The demo never changes your normal model settings.
 
 ### Use QuoteMem on your phone
 
@@ -1351,6 +1408,7 @@ memory, quote or query) are kept in `<data-dir>/console/clients.json`
 | `GET /console/universe/` | Memory universe, Memory web and Transit map. The page uses `no-store`. `GET /console/universe` redirects there (302) |
 | `POST /console/api/session`, `POST /console/api/logout` | Trade a code for the session cookie and page key; end the session |
 | `GET /console/api/overview`, `clients`, `activity`, `users` | The service, the tools, the latest requests, the users |
+| `GET`, `POST /console/api/demo` | Check or control [demo mode](#sample-memories) from the signed-in desktop console |
 | `POST /console/api/memories`, `history`, `provenance`, `search` | The memory reads (`/memory/list`, `/memory/history`, `/memory/provenance`, `/memory/search`) |
 | `POST /console/api/graph`, `graph_mark` | [Memory graph](#memory-graph) and its forget mark (`/memory/graph`, `/memory/graph/mark`) |
 | `POST /console/api/people` | Merge or split people, or undo a change on a [person's card](cli.md#correct-who-a-memory-is-about) |
@@ -1420,6 +1478,20 @@ table").
 - The console's Activity lists a tool's `/memory/graph` reads as "Memory
   universe" and counts them as reads; `/memory/graph/mark` reads are not
   listed.
+- In any look of **Memory web**, right-click a figure or name to see its
+  memories. Right-click open ground or sky for everyone. You can still drag
+  with the right button to pan. A two-finger click or Control-click on a Mac
+  works too. On touch, press and hold. Or choose **Memories**, press R, or
+  use the menu key or Shift+F10 with the view in focus.
+- Choose several names under **With whom** for memories they share. Search
+  by name in a long list. **When** counts back from the date shown on the
+  time bar. Drag either end of the range or use the arrow keys to choose
+  the first and last day. The newest matches come first. **Source** opens
+  the memory in the console. Close the panel to keep the matches bright.
+  Choose **Clear filters** or the × beside the count to start over.
+- In Parallel City, choosing a memory brings its deck into view. During
+  **Free walk**, opening the panel pauses the walk. Choose a memory for
+  directions to someone in it, or press Esc to return to the walk.
 - Five looks draw the same views. In the switch they come in this order:
   Cloud Isles, Parallel City, Pixel, Cosmos and Comic; Cosmos is the default.
   On a phone, close the card to reach the view controls again.
@@ -1456,8 +1528,7 @@ table").
     down to sharper, simpler shadows and then to none, with a soft dark
     patch under each figure instead, and it starts there on a computer
     that draws without a graphics card.
-  - Parallel City: the Memory web as a waterfront plaza at golden hour
-    inside a town that runs to the haze. Every subject is a person, a pet or
+  - Parallel City: the Memory web in a town square. Every subject is a person, a pet or
     a thing standing at its place. The memories two of them share are a
     golden arc of light between them with a holographic deck of cards at its
     top that the wheel, a swipe or the arrow keys flip through; a person's
@@ -1468,18 +1539,60 @@ table").
     universe keeps the Cosmos look. Its scene files (the people, the clips,
     the props, the surfaces and the sky) ship with the package.
 
-    **Free walk** takes you into the street at eye level. The camera glides
-    in, the people and pets of the web walk up to you, and they walk back to
-    their places when you press Esc or switch it off; the web then opens
-    where you stopped. They wait for passing cars. The small area map in the
-    top right corner shows the streets, the people and where you look: press
-    M or click it for a larger one. Walk with WASD or the arrow keys, hold
-    Shift to run, and press Space to jump. Jump onto a car and it carries
-    you along. Step off to drop back to the street. Press E near a car,
-    a bench, the coffee stand, the library or a person to interact.
-    In a mapped square, look for cars and benches on nearby open ground
-    even when people surround you at the start.
-    Your car can push another car along. A parked car stays where it
+    **Free walk** starts behind you as people and pets gather around you.
+    Press F or tap **First person** to see through your own eyes. Use the
+    same control to switch back. The key guide reads **F first person**
+    (**F 第一人称** in Chinese). You can also zoom all the way in with the
+    wheel or spread two fingers, then zoom out one step to return.
+    The browser remembers your choice for the next walk.
+    Drag to look around. In first person, W walks where you look and A
+    and D step sideways. Look down to see your feet. On a bicycle you
+    look over the handlebars. In a car you sit behind the wheel. After
+    a glance to the side while driving, the view returns to the road.
+    Press Esc or turn off **Free walk**. People and pets head back
+    together as the web opens where you stopped. They
+    walk briskly or run from farther away and wait for passing cars.
+    Beside a wall or under an awning, the camera moves closer to keep
+    you in view. It eases back as the street opens up.
+    The small area map in the top right shows the streets, the people
+    and where you look. A dashed line marks the city limit. Look for painted
+    panels where the paving ends and yellow markings where traffic continues.
+    Press M or click the map to enlarge it.
+    Cars follow the streets and park along the kerbs. People walk on
+    pavements and cross roads and squares. Places with more open ground
+    have more walkers. Watch them move on the larger map.
+    Walk with WASD or the arrow keys. Hold Shift to run. Press Space to
+    jump onto a bench or a low wall. Jump onto a car and it carries you
+    along. Step off to drop back to the street. If the car goes beyond the
+    city limit, you step off before it leaves.
+    Press C to crouch or Z to lie down and crawl. Press the same key
+    again to stand, or C while lying down to come up to a crouch.
+    Space or Shift also gets you up. If there's something overhead,
+    keep moving and you'll stand as soon as there's room.
+    Press E near a bench, the coffee stand, the library or a person
+    to interact. You stand up before getting into a car or onto a bicycle.
+    With a Chinese input method on, use the same keys. Click in the city
+    to steer again after typing in a field or asking the assistant.
+    Press V or tap **Bring car** to call your car. The map marks it in gold.
+    Use V again to bring the same car back. If there's no room, move onto
+    open ground and try again. Press E or tap **Get in** beside a stopped
+    car to walk to the door and get in. Use W and S to drive and reverse,
+    A and D to steer, and Shift to speed up.
+    Press E to stop and get out. If one door is blocked, you can use the
+    other. If both are blocked, move the car and try again. Press E again
+    or steer to finish getting in or out sooner. Reduced motion skips the
+    door movement.
+    Choose **Bicycle** in the guide or on the enlarged map. Follow the
+    arrows to a bicycle or press V or tap **Bring bike** to call one.
+    Press E to get on. W pedals at about 15 km/h. Hold Shift for about
+    25 km/h. Steer with A and D, brake with S and press E to
+    get off. At a dead end, stop pedalling and steer with one foot down
+    to turn the bicycle around. It stays where you leave it. Kerbs slow you down
+    and high steps stop you. After a hard hit you may tip over and get
+    back up. Like cars, bicycles stop for your memories.
+    Walk, ride or drive around posts, benches and railings. You can pass
+    under a high arch. A hard hit on a fixed object jolts the car to
+    a stop. Your car can push another car along. A parked car stays where it
     stops for the rest of the walk. Traffic steers back into its lane.
     A passer-by knocked over gets up and walks on. Your car always stops
     for the people, pets and things in your memories. From about 10 km/h,
@@ -1492,29 +1605,40 @@ table").
     shoe tilts with the street and lands at the height of its own step.
 
     On a touch screen, drag the stick at the lower left to walk. Hold **Run** with
-    another finger to run, tap **Jump**, or drag to look around. When
-    you come close, tap **Talk**, **Get in** or the other action on screen.
+    another finger to run, tap **Jump**, **Crouch** or **Lie down**, or
+    drag to look around. Tap **Stand up** to get up. When you come close,
+    tap **Talk**, **Get in** or the other action on screen.
     In a car, push up to drive, down to reverse and sideways to steer.
     Hold **Speed up** to go faster. Let go of the stick or hold **Brake**
-    to stop. Tap **Get out** to walk again. Switch off **Free walk** to
+    to stop. Tap **Get out** to walk again. Tap **Ride bicycle** to get
+    on a bike. Push the stick up to pedal, sideways to steer and down to
+    brake. **Speed up** and **Brake** also work on a bike. Tap **Get off**
+    to leave it on its stand. Switch off **Free walk** to
     return to the web. Tap the map to open it and pinch to zoom.
 
-    Open **Place** beside the look switch to move from the built-in
-    **Waterfront** to **Lyon, Place Bellecour**, a real square rebuilt from
-    open data from Métropole de Lyon and IGN, 2018 to 2026. The download is
-    50 MB and uses 97 MB on disk. Check both sizes before choosing **Download**. The files
-    come from GitHub and stay in QuoteMem's local data on this computer.
-    You can close the page while the download runs. To free the space,
-    choose **Remove** and confirm. This leaves your memories intact.
+    Your first visit opens **Lyon, Place Bellecour**.
+    The map comes with QuoteMem and works offline. It uses open data from
+    Métropole de Lyon and IGN, 2018 to 2026. Under **Light**, choose Morning,
+    Noon, Sunset, Dusk or Lyon's time now. This browser remembers your place
+    and light when you update.
 
-    If you have an earlier map, the waterfront stays in view. Choose
-    **New version, 50 MB** in **Place** to replace the old map, or
-    **Remove** to free the space without downloading the new version.
+    **Place → Christmas edition** adds a decorated fir, lights and snow.
+    It turns on from 1 December through 1 February by your computer's date.
+    Switch it on or off yourself and this browser keeps that choice year-round.
+    The square opens at dusk on 24 December, or in morning light outside the
+    edition. Your own light choice takes priority. In the edition, **Lyon's
+    time now** uses the current local hour on 24 December. Reduced motion
+    keeps the snow on the ground and stops the falling flakes.
 
-    Lyon opens in morning light. Under **Light**, choose Morning, Noon,
-    Sunset, Dusk or Lyon's time now. This browser remembers the place
-    and light. On narrow screens and devices without the required graphics
-    support, the waterfront stays in view.
+    Choose **Place → Waterfront** to visit the town by the water. Choose
+    **Open offline** for a walk now, or **Download** for the coffee cart,
+    tables and other street furniture (1.1 MB from GitHub, 2.1 MB on disk).
+    You can close the page while it downloads. **Remove** frees that space
+    and keeps your memories and models.
+
+    Narrow screens and devices without the graphics support for the map
+    show the basic waterfront. Computers reporting 4 GB of memory or less
+    start there too. On a supported screen you can choose Lyon in **Place**.
 
     On a wide screen, choose **Place → Build your own square** or use
     [the command line](cli.md#build-your-own-place). Paste the latitude
@@ -1576,8 +1700,19 @@ table").
   figure is worked out from the memories the page shows each time it loads
   and stored nowhere.
 
-  In Cloud Isles, Pixel and Parallel City, use the **Figure** arrows on a
-  person's card to change their appearance. **Automatic** clears that
+  Parallel City shows a child when your words give an age still under
+  thirteen. It counts from the date you gave, so "Kim turned seven on
+  May 5, 1999" describes an adult today. For a current age it counts
+  from the day you said it. A past age without a clear date, such as
+  "when he was seven", gives no age for today. "My daughter"
+  alone gives no age. You can choose a girl or a boy on a person's
+  card even without an age. Children appear only as people in memories,
+  safe from traffic. **You**, passing pedestrians and drivers are adults.
+
+  In Cloud Isles, Pixel and Parallel City, pick a picture or use the **Figure**
+  arrows on a person's card. Parallel City has fourteen adults and four children.
+  It gives each adult a different face while a suitable one is free.
+  Passers-by favour faces you don't see among the people nearby. **Automatic** clears that
   person's choices across looks. Your choices are saved with your memories
   and cached in this browser until you forget the person.
 
@@ -1602,6 +1737,22 @@ table").
   asks for reduced motion, no look steps, the islands' life holds still and
   Comic does not shift its print. The files of the Cloud Isles, Parallel City,
   Comic and Pixel looks are loaded only while they are on.
+
+  The 3D views aim to stay cool and quiet. They draw up to 60 frames a
+  second while you move and about 30 when only the scene or the clock
+  moves. In Free walk, automatic quality can settle at 40 or 48 frames
+  a second on fast displays while you hold a control steady. Steering or
+  dragging brings the rate back up. With reduced motion, a still scene
+  refreshes about once a second.
+  A hidden tab stops drawing. After four seconds out of focus or about
+  half a minute without input or playback, the view holds its last picture.
+  Return to the window, move the pointer, tap or press a key to wake it.
+
+  Parallel City uses fewer pixels while you move on a dense screen. It
+  restores detail when you stop. The cards stay sharp. Automatic quality
+  (`#q=auto`) adjusts to your computer. For a fixed level of detail use
+  `#q=low`, `#q=medium` or `#q=high` in the address. All levels pause
+  the same way.
 
   "How to read it" (the button at the left of the time bar) opens a short
   guide to the page you are on in the look you chose: only what that page
@@ -1850,6 +2001,14 @@ In the console's System data, the Subjects store has a Photo column: you can
 attach one photo to yourself, a person or a pet; other subjects show a dash.
 The photo is yours, not a memory: it never enters the store, a Search, a chat
 provider or the memory provider.
+
+On the computer running QuoteMem, you can also open **You**, a person or a
+pet in **Memory web** and choose **Upload** beside **Photo**. Check the
+preview and the permission boxes, or choose **Cancel**. The same photo
+appears in the table and on the card. Open a card to show its portrait
+beside that figure's name for this visit. **Replace** and **Remove** update
+both places. The **Figure** arrows still choose the drawn character.
+For a place, use [place models](cli.md#build-3d-models-of-places-from-your-photos).
 
 - **Upload.** The browser decodes the picture, draws it again at most 2048
   pixels a side and sends that copy with a thumbnail, so the location and

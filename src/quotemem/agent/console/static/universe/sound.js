@@ -62,6 +62,7 @@ import "./prefs.js";
    sound (and the panel has no level meters). */
 
 import { SKIN } from "./skin.js";
+import { shortcut } from "./keys.js";
 import {
   DEFAULT_LEVEL, KINDS, createGreeter, greetFile, greetLang, levelGain, lineFor, loadLevels,
   hintOf, petFile, petKind, saveLevel, voiceFor,
@@ -1038,7 +1039,7 @@ export function wireSound(state, button, t, look = SKIN) {
   const GESTURES = ["pointerup", "click", "touchend", "keydown"];
   let listening = false;
   function wake(ev) {
-    if (ev.type === "keydown" && (ev.key === "m" || ev.key === "M")) { return; } // M itself toggles
+    if (ev.type === "keydown" && shortcut(ev) === "m") { return; } // M itself toggles
     if (wrap.contains(ev.target)) { return; } // the button and sliders handle themselves
     if (!on || (ctx && ctx.state === "running")) { unlisten(); return; }
     startAudio();

@@ -31,6 +31,7 @@
    DOM: only createStage (its canvas), createLabelLayer and createHud. They position elements
    with element.style (CSSOM), which the page CSP allows; text goes in through textContent. */
 
+import { createFrameLoop, createFrameMeter } from "./frames.js";
 import * as THREE from "./three.js";
 import { OrbitControls } from "./three.js";
 import { createHome, SUN_GLSL } from "./home.js"; // the user: a home planet in the Cosmos look
@@ -360,7 +361,7 @@ function lightDevice() {
    stage.setReducedMotion(bool) · stage.reducedMotion · stage.dispose() */
 export function createStage(container, opts = {}) {
   // the Parallel City look draws its scene into its own multisampled target (real-post.js): its canvas needs no samples and no depth
-  const renderer = new THREE.WebGLRenderer({ antialias: !opts.real, depth: !opts.real, powerPreference: "high-performance" });
+  const renderer = new THREE.WebGLRenderer({ antialias: !opts.real, depth: !opts.real });
   renderer.setClearColor(new THREE.Color(PALETTE.space), 1);
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = opts.exposure ?? 1.05;
@@ -409,8 +410,6 @@ export function createStage(container, opts = {}) {
   const renderFns = new Set(); // just before each render, once the camera has moved
   const firstFrameFns = new Set();
   const qualityFns = new Set();
-  let running = false;
-  let raf = 0;
   let last = 0;
   let elapsed = 0;
   let reduced = Boolean(opts.reducedMotion);
@@ -458,7 +457,7 @@ export function createStage(container, opts = {}) {
     else if (!qualityChanged) { return; }
     // Setting the size clears the canvas. Draw again at once, or the browser shows that cleared
     // (black) canvas for a frame: the flash seen when the quality tier or the window size changed.
-    if (rendered && (!opts.real || running)) { renderOnce(); }
+    if (rendered && (!opts.real || loop.running)) { renderOnce(); }
   }
 
   function pxPerUnit(pos) {
@@ -482,6 +481,7 @@ export function createStage(container, opts = {}) {
   const easeOut = (k) => 1 - Math.pow(1 - k, 5);
 
   function flyTo(target, distance, ms = 900) {
+    loop.wake();
     const dir = camera.position.clone().sub(controls.target).normalize();
     const dist = distance || camera.position.distanceTo(controls.target);
     const toCam = target.clone().add(dir.multiplyScalar(dist));
@@ -489,7 +489,7 @@ export function createStage(container, opts = {}) {
       controls.target.copy(target);
       camera.position.copy(toCam);
       flight = null;
-      if (!running && rendered) { renderOnce(); }
+      if (!loop.running && rendered) { renderOnce(); }
       return;
     }
     flight = { from: controls.target.clone(), fromCam: camera.position.clone(), to: target.clone(), toCam, t: 0, ms, ease: easeInOut };
@@ -522,7 +522,9 @@ export function createStage(container, opts = {}) {
   // of headroom: 10 s after the first step down, twice as long after each later one, at most
   // 80 s, so it never flips between two tiers, and a passing slow stretch, early or late, never
   // leaves the view on a low tier for good.
-  function sampleFrame(dt) {
+  function sampleFrame(raw) {
+    const dt = loop.interval ?? raw;
+    if (!dt) { return; }
     if (opts.tiers) {
       if (!auto || document.hidden || tierHeld) { opts.tiers.reset(); return; }
       const next = opts.tiers.sample(dt, tier.name);
@@ -569,7 +571,6 @@ export function createStage(container, opts = {}) {
   }
 
   function step(now) {
-    raf = window.requestAnimationFrame(step);
     const cpuStart = performance.now();
     const raw = last ? (now - last) / 1000 : 0;
     const dt = Math.min(0.1, raw || 0.016);
@@ -610,8 +611,9 @@ export function createStage(container, opts = {}) {
   }
 
   function renderOnce() {
+    if (document.hidden) { return; }
     if (opts.real) {
-      if (container.hidden || document.hidden || renderer.getContext().isContextLost()) { return; }
+      if (container.hidden || renderer.getContext().isContextLost()) { return; }
       renderer.info.reset();
     }
     if (PIXEL) { pixel.bind(); }
@@ -623,23 +625,14 @@ export function createStage(container, opts = {}) {
     if (PIXEL) { pixelFrame(camera); pixel.render(camera); } else { composer.render(0); }
   }
 
-  function start() {
-    if (running) { return; }
-    running = true;
-    last = 0;
-    raf = window.requestAnimationFrame(step);
-  }
-
-  function stop() {
-    running = false;
-    window.cancelAnimationFrame(raf);
-  }
-
-  function onVisibility() {
-    if (document.hidden && running) { window.cancelAnimationFrame(raf); }
-    else if (!document.hidden && running) { last = 0; raf = window.requestAnimationFrame(step); }
-  }
-  document.addEventListener("visibilitychange", onVisibility);
+  const loop = createFrameLoop(step, {
+    steady: () => opts.real && auto && container.classList.contains("is-roaming"),
+    busy: () => !rendered || Boolean(flight) || tierHeld,
+    still: () => reduced,
+    resume: () => { last = 0; },
+    pause: meter.reset,
+  });
+  const { start, stop } = loop;
 
   const ro = new ResizeObserver(() => resize());
   ro.observe(container);
@@ -705,17 +698,18 @@ export function createStage(container, opts = {}) {
       camera.position.copy(flight.toCam);
       flight = null;
     },
-    get running() { return running; },
+    get running() { return loop.running; },
+    get moving() { return !tierHeld && loop.moving; },
     get reducedMotion() { return reduced; },
     setReducedMotion(value) {
+      loop.wake();
       reduced = Boolean(value);
       controls.enableDamping = !reduced;
       if (reduced) { flight = null; }
     },
     dispose() {
-      stop();
+      loop.dispose();
       ro.disconnect();
-      document.removeEventListener("visibilitychange", onVisibility);
       meter.dispose();
       controls.dispose();
       composer.dispose();
@@ -2151,7 +2145,7 @@ function ownsName(head, heads, x, y, w, h, mainH, pad) {
   return true;
 }
 
-export function createLabelLayer(container, { heads = null } = {}) {
+export function createLabelLayer(container, { heads = null, decorate } = {}) {
   const layer = document.createElement("div");
   layer.className = "label-layer";
   layer.setAttribute("aria-hidden", "true");
@@ -2197,12 +2191,14 @@ export function createLabelLayer(container, { heads = null } = {}) {
     if (!item) {
       const el = document.createElement("div");
       const main = document.createElement("span");
+      el.dataset.label = id;
       main.className = "label-main";
       const badge = document.createElement("span");
       badge.className = "label-mark";
       badge.hidden = true;
       const textNode = document.createTextNode("");
       main.append(badge, textNode);
+      decorate?.(id, main);
       const small = document.createElement("span");
       small.className = "label-sub";
       const marker = document.createElement("span");
@@ -2563,6 +2559,13 @@ export function createLabelLayer(container, { heads = null } = {}) {
       dirty = true;
     },
     has(id) { return items.has(id); },
+    redecorate(id) {
+      const item = items.get(id);
+      if (!item || !decorate) { return; }
+      decorate(id, item.main);
+      item.w = 0;
+      item.slot = null;
+    },
     setLines(fn) { linesOf = fn; }, // the pixel skin: fn(out) fills screen segments (x0, y0, x1, y1) of the bridges and returns how many
     keepOff(id, position = null, radius = 0) { keep.id = id; keep.on = Boolean(position); if (position) { keep.position.copy(position); keep.radius = radius; } },
     clear() { items.forEach((item) => { item.el.remove(); if (item.leader) { item.leader.remove(); } }); items.clear(); dirty = true; },
@@ -2804,76 +2807,6 @@ export function pickPlanet(stage, planets, x, y, marginPx = 6) {
     if (d < r && d < bestD) { bestD = d; best = i; }
   });
   return best;
-}
-
-/* Frame meter: measured smoothness ---------------------------------------------------
-   Every stage measures its frames in a fixed ring of the last 240 (no per-frame allocation).
-   stage.stats() → {fps, ms, p95, worst, cpuMs, frames, tier, calls, triangles, points}; stage.resetStats() starts a new window
-     ms / p95 / worst: frame interval (what the eye sees); jsMs: main-thread time in the frame
-     callbacks (scene updates); cpuMs: jsMs plus draw submission (composer.render); calls/triangles/points: the last frame's draws.
-   With createStage(…, {debug: true}) (the shell passes #debug=1) a small readout in the corner
-   shows the same numbers twice a second and carries them as JSON in data-stats. */
-function createFrameMeter(container, visible, renderer, tierName) {
-  const N = 240;
-  const dts = new Float32Array(N);
-  const cpus = new Float32Array(N);
-  const jss = new Float32Array(N);
-  const sorted = new Float32Array(N);
-  let i = 0;
-  let filled = 0;
-  let since = 0;
-  let el = null;
-  if (visible) {
-    el = document.createElement("div");
-    el.className = "fps-readout";
-    el.setAttribute("aria-hidden", "true");
-    container.appendChild(el);
-  }
-  const out = { fps: 0, ms: 0, p95: 0, worst: 0, cpuMs: 0, jsMs: 0, jsP95: 0, frames: 0, tier: "", calls: 0, triangles: 0, points: 0 };
-  function stats() {
-    const n = filled;
-    if (!n) { return { ...out }; }
-    let sum = 0;
-    let cpu = 0;
-    let js = 0;
-    let worst = 0;
-    for (let k = 0; k < n; k++) { js += jss[k]; sorted[k] = jss[k]; }
-    out.jsP95 = sorted.subarray(0, n).sort()[Math.min(n - 1, Math.floor(n * 0.95))];
-    for (let k = 0; k < n; k++) { sum += dts[k]; cpu += cpus[k]; worst = Math.max(worst, dts[k]); sorted[k] = dts[k]; }
-    const view = sorted.subarray(0, n).sort();
-    out.ms = (sum / n) * 1000;
-    out.fps = n / sum;
-    out.p95 = view[Math.min(n - 1, Math.floor(n * 0.95))] * 1000;
-    out.worst = worst * 1000;
-    out.cpuMs = cpu / n;
-    out.jsMs = js / n;
-    out.frames = n;
-    out.tier = tierName();
-    out.calls = renderer.info.render.calls;
-    out.triangles = renderer.info.render.triangles;
-    out.points = renderer.info.render.points;
-    return { ...out };
-  }
-  return {
-    frame(dt, jsMs, renderMs) {
-      if (dt <= 0) { return; }
-      dts[i] = dt;
-      cpus[i] = jsMs + renderMs;
-      jss[i] = jsMs;
-      i = (i + 1) % N;
-      filled = Math.min(N, filled + 1);
-      since += dt;
-      if (el && since >= 0.5) {
-        since = 0;
-        const s = stats();
-        el.textContent = `${s.fps.toFixed(0)} fps · ${s.ms.toFixed(1)} ms · p95 ${s.p95.toFixed(1)} · js ${s.jsMs.toFixed(1)} · cpu ${s.cpuMs.toFixed(1)} · ${s.tier} · ${s.calls} calls`;
-        el.dataset.stats = JSON.stringify(s);
-      }
-    },
-    stats,
-    reset() { i = 0; filled = 0; },
-    dispose() { if (el) { el.remove(); } },
-  };
 }
 
 /* The light layer: memories, wakes, dust, the fabric and atmospheres; planets' bodies, the sky and

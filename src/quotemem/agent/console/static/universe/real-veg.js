@@ -30,6 +30,7 @@
 import * as THREE from "./three.js";
 import { SPECIES, SUN_BINS, hashString } from "./real-veg-grow.js";
 import { createCuller } from "./real-cull.js";
+import { LEAF_CLEARANCE } from "./real-edge.js";
 
 const TAU = Math.PI * 2;
 const UP = new THREE.Vector3(0, 1, 0);
@@ -133,7 +134,10 @@ function leafFront(map, uniforms, a2c) {
   const own = m.onBeforeCompile;
   m.onBeforeCompile = (sh) => {
     own(sh);
-    sh.vertexShader = "invariant gl_Position;\n" + sh.vertexShader;
+    sh.vertexShader = "invariant gl_Position;\nvarying vec3 vEye;\n" + sh.vertexShader
+      .replace("#include <project_vertex>", "#include <project_vertex>\n vEye = mvPosition.xyz;");
+    sh.fragmentShader = "varying vec3 vEye;\n" + LEAF_CLEARANCE + "\n" + sh.fragmentShader
+      .replace("#include <alphatest_fragment>", "#include <alphatest_fragment>\n clearView(vEye);");
     sh.fragmentShader = sh.fragmentShader.replace("gl_FragColor = vec4( vec3( 1.0 - fragCoordZ ), opacity );", "gl_FragColor = vec4( vec3( 1.0 - fragCoordZ ), diffuseColor.a );");
   };
   m.customProgramCacheKey = () => "real-veg-front" + (a2c ? "-a" : "");
@@ -279,13 +283,15 @@ const tris = (g) => (g.index ? g.index.count : g.attributes.position.count) / 3;
 
 /* The vegetation ---- */
 export function createVegetation({ renderer, camera, parent, scene, sun, quality = "high",
-  keep = x => x, culler = createCuller(camera), grower, arrivals, seed = 7, onTree }) {
+  keep = x => x, culler = createCuller(camera), grower, arrivals, seed = 7, onTree, onSolid,
+  walkEye }) {
   const Q = LOD_DIST[quality] ? quality : "high";
   const group = new THREE.Group();
   group.name = "vegetation";
   group.visible = false; // until the place is in and everything here is ready (arrivals.bring, below)
   parent.add(group);
   const uniforms = {
+    uWalkEye: { value: walkEye },
     uDebug: { value: 0 }, uTime: { value: 0 }, uWind: { value: new THREE.Vector3(0.8, 0.6, 1) }, uSunLocal: { value: new THREE.Vector3(0, 0.3, -1).normalize() },
   };
   const disposables = [];
@@ -459,6 +465,7 @@ export function createVegetation({ renderer, camera, parent, scene, sun, quality
     if (cores.length) {
       const core = new THREE.InstancedMesh(own(new THREE.BoxGeometry(1, 1, 1).translate(0, 0.5, 0)), own(new THREE.MeshStandardMaterial({ color: 0x2a3a1a, roughness: 1, metalness: 0, envMapIntensity: 0.5 })), cores.length);
       cores.forEach((p, i) => { m4.compose(v.set(p.x, 0, p.z), q.setFromAxisAngle(UP, p.yaw), sc.set(2.1 * (p.sx || 1) * 0.9, hedgeTp.height * 0.78, SPECIES.hedge.width * 0.55)); core.setMatrixAt(i, m4); });
+      onSolid?.(core);
       core.castShadow = true; core.receiveShadow = true; core.computeBoundingSphere(); group.add(core);
     }
     if (troughs.length) {
@@ -471,6 +478,7 @@ export function createVegetation({ renderer, camera, parent, scene, sun, quality
         m4.compose(v.set(p.x, 0.43, p.z), q.setFromAxisAngle(UP, p.yaw), sc.set(p.w + 0.06, 0.06, p.d + 0.06)); trims.setMatrixAt(i * 2, m4);
         m4.compose(v.set(p.x, 0, p.z), q.setFromAxisAngle(UP, p.yaw), sc.set(p.w + 0.04, 0.06, p.d + 0.04)); trims.setMatrixAt(i * 2 + 1, m4);
       });
+      onSolid?.(box); onSolid?.(trims);
       trims.castShadow = true; trims.receiveShadow = true; trims.computeBoundingSphere(); group.add(trims);
       box.castShadow = true; box.receiveShadow = true; box.computeBoundingSphere(); group.add(box);
       const soil = new THREE.InstancedMesh(own(new THREE.BoxGeometry(1, 0.02, 1)), own(new THREE.MeshStandardMaterial({ color: 0x2e2419, roughness: 1 })), troughs.length);

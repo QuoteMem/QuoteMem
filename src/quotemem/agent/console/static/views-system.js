@@ -71,11 +71,15 @@
   function wire() {
     if (wired) { return; }
     wired = true;
+    const dropPhotos = () => QM.subjectPhotos?.drop();
+    QM.api.on?.("session", dropPhotos);
+    window.addEventListener?.("pagehide", dropPhotos);
     QM.on("user", function () {
+      dropPhotos();
       reset();
       if (s.on) { load(); if (browsable(s.store)) { loadRows(s.store); } }
     });
-    QM.on("memories-changed", function () { if (s.on) { reloadAll(); } });
+    QM.on("memories-changed", function () { if (s.on) { reloadAll(); } else { dropPhotos(); } });
     QM.on("mark", function (mark) {
       if (s.on && s.tables && !dom.root.hidden && mark !== s.mark) { reloadAll(); }
     });

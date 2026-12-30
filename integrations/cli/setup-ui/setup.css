@@ -18,6 +18,7 @@ body { margin: 0; background: var(--bg); color: var(--fg); overflow-wrap: anywhe
 main { max-width: 720px; margin: 0 auto; padding: 24px 28px 48px; }
 header { display: flex; align-items: baseline; justify-content: space-between; }
 h1 { font-size: 22px; margin: 0 0 4px; }
+h1 img { margin-right: 5px; vertical-align: -0.36em; }
 h2 { font-size: 16px; margin: 0 0 10px; }
 section { border-top: 1px solid var(--line); padding: 16px 0; }
 label { display: block; margin: 10px 0 4px; }
@@ -40,6 +41,37 @@ select option { color: #1d1d1f; }
 .app .name { font-weight: 600; }
 pre { background: rgba(127, 127, 127, 0.12); padding: 8px; border-radius: 6px; font-size: 12px; overflow: auto; white-space: pre-wrap; word-break: break-all; }
 .row { display: flex; align-items: center; gap: 12px; margin-top: 14px; flex-wrap: wrap; }
+.visit {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 12px 16px;
+  padding: 14px 16px; margin: 0 0 18px; border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--line));
+  background: color-mix(in srgb, var(--accent) 8%, var(--bg));
+}
+.visit svg { color: var(--accent); }
+.visit > div:first-of-type { flex: 1 1 16em; }
+.visit h2 { margin-bottom: 3px; }
+.visit p, #sampleStatus { margin: 0; font-size: 14px; }
+#sample {
+  color: var(--bg); background: var(--accent); border-color: var(--accent); min-height: 44px;
+}
+#sample:hover:enabled { filter: brightness(1.1); }
+#sampleStatus { flex-basis: 100%; }
+#sampleStatus:empty { display: none; }
+.sample-wait {
+  min-height: 100vh; display: grid; place-content: center; justify-items: center; gap: 12px;
+}
+.sample-wait::before {
+  content: ""; width: 24px; height: 24px; border-radius: 50%;
+  border: 3px solid var(--line); border-top-color: var(--accent);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .sample-wait::before { animation: sample-turn 1s linear infinite; }
+  @keyframes sample-turn { to { transform: rotate(360deg); } }
+}
+@media (max-width: 480px) {
+  .visit svg { display: none; }
+  #sample { width: 100%; }
+}
 .actions { border-top: 1px solid var(--line); padding-top: 16px; }
 button { font: inherit; padding: 7px 14px; border-radius: 6px; border: 1px solid var(--line); background: transparent; color: inherit; cursor: pointer; }
 button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }

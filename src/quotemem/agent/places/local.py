@@ -244,6 +244,7 @@ def _overpass(box: str) -> str:
     return (
         f"[out:json][timeout:30][bbox:{box}];(way[building];rel[building];way[highway];way[surface];"
         'way["building:part"];way[amenity=fountain];node[amenity=fountain];'
+        'nw[amenity=bicycle_parking];'
         'nw[man_made~"^(tower|obelisk|city_gate|paifang)$"];nw["tower:type"];'
         'nw[historic~"^(monument|memorial|city_gate|paifang)$"];nwr[amenity=place_of_worship];'
         "way[landuse=grass];way[leisure=park];way[natural=water];way[waterway];"
@@ -847,6 +848,7 @@ class Builds:
     """
 
     def __init__(self, stopping: Callable[[], bool]) -> None:
+        self._thread: threading.Thread | None = None
         self._stopping = stopping
         self.admission = threading.Lock()
         self._gate = threading.Lock()
@@ -891,6 +893,11 @@ class Builds:
         with self._gate:
             self._running()
             return self._state.copy() if self._state else None
+
+    def close(self) -> None:
+        self.cancel()
+        if self._thread:
+            self._thread.join()
 
     def cancel(self) -> tuple[int, dict[str, object]]:
         with self._gate:
@@ -1039,10 +1046,12 @@ class Builds:
                     )
                     locks = owned.pop_all()
                     try:
-                        threading.Thread(
+                        worker = threading.Thread(
                             target=self._worker, name="place-build", daemon=False,
                             args=(plan, site, existing, locks, service_log.asking()),
-                        ).start()
+                        )
+                        worker.start()
+                        self._thread = worker
                     except RuntimeError:
                         locks.close()
                         self._state.update(state=State.FAILED, error=Failure.REFUSED)

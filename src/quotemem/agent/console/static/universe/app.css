@@ -2,6 +2,7 @@
    user's own words and highlights. Tokens follow the console's dark theme. */
 
 :root {
+  --brand-mark: url("../logo-dark.svg");
   --space: #050b0e;
   --panel: rgba(10, 22, 26, 0.82);
   --panel-solid: #0e1d22;
@@ -67,8 +68,9 @@ button, select, input { font: inherit; color: inherit; }
   background: linear-gradient(180deg, rgba(5, 11, 14, 0.96), rgba(5, 11, 14, 0.72));
   border-bottom: 1px solid var(--panel-line);
 }
-.brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
-.brand-mark { border-radius: 8px; flex: none; }
+.brand { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.brand-mark, .screen-mark { background: var(--brand-mark) center / contain no-repeat; }
+.brand-mark { width: 30px; height: 30px; flex: none; }
 .brand-text { display: flex; flex-direction: column; line-height: 1.15; }
 .brand-name { font-weight: 650; letter-spacing: 0.01em; }
 .brand-sub { font-size: 12px; color: var(--muted); }
@@ -227,6 +229,18 @@ a.seg { text-decoration: none; }
 
 
 /* Card panel ---------------------------------------------------------------- */
+/* --beside: what the open card and the assistant take of the view's right side; what stands at the
+   top of the view ends before it. */
+@media (min-width: 761px) {
+  body.has-card { --beside: 404px; }
+  body.has-assist { --beside: 450px; }
+}
+@media (min-width: 1280px) {
+  body.has-assist.has-card { --beside: 844px; }
+}
+@media (min-width: 1280px) and (max-width: 1439px) {
+  body.has-assist.has-card { --beside: 772px; }
+}
 .card-panel {
   position: absolute; z-index: 8; top: 12px; right: 12px; bottom: 12px;
   width: min(392px, calc(100% - 24px)); overflow-y: auto; overscroll-behavior: contain;
@@ -346,7 +360,7 @@ a.seg { text-decoration: none; }
 }
 .figure-picture {
   width: 100%; max-width: 56px; aspect-ratio: 1; display: block;
-  background: url("./real-figure-previews.webp") no-repeat; background-size: 1100% 700%;
+  background: url("./real-figure-previews.webp") no-repeat; background-size: 1100% 800%;
 }
 .figure-named .figure-picture { max-width: 68px; }
 .figure-name { padding: 2px 0; font-size: 12px; line-height: 1.3; }
@@ -361,12 +375,58 @@ a.seg { text-decoration: none; }
   font: bold 11px/15px var(--font);
 }
 .figure-pick:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+
+/* One portrait, carried by the nameplate of its figure. */
+.label-portrait {
+  width: 24px; height: 24px; border-radius: 50%; object-fit: cover;
+  border: 1px solid currentColor; margin: 2px 0; flex: none;
+}
+.is-strong .label-portrait { border-color: var(--amber-text); }
+.label-main:has(.label-portrait) .isl-kind { display: none; }
+.card-portrait, .portrait-dialog {
+  --qm-ink: var(--ink); --qm-text: var(--text); --qm-muted: var(--muted);
+  --qm-sunk: var(--hover); --qm-line: var(--panel-line-strong);
+  --qm-warn: var(--warn); --qm-warn-soft: var(--amber-soft);
+}
+.card-portrait {
+  margin-top: 12px; border-block: 1px solid var(--panel-line); padding: 10px 0;
+  font-size: 13px; color: var(--muted);
+}
+.card-portrait:empty { display: none; }
+.card-portrait .card-note { margin: 3px 0 0; }
+.portrait-controls { display: flex; gap: 10px; align-items: center; }
+.portrait-controls .photo-cell { flex: 1; gap: 6px; }
+.portrait-controls .photo-thumb { width: 38px; height: 38px; border-radius: 50%; }
+.portrait-controls .link-btn {
+  padding: 5px 12px; min-height: 36px; font-size: 13px; font-weight: 600;
+  color: var(--text); background: var(--hover); border: 1px solid var(--panel-line-strong);
+  border-radius: 999px;
+}
+.portrait-controls .link-btn:hover { border-color: currentColor; color: var(--ink); }
+.portrait-controls .photo-remove { background: transparent; border-color: transparent; }
+.portrait-controls .photo-remove:hover { background: var(--amber-soft); color: var(--amber-text); }
+.portrait-controls .link-btn:disabled { cursor: default; opacity: .65; }
+.portrait-status { display: block; color: var(--amber-text); }
+.portrait-dialog .photo-large { margin: auto; max-height: 42dvh; }
+.portrait-dialog .btn { display: flex; align-items: center; justify-content: center; gap: 6px; }
+.portrait-dialog :is(.btn-ghost, .btn-secondary) {
+  background: transparent; color: var(--text); border-color: var(--panel-line-strong);
+}
+.portrait-dialog .btn-danger { background: var(--warn); color: var(--space); }
+.portrait-dialog .photo-check { padding-block: 6px; }
+@media (pointer: coarse) {
+  .portrait-controls .link-btn, .portrait-dialog .btn { min-height: 44px; }
+  .portrait-controls .photo-thumb { width: 44px; height: 44px; }
+}
 @media (max-width: 760px) {
   .card-panel:has(.card-figure):not(.is-expanded) { max-height: min(55%, 360px); }
   .card-panel:has(.card-figure) .card-title-entity { margin: 2px 0; }
   .card-actions:has(+ .card-figure), .card-figure { margin-top: 6px; }
   :is(.skin-isles, .skin-pixel) .card-actions:has(+ .card-figure) .btn { padding-inline: 6px; }
-  .figure-picture { max-width: 40px; }
+  .figure-picture { max-width: 46px; }
+  .card-panel:has(.figure-pick:nth-child(12)):not(.is-expanded) {
+    max-height: min(72%, 460px);
+  }
   .figure-named .figure-picture { max-width: 50px; }
 }
 .btn {
@@ -411,7 +471,9 @@ a.seg { text-decoration: none; }
   background: var(--panel-solid); color: var(--amber-text); border: 1px solid var(--panel-line);
   border-radius: var(--r-sm); padding: 8px 12px; font-size: 13px; pointer-events: none;
 }
-.screen-mark { border-radius: 14px; opacity: 0.95; }
+.screen-mark { width: 56px; height: 56px; }
+.screen:has(#screen-sample:not([hidden])) { overflow-y: auto; justify-content: safe center; }
+#screen-sample { flex: none; padding: 12px 18px; text-decoration: none; }
 .screen-line { margin: 0; font-size: 15px; }
 .screen-sub { margin: 0; max-width: 440px; color: var(--muted); }
 .screen.is-error .screen-line { color: var(--amber-text); font-weight: 600; }
@@ -586,6 +648,14 @@ html:active-view-transition-type(look)::view-transition-new(root) { animation: n
   font-size: 16px; font-weight: 500; color: var(--text);
   background: radial-gradient(ellipse at center, #13282e, var(--space) 72%);
 }
+.city-entry .screen:not(.is-error):has(.screen-link[hidden]):has(.screen-sub[hidden]),
+.place-opening:not(.is-light) {
+  color: #fff4df;
+  background: url("../place-dawn.svg") center / cover no-repeat,
+    linear-gradient(#0b1a28, #213f50 42%, #647b80 60%, #ffbd80 74%, #102330 78%);
+  padding-bottom: min(18vh, 132px);
+  text-shadow: 0 1px 5px #0b1c26;
+}
 .place-opening.is-light { background: none; }
 .place-opening.is-light span {
   background: var(--panel-solid); padding: 12px 18px;
@@ -717,7 +787,8 @@ body.has-legend .u-telemetry, body.has-legend .web-tele { opacity: 0; }
 @media (max-width: 720px) { .label-snippet { display: none; } }
 /* Picked planets */
 .picks {
-  position: absolute; left: 8px; top: 58px; z-index: 7; max-width: calc(100% - 16px);
+  position: absolute; left: 8px; top: var(--picks-top, 58px); z-index: 7;
+  max-width: calc(100% - var(--beside, 0px) - 16px);
   display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
 }
 .picks[hidden] { display: none; }
@@ -742,7 +813,7 @@ body.has-legend .u-telemetry, body.has-legend .web-tele { opacity: 0; }
 }
 .pick-clear:hover { color: var(--paper); }
 @media (max-width: 720px) {
-  .picks { top: 34px; left: 6px; }
+  .picks { left: 6px; }
   .picks-label { display: none; }
   .pick-open { font-size: 12px; }
 }
@@ -979,6 +1050,8 @@ body[data-transit-theme="dark"] .together.look-transit { --tg: #d3d1c7; --tg-und
   .person-dialog { padding: 16px; }
   .person-actions .person-link { min-height: 40px; }
 }
+body:is(.skin-isles, .skin-comic):not([data-view="transit"]) .card-portrait,
+body[data-transit-theme="light"] .card-portrait,
 body:is(.skin-isles, .skin-pixel, [data-transit-theme="light"]) :is(.person-actions,
 .person-dialog) {
   --space: #fffdf6; --panel-solid: #fff7e2; --text: #1f1a30; --ink: #1d5c86;

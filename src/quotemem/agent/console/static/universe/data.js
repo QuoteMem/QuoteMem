@@ -112,8 +112,14 @@ const ids = (list) => (Array.isArray(list) ? list.filter(isText) : []);
    both. */
 export function adaptGraph(graph, options = {}) {
   const offset = Number.isFinite(options.tzOffsetMs) ? options.tzOffsetMs : null;
-  const nowMs = graph && isTime(graph.now_ms) ? graph.now_ms : null;
+  let nowMs = graph && isTime(graph.now_ms) ? graph.now_ms : null;
   if (nowMs === null) { throw new Error("graph without a valid now_ms"); }
+  if (options.demo && graph.memories?.length) {
+    // End at the last day in the story, including anything the visitor has added.
+    const latest = graph.memories.reduce((end, row) => Math.max(end,
+      ...[row?.told_at_ms, row?.created_at_ms, row?.status_since_ms].filter(isTime)), 0);
+    if (latest) { nowMs = Math.min(nowMs, latest); }
+  }
   const seen = new Set();
   const entities = [];
   (Array.isArray(graph.entities) ? graph.entities : []).forEach((e) => {
@@ -130,7 +136,7 @@ export function adaptGraph(graph, options = {}) {
   const memories = [];
   const kept = new Set();
   (Array.isArray(graph.memories) ? graph.memories : []).forEach((m) => {
-    if (!m || !isText(m.memory_id) || kept.has(m.memory_id)) { return; }
+    if (!m || m.forgotten || !isText(m.memory_id) || kept.has(m.memory_id)) { return; }
     kept.add(m.memory_id);
     const told = isTime(m.told_at_ms) ? m.told_at_ms : isTime(m.created_at_ms) ? m.created_at_ms : nowMs;
     const start = factStart(m.time, offset);
@@ -256,6 +262,10 @@ async function call(method, route, body, signal) {
     }
     const error = new LoadError("data", res.status);
     error.code = detail?.code;
+    if (route === "demo") { error.item = detail?.item; }
+    if (route.startsWith("subject-photo") && detail?.message?.includes("quotemem doctor")) {
+      error.needsDoctor = true;
+    }
     error.retryAfter = Number(res.headers?.get("Retry-After")) || 0;
     if (route === "places" && method === "POST") {
       error.field = detail?.field;
@@ -267,6 +277,10 @@ async function call(method, route, body, signal) {
     throw error;
   }
   return res;
+}
+
+export async function demoRequest(body) {
+  return (await call(body ? "POST" : "GET", "demo", body)).json();
 }
 
 /* A place operation starts work in the service. Reading the list never starts a download. */
@@ -383,7 +397,8 @@ export async function loadGraph() {
   const figures = readFigures(user);
   const { graph, text } = await listing;
   let data;
-  try { data = adaptGraph(graph); } catch (err) { throw new LoadError("data", 200); }
+  try { data = adaptGraph(graph, { demo: QMPrefs.sample }); }
+  catch (err) { throw new LoadError("data", 200); }
   shown = { user, mark: data.forget_mark, memoryIds: data.memories.map((m) => m.id) };
   const name = answer.users?.find((one) => one && one.user_id === user)?.label || user;
   return { user, name, users: count, data, digest: await digest(text), figures };
@@ -450,6 +465,16 @@ export async function placeModelGlb(modelId, user, limit, signal) {
   for (const part of parts) { out.set(part, at); at += part.byteLength; }
   return out.buffer;
 }
+
+/* Use the console session of the graph the page shows for both portrait controls. */
+export const portraitApi = {
+  async readPhotos(route, body, current) {
+    return (await read(route, body, 30000, current)).json();
+  },
+  async changePhotos(route, body) {
+    return (await call("POST", route, body, AbortSignal.timeout(30000))).json();
+  },
+};
 
 /* Keep the graph independent of photo availability. Only an open card asks for pixels. */
 export async function photoIndex(user, memoryIds, subject) {

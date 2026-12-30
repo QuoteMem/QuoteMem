@@ -7,7 +7,9 @@
   <meta name="referrer" content="no-referrer">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-src 'self'">
   <title>QuoteMem · Memory console</title>
-  <link rel="icon" href="../logo.svg" type="image/svg+xml">
+  <link rel="icon" href="../favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="../apple-touch-icon.png">
+  <link rel="preload" as="image" href="../logo-dark.svg">
   <script src="preload.js" data-now></script>
   <link rel="stylesheet" href="app.css">
   <script type="module" src="early.js" async></script>
@@ -18,7 +20,7 @@
 
   <header class="topbar">
     <a class="brand" href="../#memories" data-i18n-aria="nav.back" data-i18n-title="nav.back" aria-label="Back to the console" title="Back to the console">
-      <img class="brand-mark" src="../logo.svg" alt="" width="30" height="30">
+      <span class="brand-mark" aria-hidden="true"></span>
       <div class="brand-text">
         <span class="brand-name">QuoteMem</span>
         <span class="brand-sub" data-i18n="app.sub">Memory console</span>
@@ -67,9 +69,15 @@
   </header>
 
   <main class="stage" id="stage" tabindex="-1">
-    <section class="view" id="view-web" role="tabpanel" aria-labelledby="tab-web" tabindex="0" data-i18n-aria="view.stage_label" aria-label="3D view"></section>
-    <section class="view" id="view-universe" role="tabpanel" aria-labelledby="tab-universe" tabindex="0" data-i18n-aria="view.stage_label" aria-label="3D view" hidden></section>
-    <section class="view" id="view-transit" role="tabpanel" aria-labelledby="tab-transit" tabindex="0" data-i18n-aria="view.transit_label" aria-label="Transit map" hidden></section>
+    <section class="view" id="view-web" role="tabpanel" aria-labelledby="tab-web"
+      tabindex="0" contenteditable="false" inputmode="none"
+      data-i18n-aria="view.stage_label" aria-label="3D view"></section>
+    <section class="view" id="view-universe" role="tabpanel" aria-labelledby="tab-universe"
+      tabindex="0" contenteditable="false" inputmode="none"
+      data-i18n-aria="view.stage_label" aria-label="3D view" hidden></section>
+    <section class="view" id="view-transit" role="tabpanel" aria-labelledby="tab-transit"
+      tabindex="0" contenteditable="false" inputmode="none"
+      data-i18n-aria="view.transit_label" aria-label="Transit map" hidden></section>
 
     <!-- The look: how the Memory web and the Memory universe draw their scene. main.js puts it at the
          head of the shown view's controls, beside 2D / 3D and Best view; the transit map has none. -->
@@ -96,9 +104,12 @@
     <div class="legend" id="legend" data-float-avoid hidden></div>
 
     <div class="screen" id="screen">
-      <img class="screen-mark" src="../logo.svg" alt="" width="56" height="56">
-      <p class="screen-line" id="screen-line" data-i18n="app.loading">Opening your memories…</p>
+      <span class="screen-mark" aria-hidden="true"></span>
+      <p class="screen-line" id="screen-line" data-i18n="app.loading">Opening memories…</p>
       <p class="screen-sub" id="screen-sub" hidden></p>
+      <button type="button" class="btn" id="screen-sample" hidden data-i18n="empty.sample">
+        Explore Parallel City in Demo mode
+      </button>
       <a class="screen-link" id="screen-link" href="../#memories" data-i18n="nav.back" hidden>Back to the console</a>
     </div>
   </main>

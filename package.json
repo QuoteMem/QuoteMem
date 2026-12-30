@@ -1,6 +1,6 @@
 {
   "name": "quotemem",
-  "version": "0.7.3",
+  "version": "0.8.0",
   "mcpName": "io.github.QuoteMem/quotemem",
   "description": "Auditable long-term memory for agents: every memory keeps its exact source quote, updates are versioned, and forgetting is confirmed.",
   "main": "integrations/dsh/index.cjs",
@@ -48,6 +48,7 @@
     "integrations/hooks/README.md",
     "integrations/claude-code/.claude-plugin",
     "integrations/claude-code/.mcp.json",
+    "integrations/claude-code/assets/icon.png",
     "integrations/claude-code/hooks",
     "integrations/claude-code/scripts",
     "integrations/claude-code/core",
@@ -55,6 +56,7 @@
     "integrations/claude-code/README.md",
     "integrations/codex/.codex-plugin",
     "integrations/codex/.mcp.json",
+    "integrations/codex/assets/icon.png",
     "integrations/codex/hooks",
     "integrations/codex/core",
     "integrations/codex/hook.mjs",

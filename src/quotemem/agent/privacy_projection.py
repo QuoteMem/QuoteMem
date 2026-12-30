@@ -650,6 +650,7 @@ EGRESS: Final[Mapping[str, Egress]] = {
     "/console/": Egress(Disclosure.STATIC),
     # The console's API (``agent.console.app.API_ROUTES``), each by its whole path.
     "/console/api/session": _SIGN_IN,
+    "/console/api/demo": Egress(Disclosure.STATIC),
     "/console/api/reopen": _METADATA,
     "/console/api/logout": _METADATA,
     "/console/api/overview": _STATUS,

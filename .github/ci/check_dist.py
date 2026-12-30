@@ -4,7 +4,7 @@ Run it from the root of a git checkout after `uv build --out-dir dist`; it stops
 anywhere else. It fails when:
 
 - the sdist does not hold exactly one top-level directory `quotemem-<version>/`;
-- a file in the sdist, other than `PKG-INFO`, is not a tracked file of the checkout, or
+- a file in the sdist, other than `PKG-INFO` and the pinned map, is untracked or
   differs from the checkout's copy byte for byte (this catches an ignore file or any
   other file picked up from outside the repository);
 - a required file is missing from the sdist;
@@ -18,14 +18,22 @@ Usage: python .github/ci/check_dist.py dist
 
 from __future__ import annotations
 
+import hashlib
+import json
+import re
 import subprocess
 import sys
 import tarfile
 import zipfile
 from pathlib import Path, PurePosixPath
+from typing import BinaryIO
+
+MAP = "quotemem/agent/places/preset.zip"
+LIMIT = 90_000_000
 
 HEAVENBASE_LICENCE = "quotemem/_vendor/heavenbase-0.1.2.3.dist-info/licenses/LICENSE"
 REQUIRED_SDIST = ("PKG-INFO", "pyproject.toml", "README.md", "LICENSE", "NOTICE",
+                  "src/place_build.py", "src/" + MAP,
                   "src/quotemem/__init__.py", f"src/{HEAVENBASE_LICENCE}")
 REQUIRED_WHEEL_LICENCES = ("LICENSE", "NOTICE")
 LOCAL_STATE_PARTS = {".venv", "venv", "__pycache__", ".pytest_cache", ".ruff_cache",
@@ -62,7 +70,27 @@ def _one(directory: Path, pattern: str) -> Path:
     return found[0]
 
 
+def _map(source: BinaryIO, size: int, errors: list[str]) -> None:
+    pin = json.loads(Path("src", MAP).with_suffix(".json").read_bytes())
+    if size != pin["size"] or hashlib.file_digest(source, "sha256").hexdigest() != pin["sha256"]:
+        errors.append("Parallel City map differs from preset.json")
+
+
+def _waterfront(names: set[str], errors: list[str]) -> None:
+    art = Path("quotemem/agent/console/static/universe")
+    source = Path("src") / art
+    code = (source / "real-env.js").read_text("utf-8")
+    prefixes = tuple("real-prop-" + p for p in re.findall(r'placeProp\("(\w+)"', code))
+    expected = {(art / item.name).as_posix() for item in source.glob("real-prop-*")
+                if item.name.startswith(prefixes)}
+    found = {n for n in names if n.startswith(art.as_posix() + "/real-prop-")}
+    if not expected or found != expected:
+        errors.append(f"wrong offline waterfront files: {sorted(found ^ expected)}")
+
+
 def check_sdist(sdist: Path, tracked: set[str], errors: list[str]) -> None:
+    if sdist.stat().st_size > LIMIT:
+        errors.append("sdist exceeds 90 MB")
     with tarfile.open(sdist, "r:gz") as archive:
         members = [member for member in archive.getmembers() if member.isfile()]
         tops = {PurePosixPath(member.name).parts[0] for member in archive.getmembers()}
@@ -72,10 +100,17 @@ def check_sdist(sdist: Path, tracked: set[str], errors: list[str]) -> None:
         names: set[str] = set()
         for member in members:
             relative = PurePosixPath(*PurePosixPath(member.name).parts[1:]).as_posix()
+            if relative in names:
+                errors.append(f"sdist repeats {relative}")
             names.add(relative)
             if _local_state(relative):
                 errors.append(f"sdist holds local state: {relative}")
             if relative == "PKG-INFO":
+                continue
+            if relative == "src/" + MAP:
+                handle = archive.extractfile(member)
+                assert handle is not None
+                _map(handle, member.size, errors)
                 continue
             if relative not in tracked:
                 errors.append(f"sdist holds a file the checkout does not track: {relative}")
@@ -84,6 +119,7 @@ def check_sdist(sdist: Path, tracked: set[str], errors: list[str]) -> None:
             content = handle.read() if handle is not None else b""
             if content != Path(relative).read_bytes():
                 errors.append(f"sdist copy differs from the checkout: {relative}")
+        _waterfront({name.removeprefix("src/") for name in names}, errors)
         for required in REQUIRED_SDIST:
             if required not in names:
                 errors.append(f"sdist lacks {required}")
@@ -91,8 +127,19 @@ def check_sdist(sdist: Path, tracked: set[str], errors: list[str]) -> None:
 
 
 def check_wheel(wheel: Path, errors: list[str]) -> None:
+    if wheel.stat().st_size > LIMIT:
+        errors.append("wheel exceeds 90 MB")
     with zipfile.ZipFile(wheel) as archive:
         names = [name for name in archive.namelist() if not name.endswith("/")]
+        _waterfront(set(names), errors)
+        if names.count(MAP) != 1:
+            errors.append("wheel must include exactly one Parallel City map")
+        else:
+            with archive.open(MAP) as stream:
+                _map(stream, archive.getinfo(MAP).file_size, errors)
+        pin = Path("src", MAP).with_suffix(".json")
+        if archive.read(pin.relative_to("src").as_posix()) != pin.read_bytes():
+            errors.append("wheel map pin differs from the checkout")
     dist_info = next((name.split("/")[0] for name in names
                       if name.split("/")[0].endswith(".dist-info")), "")
     for name in names:

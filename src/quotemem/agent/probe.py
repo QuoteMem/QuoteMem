@@ -21,19 +21,18 @@ import httpx
 
 from quotemem.agent.local_embedding import LocalModel
 from quotemem.agent.routing import Part, ProviderRoutes, Role, RoutedClient
-from quotemem.agent.settings import (
-    CANONICAL_CHAT_BASE_URL,
-    CANONICAL_EMBEDDING_BASE_URL,
-    ChatEndpoint,
-    EmbeddingEndpoint,
-)
+from quotemem.agent.settings import ChatEndpoint, EmbeddingEndpoint
 from quotemem.core.calibration import CalibrationError
 from quotemem.core.failure_reason import FailureReason, failure_reason
 from quotemem.core.log_words import PROVIDER_REFUSALS, told_failure
 from quotemem.core.model_identity import admits_model, on_this_computer
 from quotemem.core.semantic import has_direction
 from quotemem.core.settings import without_keys
-from quotemem.providers.config import EMBEDDING_MODEL
+from quotemem.providers.config import (
+    CANONICAL_CHAT_BASE_URL,
+    CANONICAL_EMBEDDING_BASE_URL,
+    EMBEDDING_MODEL,
+)
 
 PROBE_TIMEOUT_SECONDS = 30.0
 PROBE_CHAT_READ_SECONDS = 60.0
@@ -111,7 +110,7 @@ _PROVIDER_CODE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,63}")
 """A provider error code the report shows: one plain identifier, never free text."""
 
 
-def _provider_code(response: httpx.Response, key: str) -> str | None:
+def response_code(response: httpx.Response, key: str) -> str | None:
     """The ``error.code`` (or top-level ``code``) of a failed reply, when it is an identifier
     and not the ``key`` the provider was sent."""
     try:
@@ -136,7 +135,7 @@ def _failed(part: Part, code: str, hint: str, provider_code: str | None = None) 
 
 def _refused(part: Part, response: httpx.Response, structured: str,
              endpoint: ChatEndpoint | EmbeddingEndpoint) -> ProbeResult:
-    provider_code = _provider_code(response, endpoint.api_key)
+    provider_code = response_code(response, endpoint.api_key)
     here = on_this_computer(endpoint.base_url)
     code, hint = _status_hint(part, response.status_code, structured, here=here)
     if provider_code == "Arrearage":

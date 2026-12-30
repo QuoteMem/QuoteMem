@@ -7765,8 +7765,10 @@ class Writer:
                         ("queued", "await_input", True), ("running", "commit", False)}):
                 raise QuoteMemError("lease_lost", "The entity update cannot be resumed")
             if run["writer_epoch"] != epoch:
-                if run["input_ref"] and self.read_bound_input(run).get("source") != "sdk":
-                    raise QuoteMemError("binding_mismatch", "Expected an SDK entity update")
+                if run["input_ref"] and self.read_bound_input(run).get("source") not in {
+                    "sdk", "finished",
+                }:
+                    raise QuoteMemError("binding_mismatch", "This update cannot be resumed")
                 ticket = WriteTicket(epoch, None, run["scope_kind"], run["scope_id"],
                                      run["admitted_erase_epoch"], run["admitted_consent_epoch"])
                 run["writer_epoch"] = epoch
@@ -7795,6 +7797,53 @@ class Writer:
                 journal=None, mark_run=False,
                 updated_at=updated_at, owner_rows=[RowWrite("run", self.parse_row("run", run))],
             )
+            assert prepared is not None
+            publish(self._commit_prepared(ticket, *prepared, updated_at=updated_at))
+
+    def commit_finished(
+        self, ticket: WriteTicket, rows: Sequence[RowWrite], *, receipt: str,
+        updated_at: int, publish: Callable[[CommittedRows], None],
+    ) -> None:
+        """Create a finished set and close its owner in the same transaction."""
+        from quotemem.core.artifacts import FinishedSetResultV1
+        from quotemem.core.run_inputs import FinishedSetRunInputV1
+
+        with self.write_scope():
+            self.check_ticket(ticket)
+            owner = self.get_row("run", ticket.run_id or "")
+            if owner is None or owner["status"] != "running":
+                raise QuoteMemError("invalid_write_mode", "No active load")
+            source = self.read_run_input(owner["object_id"])
+            proof = self.read_logical(receipt, "result_index")
+            record = self.get_row("artifact", receipt)
+            if (not isinstance(source, FinishedSetRunInputV1)
+                    or not isinstance(proof, FinishedSetResultV1)
+                    or record is None or record["created_by_run_id"] != ticket.run_id
+                    or proof.finished_set != source.request.edition):
+                raise QuoteMemError("binding_mismatch", "The records lack their import receipt")
+            sequence = self.get_counter("commit_seq") + 1
+            for write in rows:
+                row = write.row.model_dump()
+                if (write.kind not in {"entity", "entity_name", "item", "revision", "link",
+                                      "evidence"} or self.get_row(write.kind, row["object_id"])
+                        is not None):
+                    raise QuoteMemError("operation_conflict", "A load only creates new rows")
+                if write.kind == "evidence" and (
+                    row["ingested_commit_seq"] != sequence or row["origin_run_id"] != ticket.run_id
+                ):
+                    raise QuoteMemError("binding_mismatch", "A message belongs to its load")
+                if write.kind == "revision" and (
+                    row["origin_run_id"] != ticket.run_id or row["op"] != "create"
+                    or row["source_candidate_id"] is not None
+                    or row["snapshot"]["verdict_ref"] != receipt
+                ):
+                    raise QuoteMemError("binding_mismatch", "A version belongs to its load")
+            end = {**owner, "status": "succeeded", "result_ref": receipt,
+                   "finished_at": updated_at, "updated_at": updated_at}
+            prepared = self._prepare_commit(
+                ticket, rows, deletes=(), bumps=frozenset(), journal=None, mark_run=False,
+                updated_at=updated_at, finished=True,
+                owner_rows=[RowWrite("run", self.parse_row("run", end))])
             assert prepared is not None
             publish(self._commit_prepared(ticket, *prepared, updated_at=updated_at))
 
@@ -8386,6 +8435,7 @@ class Writer:
         owner_rows: Sequence[RowWrite] = (),
         progress: Sequence[RowWrite] = (),
         removing: frozenset[tuple[str, str]] = frozenset(),
+        finished: bool = False,
     ) -> tuple[list[RowWrite], list[tuple[str, dict[str, Any]]], Any] | None:
         """Prove and plan one NL transaction under the write scope, writing nothing.
 
@@ -8471,8 +8521,11 @@ class Writer:
             if identity in gone:
                 raise QuoteMemError("invalid_request", "A batch writes and deletes the same row")
             stored = self.get_row(*identity)
-            if item.kind == "evidence" and stored is None:
+            if not finished and item.kind == "evidence" and stored is None:
                 raise QuoteMemError("invalid_write_mode", "Evidence starts only at reception")
+            if (not finished and item.kind == "revision" and data["op"] == "create"
+                    and data["source_candidate_id"] is None):
+                raise QuoteMemError("invalid_write_mode", "A new version needs its candidate")
             # The *_commit indexes find every row a later fence must re-check.
             if data.get("commit_seq", sequence) != sequence or (
                 item.kind == "candidate" and stored is None

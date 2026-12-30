@@ -39,6 +39,7 @@ class Tag(StrEnum):
     TREE = "tree"
     WATER = "water"
     BENCH = "bench"
+    BIKE_PARKING = "bicycle_parking"
     LAMP = "street_lamp"
     PARK = "park"
     GRASS = "grass"
@@ -145,6 +146,7 @@ class Square:
         self.houses: list[House] = []
         self.trees: list[dict[str, float]] = []
         self.things: list[tuple[str, Point]] = []
+        self.parking: list[tuple[float, float, float, float]] = []
         self.ways: list[Way] = []
         self.heights: Counter[str] = Counter()
         self.fountains: list[tuple[Point, float]] = []
@@ -190,6 +192,8 @@ class Square:
                     self.fountains.append(((e, n), 1.4))
                 elif t.get("amenity") == Tag.BENCH:
                     self.things.append((Tag.BENCH, (e, n)))
+                elif t.get("amenity") == Tag.BIKE_PARKING:
+                    self.parking.append((round(e, 2), round(n, 2), 0.0, 0.0))
                 elif t.get("highway") == Tag.LAMP:
                     self.things.append((Tag.LAMP, (e, n)))
                 if mark not in landmarks.STANDALONE:
@@ -222,6 +226,14 @@ class Square:
                 raise PlaceRefusal("too_dense")
             if len(path) < 2 or any(max(abs(v) for v in p) > 100000 for p in path):
                 continue
+            if t.get("amenity") == Tag.BIKE_PARKING:
+                # Park along the longest edge of a marked bay.
+                es, ns = zip(*path, strict=True)
+                e, n = (min(es) + max(es)) / 2, (min(ns) + max(ns)) / 2
+                if max(abs(e), abs(n)) <= self.radius:
+                    a, b = max(zip(path, path[1:], strict=False), key=lambda p: math.dist(*p))
+                    turn = math.degrees(math.atan2(b[1] - a[1], b[0] - a[0]))
+                    self.parking.append((round(e, 2), round(n, 2), 0.0, round(turn, 1)))
             if t.get("amenity") == Tag.FOUNTAIN and area:
                 x0, y0 = map(min, zip(*path, strict=True))
                 x1, y1 = map(max, zip(*path, strict=True))
@@ -311,7 +323,7 @@ class Square:
                 elif t.get("surface") == Tag.GRASS:
                     material = 3
                 self.ways.append(Way(path, material, width))
-        if len(self.trees) > 1500 or len(self.things) > 1000:
+        if len(self.trees) > 1500 or len(self.things) + len(self.parking) > 1000:
             raise PlaceRefusal("too_dense")
         if len(self.fountains) > 128:
             raise PlaceRefusal("too_dense")
@@ -704,7 +716,10 @@ def render(
     if progress:
         progress(BuildPhase.LIGHTING)
     files["trees.json"] = _json(dict(trees=square.trees))
-    files["things.json"] = _json(dict(embedded="mesh/facade.glb", count=len(square.things)))
+    files["things.json"] = _json(dict(
+        embedded="mesh/facade.glb", count=len(square.things),
+        places={Tag.BIKE_PARKING: square.parking},
+    ))
     service = "Postpass" if operator[1] == GEOFABRIK else "Overpass"
     files["ATTRIBUTION.md"] = (
         f"## OpenStreetMap\n\n{CREDIT}. {COPYRIGHT}\n\n"
@@ -754,6 +769,7 @@ def render(
             chunks=chunks,
             keyframes=frames,
             trees=dict(file="trees.json", box=box, count=len(square.trees)),
+            things=dict(doc="things.json"),
             sources="SOURCES.json",
             attribution="ATTRIBUTION.md",
             files=inventory,

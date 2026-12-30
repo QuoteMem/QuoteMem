@@ -10,7 +10,7 @@
 import { loadGraph } from "./data.js";
 
 function stamp() {
-  try { return window.localStorage.getItem("quotemem.console.changed"); } catch (e) { return null; } // storage may be blocked
+  return QMPrefs.getItem("quotemem.console.changed");
 }
 export const changedBefore = stamp();
 export const graph = loadGraph();

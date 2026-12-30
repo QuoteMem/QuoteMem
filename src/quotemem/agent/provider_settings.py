@@ -40,7 +40,7 @@ import httpx
 
 from quotemem.agent.local_embedding import EmbeddingCommand, LocalModel
 from quotemem.agent.model_cache import LOCAL_PROVIDER, LocalFiles
-from quotemem.agent.probe import ProbeResult, probe_providers
+from quotemem.agent.probe import ProbeResult, probe_chat, probe_providers
 from quotemem.agent.routing import Models, ProviderRoutes, RoutedClient
 from quotemem.agent.settings import (
     EMBED_ROLE_NAME,
@@ -90,10 +90,12 @@ class ServiceModels:
         bound: The model whose vectors the folder holds; None for a new one.
     """
 
-    def __init__(self, environment: Mapping[str, str], bound: str | None) -> None:
+    def __init__(self, environment: Mapping[str, str], bound: str | None,
+                 local: LocalModel | None = None) -> None:
         self.environment = environment
         self.bound = bound
-        self._local: LocalModel | None = None
+        self._local = local
+        self.optional_chat = local is not None
 
     def variables(self, settings: Snapshot) -> Mapping[str, str]:
         """The variables the models resolve from: those of the start, or with a choice in force
@@ -121,7 +123,7 @@ class ServiceModels:
             QuoteMemError: As `resolve_endpoints`.
         """
         variables = self.variables(settings)
-        chat, embedding = resolve_endpoints(variables)
+        chat, embedding = resolve_endpoints(variables, optional_chat=self.optional_chat)
         if isinstance(embedding.command, LocalModel):
             self._local = self._local or embedding.command
             embedding = replace(embedding, command=self._local)
@@ -305,13 +307,17 @@ class ProviderSettings:
         now = self._routes.models
         if (models.chat, models.embedding, models.judge) == (now.chat, now.embedding, now.judge):
             return
-        if isinstance(models.embedding.command, LocalModel):
+        # The demo downloads its fixed local model independently of chat.
+        chat_only = self._models.optional_chat
+        if chat_only and not models.chat.api_key:
+            return
+        if not chat_only and isinstance(models.embedding.command, LocalModel):
             models.embedding.command.prepare()
         routes = ProviderRoutes(models.chat, models.embedding, self._routes.dimensions,
                                 judge=models.judge, calibration_dir=self._routes.calibration_dir,
                                 model_label=label)
         with RoutedClient(routes, transport=self.transport) as client:
-            result = probe_providers(client, routes)
+            result = (probe_chat if chat_only else probe_providers)(client, routes)
         if not result.ok:
             raise _failure(result)
 

@@ -17,6 +17,7 @@
    createFreeWalk(x, z, yaw) → the user's own walk, steered by hand (at the end) */
 
 import { createLegs } from "./real-gait.js";
+import { createStance } from "./real-stance.js";
 
 const TAU = Math.PI * 2;
 export const TURN_OK = (25 * Math.PI) / 180; // facing its way this well, a body sets off
@@ -265,7 +266,8 @@ export function along(way, s) {
      when the new way lies ahead, else stopping first (short of whoever stands there). again(): the
      same walk by a new way. With `walls` (createWalls) the way keeps off them; lost: there is none, and
      it stands where it could stop.
-   walker.step(dt, {gait, yieldTo (0..1 of its speed), most (metres at most), reduced}) → metres moved. It keeps: x, z, yaw,
+   walker.step(dt, {gait, motion, yieldTo (0..1 of its speed), most (metres at most), reduced})
+     → metres moved. Optional motion sets speed, accel, brake and spin. It keeps: x, z, yaw,
      moving (on its way, the turn before the first step included), walking (a step was taken), held
      (standing on its way, to let another pass), legs (real-gait.js). ahead(m): where it is `m` metres on (on(m): without its heading).
      comes(o, r, end): whether it still comes within r of o on its way, or on the straight line to `end`
@@ -274,18 +276,18 @@ export function along(way, s) {
 export function createWalker({ x = 0, z = 0, yaw = 0 } = {}) {
   const w = { x, z, yaw, spin: 0, v: 0, legs: createLegs(), moving: false, walking: false, held: false, lost: false, phase: "stand" };
   let goal = { x, z, yaw: null }; let circles = () => []; let walls = null; let way = null; let s = 0; let stale = false; let brake = WALK.brake;
-  function plan() {
+  function plan(motion) {
     const around = circles();
     const dist = Math.hypot(goal.x - w.x, goal.z - w.z);
     if (w.v > 0.12 && way) { // under way: carry on, or stop first when the new way lies behind
       // either way a few more steps where it was going: that way was clear of everybody
-      const stop = Math.max(0.02, Math.min((w.v * w.v) / (2 * WALK.brake), way.length - s));
+      const stop = Math.max(0.02, Math.min((w.v * w.v) / (2 * motion.brake), way.length - s));
       const lead = part(way, s, Math.min(way.length, s + Math.min(0.4, 0.15 + 0.2 * w.v, dist * 0.3))).slice(1);
       const from = lead[lead.length - 1]; const next = dist > 0.05 ? route(from, goal, { around, walls }) : null;
       const halt = !next || next.length < 0.05 || dist < stop || Math.abs(angleTo(w.yaw, along(next, 0).heading)) > TURN_BACK;
       const on = halt ? null : route(w, goal, { around, lead, walls });
       if (next === undefined || on === undefined) { return; } // the search waits its turn: on as before
-      stale = false; brake = WALK.brake;
+      stale = false; brake = motion.brake;
       if (halt) {
         way = measure(part(way, s, s + stop)); brake = (w.v * w.v) / (2 * stop); w.phase = "stop";
       } else { way = on; w.phase = "walk"; }
@@ -294,7 +296,7 @@ export function createWalker({ x = 0, z = 0, yaw = 0 } = {}) {
     }
     const next = dist < 0.02 ? null : route(w, goal, { around, walls });
     if (next === undefined) { return; }
-    stale = false; brake = WALK.brake; w.v = 0; way = next; s = 0;
+    stale = false; brake = motion.brake; w.v = 0; way = next; s = 0;
     w.lost = !next && dist >= 0.02; w.phase = next ? "turn" : "stand";
   }
   w.go = (place, around = () => [], by = null) => {
@@ -313,7 +315,9 @@ export function createWalker({ x = 0, z = 0, yaw = 0 } = {}) {
   w.left = () => (way ? way.length - s : 0);
   // how it stands toward `goal.yaw`: the angle still to turn
   w.off = () => (goal.yaw === null ? 0 : Math.abs(angleTo(w.yaw, goal.yaw)));
-  w.step = (dt, { gait, yieldTo = 1, most = Infinity, reduced = false } = {}) => {
+  w.step = (dt, {
+    gait, motion = WALK, yieldTo = 1, most = Infinity, reduced = false,
+  } = {}) => {
     w.walking = false; w.held = false;
     if (reduced) { // nobody walks: where they stand, turned to whom they look at
       if (way || stale) { way = null; stale = false; }
@@ -322,23 +326,25 @@ export function createWalker({ x = 0, z = 0, yaw = 0 } = {}) {
       return 0;
     }
     if (dt <= 0) { return 0; }
-    if (stale) { plan(); }
+    if (stale) { plan(motion); }
     let moved = 0;
     if (w.phase === "turn" || w.phase === "stand") {
       const want = w.phase === "turn" ? along(way, 0).heading : goal.yaw === null || stale ? w.yaw : goal.yaw;
-      const r = turn(w.yaw, w.spin, want, dt); w.yaw = r.yaw; w.spin = r.spin;
+      const r = turn(w.yaw, w.spin, want, dt, motion.spin); w.yaw = r.yaw; w.spin = r.spin;
       if (w.phase === "turn" && Math.abs(angleTo(w.yaw, want)) < TURN_OK) { w.phase = "walk"; }
     } else {
       const left = way.length - s;
-      // unhurried, a little brisker when the way is long
-      const speed = gait.natural * (1.06 + 0.16 * clamp((way.length - 4) / 8, 0, 1)) * clamp(yieldTo, 0, 1);
-      const r = approach(left, w.v, dt, { speed, accel: WALK.accel, brake });
+      const top = motion.speed ?? gait.natural * (1.06 + 0.16 * clamp((way.length - 4) / 8, 0, 1));
+      const speed = top * clamp(yieldTo, 0, 1);
+      const r = approach(left, w.v, dt, { speed, accel: motion.accel, brake });
       moved = Math.min(r.step, most); s += moved; w.v = r.v; w.walking = moved > 0; w.held = yieldTo <= 0 && w.v < 0.05;
       const p = along(way, s); w.x = p.x; w.z = p.z;
       const t = turn(w.yaw, w.spin, p.heading, dt, 3.4); w.yaw = t.yaw; w.spin = t.spin;
       if (way.length - s < 0.004) {
         w.v = 0; way = null;
-        if (w.phase === "stop") { stale = true; w.phase = "stand"; plan(); } else if (stale) { w.phase = "stand"; } else { w.x = goal.x; w.z = goal.z; w.phase = "stand"; }
+        if (w.phase === "stop") { stale = true; w.phase = "stand"; plan(motion); }
+        else if (stale) { w.phase = "stand"; }
+        else { w.x = goal.x; w.z = goal.z; w.phase = "stand"; }
       }
     }
     w.legs.step(dt, gait, moved, w.walking ? 0 : w.spin);
@@ -364,13 +370,16 @@ const STEP = 0.12;       // m: the ground is looked at this often
 const ASIDE = Math.PI / 12; const ASIDES = 5; // it goes round what stands in its way by up to so many of these
 const KEEPS = 3;         // and to the other side only where that is so many of them nearer
 export function createFreeWalk(x, z, yaw) {
+  const posture = createStance();
   const walk = { x, z, yaw, v: 0, spin: 0, look: null, legs: createLegs(), get moving() { return walk.v > 0 || walk.legs.weight > 0; } };
+  walk.posture = posture;
   let hand = 0; // the side it goes round on: the other one has to be a good deal nearer
   walk.put = (px, pz, to = walk.yaw) => {
-    Object.assign(walk, { x: px, z: pz, yaw: to, v: 0, spin: 0, look: null });
+    Object.assign(walk, { x: px, z: pz, yaw: to, travel: null, v: 0, spin: 0, look: null });
     walk.legs.rest();
+    posture.reset();
     walk.air = walk.support = walk.over = null;
-    walk.lift = walk.follow = 0;
+    walk.lift = walk.follow = walk.landing = 0;
   };
   // the metres that are free that way, `far` at most
   const room = (heading, far, clear) => {
@@ -393,9 +402,17 @@ export function createFreeWalk(x, z, yaw) {
     }
     return null;
   }
-  walk.step = (dt, gait, { across, forward, view, run = false, coffee = false }, clear) => {
+  walk.step = (dt, gait, push, clear) => {
     if (dt <= 0) { return; }
+    const { across, forward, view, strafe = false, run = false, coffee = false } = push;
     let top = 0; let went = 0; const from = walk.yaw;
+    let reverse = 0;
+    // The body faces the view. The feet keep their last travel direction while braking.
+    if (strafe) {
+      walk.yaw = view + Math.PI;
+      walk.look = null;
+      if (walk.v && walk.travel != null) { reverse = angleTo(walk.yaw, walk.travel); }
+    }
     // the way it needs at a speed: what it goes in this step, and to stop after it
     const needs = (v) => v * dt + (v * v) / (2 * PUSH.brake);
     const stop = needs(walk.v); const far = Math.max(FEEL, needs(walk.v + PUSH.accel * dt));
@@ -404,27 +421,56 @@ export function createFreeWalk(x, z, yaw) {
       const to = Math.atan2(across * Math.cos(view) - forward * Math.sin(view), -across * Math.sin(view) - forward * Math.cos(view));
       // no way at all: it stays as it stands before what is there, or turns away from it
       const heading = beside(to, far, clear) ?? (Math.abs(angleTo(walk.yaw, to)) > ASIDES * ASIDE ? to : walk.yaw);
-      const left = angleTo(walk.yaw, heading);
-      const most = Math.min(WHIRL, LEAN / Math.max(0.1, walk.v)) * dt;
-      top = (run ? PACE.run : coffee ? PACE.coffee : PACE.walk) * Math.max(0, Math.cos(left)) * Math.cos(angleTo(heading, to));
+      // A crawler in a passage can back out even without room to turn around.
+      if (strafe) { reverse = angleTo(walk.yaw, heading); }
+      else if (posture.prone && Math.abs(angleTo(walk.yaw, to)) > 2.35) { reverse = Math.PI; }
+      const left = angleTo(walk.yaw + reverse, heading);
+      const most = Math.min(7 - 5 * posture.prone, LEAN / Math.max(0.1, walk.v)) * dt;
+      const pace = posture.active ? posture.speed
+        : run ? PACE.run : coffee ? PACE.coffee : PACE.walk;
+      top = pace * Math.max(0, Math.cos(left)) * Math.cos(angleTo(heading, to));
       const yaw = walk.yaw + clamp(left, -most, most);
       // never toward what it could not stop before any more: it slows down first
-      if (room(yaw, stop, clear) >= stop || room(walk.yaw, stop, clear) < stop) { walk.yaw = yaw; } else { top = 0; }
+      if (room(yaw + reverse, stop, clear) >= stop ||
+          room(walk.yaw + reverse, stop, clear) < stop) {
+        walk.yaw = yaw;
+      } else { top = 0; }
     } else if (walk.look !== null) {
       const r = turn(walk.yaw, walk.spin, walk.look, dt); walk.yaw = r.yaw; walk.spin = r.spin;
       if (Math.abs(angleTo(walk.yaw, walk.look)) < 0.02) { walk.look = null; }
     }
+    if (posture.prone && from !== walk.yaw) {
+      const delta = angleTo(from, walk.yaw), n = Math.ceil(Math.abs(delta) / 0.1);
+      for (let i = 1; i <= n; i++) {
+        if (!clear(walk.x, walk.z, from + delta * i / n)) {
+          walk.yaw = from + delta * (i - 1) / n;
+          top = 0;
+          break;
+        }
+      }
+    }
     walk.spin = angleTo(from, walk.yaw) / dt;
-    if (top > 0) { const free = room(walk.yaw, far, clear); if (free < far) { top = Math.min(top, PUSH.brake * (Math.sqrt(dt * dt + (2 * free) / PUSH.brake) - dt)); } }
+    const direction = walk.yaw + reverse;
+    walk.travel = strafe ? direction : null;
+    if (top > 0) {
+      const free = room(direction, far, clear);
+      if (free < far) {
+        top = Math.min(top, PUSH.brake * (Math.sqrt(dt * dt + (2 * free) / PUSH.brake) - dt));
+      }
+    }
     walk.v += clamp(top - walk.v, -PUSH.brake * dt, PUSH.accel * dt);
     const n = Math.ceil((walk.v * dt) / STEP); const step = (walk.v * dt) / n;
     for (let i = 0; i < n; i++) {
       // a corner it brushes against moves it aside
-      const heading = room(walk.yaw, step, clear) < step ? beside(walk.yaw, step, clear) : walk.yaw;
+      const heading = room(direction, step, clear) < step
+        ? beside(direction, step, clear) : direction;
       if (heading === null) { walk.v = 0; break; }
       walk.x += Math.sin(heading) * step; walk.z += Math.cos(heading) * step; went += step;
     }
     walk.legs.step(dt, gait, went, went > 0 ? 0 : walk.spin);
+    if (posture.depth) {
+      posture.stride(dt, Math.cos(reverse) < 0 ? -went : went, went > 0 ? 0 : walk.spin);
+    }
   };
   return walk;
 }

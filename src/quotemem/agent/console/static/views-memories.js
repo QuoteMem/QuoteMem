@@ -723,6 +723,7 @@
   }
   QM.othersLine = othersLine;
   function renderOthers() {
+    QM.sampleHeader?.(dom.samples);
     if (!dom.others) { return; }
     var text = othersLine();
     dom.others.textContent = text;
@@ -799,14 +800,15 @@
        screens these lines show it above the content (the bar holds the switch there). The
        system data switch stands at the row's right end (views-system.js). */
     root.appendChild(el("div.mem-head",
-      el("div.mem-head-text",
+      el("div.mem-head-text", { "data-float-avoid": "" },
         el("p.mem-head-title", { "aria-hidden": "true", text: t("nav.memories") }),
-        el("p.page-sub", { text: t("sub.memories") }))));
+        el("p.page-sub", { text: t(QM.sample ? "sample.intro" : "sub.memories") })),
+      QM.sampleHeader ? (dom.samples = el("div.sample-header")) : null));
     /* Ask memory */
     dom.askInput = el("input.input", { type: "search", "data-typed": "ask", maxlength: "2000", autocomplete: "off",
       placeholder: t("ask.placeholder"), "aria-label": t("ask.label") });
     dom.askBtn = el("button.btn.btn-primary", { type: "submit" }, el("span", { text: t("ask.button") }));
-    dom.askResults = el("div.ask-results", { "aria-live": "polite" });
+    dom.askResults = el("div.ask-results", { "aria-live": "polite", "data-float-avoid": "" });
     root.appendChild(el("section.ask", { "aria-label": t("ask.label") },
       el("form.ask-form", { on: { submit: function (e) { e.preventDefault(); ask(); } } },
         el("div.input-icon", icon("ask"), dom.askInput), dom.askBtn),
@@ -842,7 +844,8 @@
         QM.importButton ? QM.importButton() : null,
         el("button.btn.btn-secondary", { type: "button", on: { click: function () { QM.openForget(null); } } },
           icon("eraser"), el("span", { text: t("memories.forget") })),
-        QM.phone ? null : el("button.icon-btn.export-btn", { type: "button", title: t("memories.export") + " · " + t("memories.export_hint"),
+        QM.phone ? null : el("button.icon-btn.export-btn", { type: "button",
+          title: t("memories.export") + " · " + t(QM.sample ? "sample.export" : "memories.export_hint"),
           "aria-label": t("memories.export"), on: { click: exportJson } }, icon("download")))));
 
     dom.pending = el("span.mem-notice", { role: "status" });
@@ -1233,7 +1236,8 @@
       renderCount();
       if (s.filter === "all") {
         list.appendChild(QM.emptyState("quote", t("memories.empty"), QM.tUser("memories.empty_line", QM.state.user),
-          el("div.empty-actions", el("button.btn.btn-primary", { type: "button", on: { click: function () { QM.openAdd(""); } } },
+          el("div.empty-actions", QM.sampleButton?.(),
+            el("button.btn.btn-primary", { type: "button", on: { click: function () { QM.openAdd(""); } } },
             icon("plus"), el("span", { text: t("memories.add") })), QM.importButton ? QM.importButton() : null)));
       } else {
         list.appendChild(QM.emptyState("quote", t("memories.empty_filter"), t("memories.empty_filter_line")));
@@ -1586,7 +1590,8 @@
       complete: !s.cursor, memories: s.items };
     QM.download("quotemem-" + safeName(QM.state.user) + "-" + new Date(QM.dateNow()).toISOString().slice(0, 10) + ".json",
       JSON.stringify(doc, null, 2));
-    QM.toast("ok", tn("memories.exported", s.items.length), s.cursor ? t("memories.export_partial") : null);
+    QM.toast("ok", tn("memories.exported", s.items.length),
+      QM.sample ? t("sample.export") : s.cursor ? t("memories.export_partial") : null);
   }
 
   /* Ask memory ---------------------------------------------------------------- */
@@ -2778,6 +2783,9 @@
 
   /* options.add: an Add already sent, to follow or to show its answer. */
   QM.openAdd = function (prefill, options) {
+    if (!options?.add && QM.demo?.needsChat(function () { QM.openAdd(prefill, options); })) {
+      return;
+    }
     options = options || {};
     var add = options.add || null;
     var user = add ? add.user : QM.state.user;
@@ -2813,6 +2821,10 @@
       submit.disabled = area.readOnly = !!add;
       QM.clear(d.body); QM.clear(d.footer);
       d.body.appendChild(el("p.lead", { text: QM.tUser("add.lead", user) }));
+      if (QM.sample) {
+        d.body.appendChild(el("div.note.note-hl", icon("info"),
+          el("span", { text: t("sample.manual") })));
+      }
       d.body.appendChild(el("p.small", el("strong", { text: QM.tUser("add.target", user) + " " }), el("span", { text: QM.userName(user) }),
         user === defaultUser ? el("span.muted", { text: " · " + t("user.default") }) : null));
       if (options.correction) {
@@ -3190,12 +3202,18 @@
     if (!target || (!target.conversation && !listOf(target.memory_ids).length)) { return; }
     return openRemoval(target, null, true);
   };
-  QM.openForget = function (target, onForgotten) { return openRemoval(target, onForgotten, false); };
+  QM.openForget = function (target, onForgotten) {
+    if (!target && QM.demo?.needsChat(function () { QM.openForget(target, onForgotten); })) {
+      return;
+    }
+    return openRemoval(target, onForgotten, false);
+  };
 
   function openRemoval(target, onForgotten, deleting) {
     var user = QM.state.user;
     if (!user) { QM.toast("info", t("memories.no_user")); return; }
     var byId = !!(target && target.memory_id);
+    var local = byId && QM.demo?.withoutChat();
     var prepared = target && target.prepared;
     var rows = target && target.memory_ids;
     var conversation = target && target.conversation;
@@ -3271,7 +3289,8 @@
         if (!text) { area.focus(); return; }
         body.statement = text;
       }
-      busy("forget.preparing", conversation ? "source.preparing" : "forget.preparing_line");
+      busy("forget.preparing", local ? "forget.local_check"
+        : conversation ? "source.preparing" : "forget.preparing_line");
       QM.api.forgetPrepare(body).then(function (plan) {
         if (deleting && !current()) { return; }
         d.setBusy(false); showPlan(plan);
@@ -3533,7 +3552,10 @@
         group("forget.affected", "alert", "warn", affected), group("forget.stays", "check", "ok", stays)]
         .forEach(function (g) { if (g) { d.body.appendChild(g); } });
       if ((rows || byId) && listOf(plan.edits).length) { offerEdits(plan); }
-      if (!conversation && !deleting) { d.body.appendChild(el("div.note", icon("lock"), el("span", { text: t("forget.tombstone") }))); }
+      if (!conversation && !deleting) {
+        var note = plan.confirmation.local_only ? "forget.local_only" : "forget.tombstone";
+        d.body.appendChild(el("div.note", icon("lock"), el("span", { text: t(note) })));
+      }
       var left = el("span.countdown");
       var expires = QM.toMs(plan.expires_at);
       var confirm = el("button.btn.btn-danger", { type: "button", on: { click: function () {
@@ -3611,7 +3633,10 @@
       if (!confirming && target && target.onConfirm) { confirming = true; target.onConfirm(); }
       if (!attempt) {
         if (deleting) { busy("delete.busy", "delete.working"); }
-        else { busy("forget.confirming", "forget.confirming_line"); }
+        else {
+          busy("forget.confirming", confirmation.local_only
+            ? "forget.local_check" : "forget.confirming_line");
+        }
       }
       /* From here a change closes no plan: it may be this forget's own, and its answer is due.
          The memory universe keeps the panel open for it (universe/assist.js). */
@@ -3780,6 +3805,11 @@
           tombstones = (tombstones || 0) + o.receipt.counts.tombstones_written;
         }
       });
+      if (confirmation?.local_only && result.state === "partly" &&
+          listOf(res.account?.gone).includes(confirmation.memory_id) &&
+          res.remains?.length && res.remains.every(r => r.kind === "unchecked")) {
+        res = { ...res, line: "forget.local_result" };
+      }
       d.body.appendChild(forgotHead(result.state, res));
       var list = el("div.items");
       if (rows) { selectionReceipt(d, rows, res, shownPlan); }
@@ -3813,7 +3843,8 @@
     if (rows || conversation) { prepare(); }
     else if (byId) {
       QM.clear(d.body);
-      d.body.appendChild(el("p.lead", { text: t("forget.lead_memory") }));
+      d.body.appendChild(el("p.lead", { text: t(local ? "forget.local_lead"
+        : "forget.lead_memory") }));
       d.body.appendChild(el("div.items", el("div.item", el("span.item-icon.danger", icon("eraser")), el("div.item-body", { text: String(target.statement || t("forget.this_memory")) }))));
       d.body.appendChild(el("div.note", icon("shield"), el("span", { text: t("forget.safe") })));
       d.footer.appendChild(el("button.btn.btn-ghost", { type: "button", on: { click: function () { d.close(); } } }, el("span", { text: t("common.cancel") })));

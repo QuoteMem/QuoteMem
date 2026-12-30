@@ -1,9 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
   <title>QuoteMem</title>
-  <rect width="512" height="512" rx="112" fill="#1f4e5f"/>
-  <g fill="none" stroke="#f4f1e8" stroke-width="48" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M120 296V120H264"/>
-    <path d="M392 216V392H248"/>
+  <g fill="#184a59">
+    <path d="M4 21V7Q4 4 7 4H19L17 7.25H9Q8 7.25 8 8.25V17.5Q8 20 4 21Z"/>
+    <path transform="rotate(180 16 16)" d="M4 21V7Q4 4 7 4H19L17 7.25H9Q8 7.25 8 8.25V17.5Q8 20 4 21Z"/>
   </g>
-  <rect x="176" y="224" width="160" height="64" rx="32" fill="#e0a73a"/>
+  <path fill="#c47a0c" d="M10.5 16Q10.5 14 12.5 14H21.5V16Q21.5 18 19.5 18H10.5Z"/>
 </svg>
