@@ -182,9 +182,9 @@ mark { background: none; color: inherit; border-block-end: 3px solid var(--mark)
 .lucky { --lane: #35b87c; } .harbor { --lane: #a3b02b; } .ben { --lane: #6a94ee; } .anna { --lane: #22a7d6; }
 
 /* One sentence with a piece missing. */
-.slip { display: grid; gap: clamp(1.5rem, 3.5vw, 2.5rem); }
+.slip { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.5rem clamp(1.5rem, 4vw, 3.5rem); margin-block-start: clamp(1.75rem, 4vw, 3rem); }
 .slip figcaption { margin-block-end: .5rem; color: var(--muted); font-size: 1rem; }
-.slip blockquote { font-size: clamp(1.5rem, 1.1rem + 1.9vw, 2.375rem); line-height: 1.36; text-wrap: balance; }
+.slip blockquote { font-size: clamp(1.375rem, 1rem + 1.5vw, 1.875rem); line-height: 1.36; text-wrap: balance; }
 .slip mark { background: linear-gradient(var(--mark), var(--mark)) 0 100% / 100% 3px no-repeat; border: 0; }
 .gone { color: var(--muted); font: 500 .78em var(--mono); white-space: nowrap; }
 
@@ -228,6 +228,8 @@ mark { background: none; color: inherit; border-block-end: 3px solid var(--mark)
 
 .squares { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: clamp(.75rem, 1.6vw, 1.25rem); margin-block-start: clamp(2rem, 4vw, 3.25rem); }
 .squares img { inline-size: 100%; border-radius: 6px; }
+#build { margin-block-start: clamp(2rem, 4vw, 3.25rem); }
+#build h3 { font-size: clamp(1.375rem, 1.1rem + 1vw, 1.75rem); }
 .squares figcaption { margin-block-start: .4rem; color: var(--muted); font-size: .9375rem; }
 
 .questions { margin-block-start: 1.25rem; }
@@ -260,6 +262,7 @@ mark { background: none; color: inherit; border-block-end: 3px solid var(--mark)
   .bar .repo { display: none; }
   .bar nav .go { padding-inline: .75rem; }
   .rules { grid-template-columns: minmax(0, 1fr); gap: 1.25rem; }
+  .slip { grid-template-columns: minmax(0, 1fr); }
   .rules li { display: grid; grid-template-columns: 2rem 1fr; }
   .rules li::before { grid-row: span 2; }
   .wide { display: none; }
