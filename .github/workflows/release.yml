@@ -656,7 +656,7 @@ jobs:
             echo "::error::The files differ. Rerun the failed job with its original artifacts."
             exit 1
           }
-          notes="**QuoteMem ${VERSION} comes with sample memories you can try without a key.**
+          notes="**QuoteMem ${VERSION} clears the sample memories on Windows and lets the demo use any chat service.**
 
           ## Updating to ${VERSION}
 
@@ -670,7 +670,12 @@ jobs:
           [1]: https://github.com/QuoteMem/QuoteMem/blob/v${VERSION}/docs/agents.md#update-quotemem
           [2]: https://github.com/QuoteMem/QuoteMem/blob/v${VERSION}/docs/service.md#start-fresh
 
-          ## What’s new since 0.7.3
+          ## What’s new since 0.8.0
+
+          - **Any chat service in the demo.** Paste the address and key of a service that speaks the OpenAI API, then choose one of its models. A model on your computer works too.
+          - **Clear sample data now works on Windows.** In 0.8.0 most Windows computers reported an error and kept the demo’s files, and the demo no longer opened. Open it once in ${VERSION} and what was left is removed. Your own memories were never touched.
+
+          ## New in 0.8
 
           - **[Demo mode](https://github.com/QuoteMem/QuoteMem/blob/v${VERSION}/docs/service.md#sample-memories).** Explore 128 fictional memories in a space of their own. Your memories stay as they are, and one button clears the demo.
           - **Lyon is included.** Parallel City opens on Place Bellecour with cars, bicycles and people around you. Buildings, posts and trees are solid. Press F to look through your own eyes.

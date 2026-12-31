@@ -164,29 +164,60 @@ async function download() {
   await refresh();
 }
 
-/* One key field, both on arrival and when a visitor first needs chat. */
+/* Suggestions only. The form starts empty and takes any service that speaks the OpenAI API. */
+const SERVICES = [
+  ["DeepSeek", "https://api.deepseek.com/v1"], ["OpenAI", "https://api.openai.com/v1"],
+  ["OpenRouter", "https://openrouter.ai/api/v1"], ["Ollama", "http://127.0.0.1:11434/v1"],
+  ["Alibaba Cloud Model Studio", "https://dashscope.aliyuncs.com/compatible-mode/v1"],
+];
+const HERE = /^http:\/\/(localhost|127\.0\.0\.1|\[::1\])([:/]|$)/i;
+
+function refusal(t, reason) {
+  if (reason === "arrears") { return t("fault.why.arrears"); }
+  const known = { address: "sample.address_error", missing: "sample.required",
+    unreached: "sample.unreached",
+    http_401: "settings.test.http_401", http_403: "settings.test.http_403",
+    http_404: "settings.test.http_404", http_429: "settings.test.http_429" };
+  return t(known[reason] || "sample.chat_error");
+}
+
+/* The same steps on arrival and when a visitor first needs chat: the address and key first.
+   Once the service takes them, its own list of models opens. */
 function chatForm(d, resume) {
   const t = words;
   const welcome = !d.panel;
-  const input = node("input");
-  input.className = "input sample-key";
-  input.type = "password";
-  input.autocomplete = "off";
-  input.spellcheck = false;
-  input.required = true;
-  const label = node("label", t("sample.key"));
-  input.id = "sample-key";
-  label.htmlFor = input.id;
-  const link = node("a", t("sample.get_key"));
-  link.href = "https://bailian.console.aliyun.com";
-  link.target = "_blank";
-  link.rel = "noopener noreferrer";
-  const row = node("div");
-  row.className = "sample-label";
-  row.append(label, link);
-  const line = node("p", t("sample.chat_line", { model: info.chat_model }));
-  line.className = "sample-model";
-  d.body.append(row, input, line);
+  function field(name, label, input) {
+    const title = node("label", t(label));
+    title.className = "sample-label";
+    title.htmlFor = "sample-" + name;
+    return [title, dress(name, input)];
+  }
+  function dress(name, input) {
+    input.className = "input sample-" + name;
+    input.id = "sample-" + name;
+    input.autocomplete = "off";
+    input.spellcheck = false;
+    return input;
+  }
+  const address = node("input"), key = node("input"), slot = node("div"), list = node("datalist");
+  let model = node("select"), checked = "", failed = false, turn = 0;
+  address.value = info.chat_base_url || "";
+  address.placeholder = "https://…/v1";
+  address.inputMode = "url";
+  list.id = "sample-services";
+  for (const [label, url] of SERVICES) {
+    const option = node("option");
+    option.value = url;
+    option.label = label;
+    list.append(option);
+  }
+  address.setAttribute("list", list.id);
+  key.type = "password";
+  const line = node("p", t("sample.chat_line"));
+  line.className = "sample-line";
+  const [label] = field("model", "sample.model", model);
+  d.body.append(...field("address", "sample.address", address), list,
+    ...field("key", "sample.key", key), label, slot, line);
   if (info.can_share) {
     const share = button(t("sample.share"), () => connect("share"));
     share.className = "link-btn sample-share";
@@ -200,23 +231,95 @@ function chatForm(d, resume) {
     skip.className = "link-btn sample-skip";
     d.actions.append(skip);
   } else {
-    d.panel.addEventListener("close", () => { input.value = ""; });
+    d.panel.addEventListener("close", () => { key.value = ""; turn++; });
+  }
+
+  function ready() { start.disabled = !model.value.trim(); }
+  /* names: null keeps the field grey, and an empty list lets the visitor type a name. */
+  function offer(names, hint, chosen = "") {
+    model = dress("model", node(names && !names.length ? "input" : "select"));
+    model.disabled = !names;
+    if (names && !names.length) {
+      model.placeholder = t(hint);
+      model.addEventListener("input", ready);
+    } else {
+      const first = node("option", t(hint));
+      first.value = "";
+      first.disabled = true;
+      model.append(first);
+      for (const name of names || []) {
+        const option = node("option", name);
+        option.value = name;
+        model.append(option);
+      }
+      model.addEventListener("change", ready);
+    }
+    model.value = chosen;
+    model.addEventListener("keydown", event => {
+      if (event.key === "Enter" && !event.isComposing && model.value.trim()) {
+        event.preventDefault();
+        connect("chat");
+      }
+    });
+    slot.textContent = "";
+    slot.append(model);
+    ready();
+  }
+  const typed = () => JSON.stringify([address.value.trim(), key.value.trim()]);
+  function changed() {
+    if (typed() === checked) { return; }
+    checked = "";
+    failed = false;
+    turn++;
+    offer(null, "sample.model_waits");
+  }
+  async function check(again = false) {
+    if (key.disabled || (typed() === checked && !(again && failed))) { return; }
+    checked = "";
+    changed();
+    const chat_base_url = address.value.trim(), chat_api_key = key.value.trim();
+    // A model on this computer may ask for no key.
+    if (!chat_base_url || !(chat_api_key || HERE.test(chat_base_url))) { return; }
+    checked = typed();
+    const mine = ++turn;
+    d.error.hidden = true;
+    offer(null, "sample.model_checking");
+    try {
+      const found = await request({ action: "models", chat_base_url, chat_api_key });
+      if (ended || mine !== turn) { return; }
+      address.value = found.chat_base_url;
+      checked = typed();
+      const last = info.chat_model;
+      offer(found.models, found.models.length ? "sample.model_choose" : "sample.model_type",
+        !found.models.length || found.models.includes(last) ? last : found.chat_model);
+    } catch (error) {
+      if (ended || mine !== turn) { return; }
+      failed = true;
+      offer(null, "sample.model_waits");
+      fail(error);
+    }
+  }
+  function fail(error) {
+    const { reason } = error.body || error;
+    d.fail(error.code === "chat_check_failed" ? refusal(t, reason) : t("sample.offline"));
+    ready();
+    return reason;
   }
   async function connect(action) {
-    if (input.disabled) { return; }
-    if (action === "chat" && !input.value.trim()) {
-      d.fail(t("sample.required"));
-      input.focus();
-      return;
-    }
-    input.disabled = true;
+    if (key.disabled) { return; }
+    const [chat_base_url, chat_model, chat_api_key] =
+      [address, model, key].map(input => input.value.trim());
+    if (action === "chat" && !chat_model) { return; }
+    const inputs = [address, key, model].filter(input => !input.disabled);
+    for (const input of inputs) { input.disabled = true; }
+    turn++;
     d.working(true);
-    const job = request(action === "chat" ? { action, key: input.value.trim() } : { action });
-    input.value = "";
     try {
-      const result = await job;
+      const result = await request(action === "chat"
+        ? { action, chat_base_url, chat_model, chat_api_key } : { action });
       if (ended) { return; }
       if (action !== "download" && !result.chat) { throw new Error(); }
+      key.value = "";
       if (!welcome) {
         info = result;
         render();
@@ -224,16 +327,33 @@ function chatForm(d, resume) {
         refresh();
       }
     } catch (error) {
-      input.disabled = false;
-      d.fail(t(error.code === "chat_check_failed" ? "sample.chat_error" : "sample.offline"));
-      input.focus();
+      for (const input of inputs) { input.disabled = false; }
+      if (model.disabled) { checked = ""; offer(null, "sample.model_waits"); }
+      const reason = fail(error);
+      if (action !== "chat") { return; }
+      if (reason === "http_401") { key.value = ""; changed(); }
+      ({ http_401: key, address, unreached: address }[reason] || model).focus();
       return;
     }
     resume();
   }
-  input.addEventListener("keydown", event => {
-    if (event.key === "Enter" && !event.isComposing) { event.preventDefault(); connect("chat"); }
-  });
+  for (const input of [address, key]) {
+    input.addEventListener("input", event => {
+      changed();
+      // Half a typed key goes nowhere: only a pasted one is tried before the field is left.
+      if (event.inputType === "insertFromPaste") { check(); }
+    });
+    input.addEventListener("change", () => check());
+    input.addEventListener("keydown", async event => {
+      if (event.key !== "Enter" || event.isComposing) { return; }
+      event.preventDefault();
+      await check(true);
+      (address.value.trim() ? model.disabled ? key : model : address).focus();
+    });
+  }
+  offer(null, "sample.model_waits");
+  check();
+  return ready;
 }
 
 export function welcome(card, enter) {
@@ -276,11 +396,9 @@ export function needsChat(resume) {
     return true;
   }
   const d = dialog(words, words("sample.chat"));
-  chatForm(d, resume);
-  if (info.chat_error) {
-    d.fail(words(info.chat_error === "arrears" ? "fault.why.arrears"
-      : "settings.test." + info.chat_error));
-  }
+  const ready = chatForm(d, resume);
+  if (info.chat_error) { d.fail(refusal(words, info.chat_error)); }
+  ready();
   d.panel.showModal();
   return true;
 }
@@ -365,7 +483,8 @@ function finish(counts, lost = false) {
   row.append(cell);
   table.append(row);
   body.append(table);
-  const page = new Blob([html.outerHTML], {type: "text/html;charset=utf-8"});
+  const page = new Blob([new XMLSerializer().serializeToString(html)],
+    {type: "text/html;charset=utf-8"});
   window.location.replace(URL.createObjectURL(page));
 }
 

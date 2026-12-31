@@ -60,17 +60,12 @@ body.has-sample, body.has-sample:has(.is-roaming > .is-touch) {
 }
 .sample-help button.sample-remove { background: #ffcbc4; color: #682e2a; }
 .sample-help button { min-height: 38px; height: auto; padding-block: 6px; }
-.sample-help .sample-label { margin-top: 16px; }
-.sample-help a { color: #ffdc9b; }
 .sample-help .sample-share { margin-bottom: 20px; }
-.sample-label, .sample-actions {
-  display: flex; align-items: center; justify-content: space-between;
-  gap: 6px 12px; flex-wrap: wrap;
-}
-.sample-label { font-size: 14px; font-weight: 600; }
-.sample-label a { text-decoration: underline; text-underline-offset: 3px; }
-.sample-label a, .sample-actions button { min-height: 40px; display: flex; align-items: center; }
-.sample-actions { gap: 6px 18px; justify-content: center; }
+.sample-label { display: block; margin-top: 12px; font-size: 14px; font-weight: 600; }
+.sample-welcome .sample-label { margin-bottom: 4px; }
+.sample-welcome .sample-label:first-child { margin-top: 0; }
+.sample-actions { display: flex; flex-wrap: wrap; gap: 6px 18px; justify-content: center; }
+.sample-actions button { min-height: 40px; display: flex; align-items: center; }
 .has-sample .screen { min-height: calc(100dvh - var(--sample-height)); }
 .sample-welcome {
   width: 100%; padding: 14px 20px 20px; background: var(--qm-card); text-align: start;
@@ -78,12 +73,14 @@ body.has-sample, body.has-sample:has(.is-roaming > .is-touch) {
 }
 .sample-welcome .sample-share { margin-top: 10px; min-height: 36px; }
 .sample-welcome .input { font-size: 16px; min-height: 44px; }
-.sample-welcome .sample-model { margin-top: 10px; color: var(--qm-muted); font-size: 14px; }
+.sample-welcome .sample-line { margin-top: 10px; color: var(--qm-muted); font-size: 14px; }
 .sample-welcome ~ p[role="alert"] { color: var(--qm-danger); }
-.sample-help input {
+.sample-help input, .sample-help select {
   display: block; margin-top: 6px; width: 100%; border-radius: 8px; font: inherit;
   background: #0c2832; color: #fff; padding: 8px 10px; border: 1px solid #a7cbd3;
 }
+.sample-model:disabled { opacity: .6; cursor: not-allowed; }
+.sample-model { text-overflow: ellipsis; }
 .sample-help :focus-visible { outline: 2px solid #ffcc70; outline-offset: 2px; }
 .sample-help p[role="alert"] { color: #ffcec7; }
 .sample-help p:empty { display: none; }

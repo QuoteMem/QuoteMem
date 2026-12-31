@@ -1474,14 +1474,14 @@ async def replay(
     return state
 
 
-def _demo_chat_key(entries: tuple[ReplayEntry, ...]) -> str | None:
+def _demo_chat(entries: tuple[ReplayEntry, ...]) -> dict[str, str] | None:
     """Only messages added by the visitor need a chat model."""
-    from quotemem.core.model_identity import DEFAULT_CHAT_MODEL
+    from quotemem.agent.demo_control import typed_chat
 
     count = sum(len(e.messages) for e in entries if isinstance(e, JournalAddV1) and not e.finished)
     if not count:
         return None
-    required = "Rebuilding added demo messages needs an interactive terminal and a chat key."
+    required = "Rebuilding added demo messages needs an interactive terminal and a chat model."
     terminal = stream(error=True)
     if not sys.stdin or not sys.stdin.isatty() or not terminal or not terminal.isatty():
         raise QuoteMemError("input_required", required)
@@ -1489,21 +1489,27 @@ def _demo_chat_key(entries: tuple[ReplayEntry, ...]) -> str | None:
     try:
         if not say(
             f"Rebuilding sends {count} extra chat {messages} to "
-            f"{DEFAULT_CHAT_MODEL} on Alibaba Cloud Model Studio and may incur charges. "
+            "the chat service you name next and may incur charges. "
             "It also downloads about 665 MB for local search if needed. Continue? [y/N]",
             error=True):
             raise QuoteMemError("input_required", required)
         if sys.stdin.readline().strip().lower() not in {"y", "yes"}:
             raise QuoteMemError("input_required", "Rebuild cancelled. No messages were sent.")
+        given: dict[str, str] = {}
+        for part, question in (
+            ("chat_base_url", "Address of any service that speaks the OpenAI API, up to /v1:"),
+            ("chat_model", "Model name:"),
+        ):
+            if not say(question, error=True):
+                raise QuoteMemError("input_required", required)
+            given[part] = sys.stdin.readline()
         with warnings.catch_warnings():
             warnings.simplefilter("error", getpass.GetPassWarning)
-            key = getpass.getpass("Model Studio key for this rebuild only: ",
-                                  stream=terminal).strip()
+            given["chat_api_key"] = getpass.getpass("API key for this rebuild only: ",
+                                                    stream=terminal)
     except (EOFError, OSError, getpass.GetPassWarning):
         raise QuoteMemError("input_required", required) from None
-    if not key:
-        raise QuoteMemError("input_required", required)
-    return key
+    return typed_chat(given)
 
 
 def run_rebuild(
@@ -1560,7 +1566,7 @@ def _run_rebuild(
         notice({"status": "dry_run", "resume_with": "the same command without --dry-run"})
         return 0
     demo = state.made.demo
-    chat_key = _demo_chat_key(entries) if demo else None
+    chat = _demo_chat(entries) if demo else None
     opening = AgentServeOptions(
         data_dir=target, port=0, dimensions=state.made.dimensions,
         add_mode=state.made.add_mode, review=state.made.review,
@@ -1587,9 +1593,11 @@ def _run_rebuild(
             control = gateway.console.demo
             cleanup.callback(control.close)
             cleanup.callback(service.close_files)
-            if chat_key is not None:
-                if not control.connect(chat_key):
-                    raise QuoteMemError("provider_unavailable", "Check the Model Studio key")
+            if chat is not None:
+                if why := control.connect(chat):
+                    raise QuoteMemError(
+                        "provider_unavailable",
+                        f"The chat service refused ({why}). Check the address, model and key")
                 assert control.local is not None
                 control.local.prepare()
             if gateway.sources is not None:

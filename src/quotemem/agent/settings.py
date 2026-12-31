@@ -329,7 +329,7 @@ def resolve_endpoints(
         QuoteMemError: ``provider_unavailable`` naming a missing key, or ``schema_invalid``
             naming a malformed variable. Values are never named.
     """
-    chat = _chat_endpoint(environment, _role(environment, "chat"), optional=optional_chat)
+    chat = resolve_chat(environment, optional=optional_chat)
     embed = _role(environment, EMBED_ROLE_NAME)
     options = read_start({}, environment, only=_EMBED_OPTIONS)
     timeout = options.amount("embed_timeout_seconds")
@@ -351,6 +351,11 @@ def resolve_endpoints(
         shorten=options.on("embed_shorten"),
     )
     return chat, embedding
+
+
+def resolve_chat(environment: Mapping[str, str], *, optional: bool = False) -> ChatEndpoint:
+    """The chat endpoint alone. With ``optional``, one that lacks its key is returned too."""
+    return _chat_endpoint(environment, _role(environment, "chat"), optional=optional)
 
 
 def resolve_judge(environment: Mapping[str, str]) -> ChatEndpoint | None:

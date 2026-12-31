@@ -4,6 +4,24 @@ All notable changes to QuoteMem are listed here. Dates are UTC.
 
 ## Unreleased
 
+## 0.8.1 - 2026-12-31
+
+**Clear the sample memories on Windows, and use any chat service in the demo.**
+
+- The demo takes the chat service you name. Paste its address and key. Once
+  the key is accepted, choose from the models the service offers. A DeepSeek
+  model is selected if there is one.
+- Any service that speaks the OpenAI API works, including a model on your
+  computer, which may need no key. No address is filled in for you.
+- **Use the chat model I have already set** now works with every service.
+  The demo keeps its own copy of the address, key and model name.
+- On most Windows computers, **Clear sample data** in 0.8.0 reported an
+  error and kept the demo's files, and the demo no longer opened. The
+  files lay deeper than the 260 characters Windows allows. Clearing now
+  works at any depth. Your own memories were never touched.
+- If this happened to you, open the demo once in 0.8.1. It removes what
+  0.8.0 left behind and starts fresh.
+
 ## 0.8.0 - 2026-12-31
 
 **Try QuoteMem with sample memories, then walk through Lyon in the snow.**

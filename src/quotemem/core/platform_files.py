@@ -61,6 +61,22 @@ def storage_path(path: Path) -> Path:
     return Path(_EXTENDED + str(absolute))
 
 
+def tree_path(path: Path) -> Path:
+    """Name a folder so that everything below it stays in reach.
+
+    Windows limits ordinary paths to 260 characters. A walk or a removal meets files
+    far below a folder whose own name is short.
+    """
+    if not isinstance(path, WindowsPath):
+        return path
+    text = os.path.abspath(path)
+    if text.startswith((_EXTENDED, "\\\\.\\")):
+        return path
+    if text.startswith("\\\\"):
+        return Path(_EXTENDED + "UNC\\" + text[2:])
+    return Path(_EXTENDED + text)
+
+
 def local_path(path: Path) -> Path:
     """Keep the public path and stored identity independent of the Win32 I/O prefix."""
     if len(path.drive) == 6 and path.drive.startswith(_EXTENDED):

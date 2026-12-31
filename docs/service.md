@@ -1211,13 +1211,24 @@ withheld detail. A selected memory can be forgotten locally. Checking
 other mentions, forgetting by description, adding chats and using the
 assistant need a chat model.
 
-For chat, enter an Alibaba Cloud Model Studio key at the welcome screen
-or when prompted later. You can also choose to use an existing Model
-Studio key. QuoteMem checks it with a short request. The demo uses
-DeepSeek V4.1 Flash with thinking off. Chat requests go to the provider
-and may cost money. The demo keeps the checked key in its own settings,
-including a copy if you chose your existing key. Next time it opens
-directly in Parallel City without another check. If the provider refuses
+For chat, paste the address and API key of your service at the welcome
+screen or when prompted later. Any service that speaks the OpenAI API
+works, and no address is filled in for you. The address field suggests a
+few common services. Use an `https` address that ends before
+`/chat/completions`. A model on this computer, such as one in Ollama, may
+use `http://127.0.0.1:11434/v1` and needs no key.
+
+Once the service accepts the key, **Model** opens with the models it
+offers. A DeepSeek model is selected if there is one. If the service keeps
+no list, type the model name instead.
+
+You can also choose the chat model you have already set up for your own
+memories. QuoteMem checks the model with one or two short requests and asks
+for no thinking. If the service has no strict JSON schemas, the demo uses
+JSON mode. Chat requests go to the service you named and may cost money.
+The demo keeps the checked address, model and key in its own settings,
+including a copy if you chose your existing model. Next time it opens
+directly in Parallel City without another check. If the service refuses
 the key or the balance runs out, you can enter a key again or keep
 exploring without chat.
 

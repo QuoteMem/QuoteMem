@@ -17,6 +17,7 @@ import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, cast
 
@@ -24,11 +25,13 @@ import httpx
 
 from quotemem.agent.model_cache import PROGRESS_FILE, model_download, server_download
 from quotemem.agent.probe import probe_chat, response_code
+from quotemem.agent.provider_settings import ModelsRefused
+from quotemem.agent.proxy import provider_options
 from quotemem.agent.routing import ProviderRoutes, RoutedClient
-from quotemem.agent.settings import ChatEndpoint, resolve_endpoints
+from quotemem.agent.settings import ChatEndpoint, resolve_chat
 from quotemem.api.memory_list import MemoryListRequestV1
 from quotemem.core.errors import QuoteMemError
-from quotemem.core.model_identity import DEFAULT_PROVIDER_BASE_URL, resolve_role
+from quotemem.core.model_identity import DEFAULT_CHAT_PATTERN, endpoint_url, on_this_computer
 from quotemem.core.platform_files import (
     OF_THE_SYSTEM,
     ensure_private_directory,
@@ -38,9 +41,11 @@ from quotemem.core.platform_files import (
     read_private,
     rebuild_file_name,
     replace_private,
+    retry_sharing,
+    tree_path,
     validate_private_path,
 )
-from quotemem.core.settings_table import FILE_VARIABLE
+from quotemem.core.settings_table import FILE_VARIABLE, TABLE
 from quotemem.core.terminal import say
 
 if TYPE_CHECKING:
@@ -140,6 +145,7 @@ _FILES = {_MARK, "agent.json", "token", "main-user", "settings.json", "spend.jso
 
 def inspect_demo(folder: Path, expected: str | None = None) -> str:
     """Refuse the whole operation before removing the first item."""
+    folder = tree_path(folder)
     marker = installation(folder)
     if expected is not None and marker != expected:
         raise QuoteMemError("operation_conflict", "This demo has changed")
@@ -206,11 +212,11 @@ def lifecycle(folder: Path, environment: Mapping[str, str] | None = None,
                     continue
             except FileNotFoundError:
                 continue
-            for retired in folder.parent.glob(prefix + ".clearing-*"):
+            for retired in tree_path(folder.parent).glob(prefix + ".clearing-*"):
                 marker = installation(retired)
                 if marker and retired.name == prefix + ".clearing-" + marker:
                     inspect_demo(retired, marker)
-                    _finish(retired)
+                    retry_sharing(partial(_finish, retired))
             yield
             if not os.path.lexists(folder):
                 # Windows denies deletion while any opener holds a non-delete-sharing handle.
@@ -285,13 +291,14 @@ def erase_owned(folder: Path, expected: str | None) -> None:
     marker = inspect_demo(folder, expected)
     stop_installs(folder)
     inspect_demo(folder, marker)
-    retired = folder.with_name(_prefix(folder) + ".clearing-" + marker)
+    # The longer name can push the deepest files past the limit of ordinary Windows paths.
+    retired = tree_path(folder.with_name(_prefix(folder) + ".clearing-" + marker))
     if os.path.lexists(retired):
         raise QuoteMemError("workspace_unsafe", _BAD)
-    folder.rename(retired)
+    retry_sharing(lambda: tree_path(folder).rename(retired))
     if installation(retired) != marker:
         raise QuoteMemError("operation_conflict", "This demo has changed")
-    _finish(retired)
+    retry_sharing(lambda: _finish(retired))
 
 
 def _finish(folder: Path) -> None:
@@ -299,8 +306,121 @@ def _finish(folder: Path) -> None:
     for path in folder.iterdir():
         if path.name != _MARK:
             _remove(root, path)
-    (folder / _MARK).unlink()
+    (folder / _MARK).unlink(missing_ok=True)
     folder.rmdir()
+
+
+_ASKED: Final = ("chat_base_url", "chat_model", "chat_api_key")
+_NO_KEY: Final = "no-key-for-this-computer"
+"""Sent to a model server on this computer that asks for none, so that chat counts as set up."""
+
+
+_WORDLESS: Final = re.compile(
+    r"embed|rerank|moderation|whisper|transcri|speech|dall-e|\b(?:tts|asr|ocr|image|video)\b", re.I)
+"""Marks the models of a service's list that hold no conversation. A hidden one can still be set
+in the settings, and one shown in error fails its check."""
+
+
+def typed_service(given: Mapping[str, object]) -> tuple[str, str]:
+    """The address and key of the service a visitor names.
+
+    Raises:
+        QuoteMemError: ``schema_invalid`` for an address the service would refuse, else
+            ``input_required`` for a missing part.
+    """
+    address, key = (str(given.get(name) or "").strip() for name in (_ASKED[0], _ASKED[2]))
+    if address:
+        address = endpoint_url(re.sub(r"/(chat/completions|models)/*$", "", address),
+                               "The address")
+        if on_this_computer(address):
+            key = key or _NO_KEY
+    if not (address and key) or len(key) > 4096:
+        raise QuoteMemError("input_required", "Name the address and its key")
+    return address, key
+
+
+def typed_chat(given: Mapping[str, object]) -> dict[str, str]:
+    """The chat model a visitor chose or named, with its service.
+
+    Any name in the replies counts: gateways report names of their own, and here nobody could
+    say which are right.
+
+    Raises:
+        QuoteMemError: As `typed_service`; ``input_required`` also for a missing model.
+    """
+    address, key = typed_service(given)
+    model = str(given.get("chat_model") or "").strip()
+    if not model:
+        raise QuoteMemError("input_required", "Name the model")
+    return dict(zip(_ASKED, (address, model, key), strict=True)) | {"chat_model_pattern": ".+"}
+
+
+def _names(reply: httpx.Response) -> list[str]:
+    try:
+        rows = cast(list[dict[str, object]], reply.json()["data"]) if reply.is_success else []
+        names = {row["id"] for row in rows}
+    except (ValueError, KeyError, TypeError, RecursionError):
+        return []
+    return sorted((name for name in names if isinstance(name, str) and 0 < len(name) <= 200
+                   and not _WORDLESS.search(name)), key=str.casefold)
+
+
+def _preferred(names: list[str]) -> str:
+    """The DeepSeek model to begin with, the one QuoteMem is tuned for first; none elsewhere."""
+    theirs = [name for name in names if "deepseek" in name.casefold()]
+    return min(theirs, default="", key=lambda name: (
+        not DEFAULT_CHAT_PATTERN.fullmatch(name.rpartition("/")[2].casefold()),
+        "flash" not in name.casefold()))
+
+
+def list_models(given: Mapping[str, object],
+                transport: httpx.BaseTransport | None = None) -> dict[str, object]:
+    """Try an address and key by asking the service for its models.
+
+    Many people copy an address without its version, so one is tried with ``/v1`` too.
+
+    Returns:
+        The address that answered, its chat models and the one to begin with. No models means
+        that the service keeps no list, and the visitor types a name.
+
+    Raises:
+        QuoteMemError: As `typed_service`; ``provider_unavailable`` where nothing answers or
+            the service refuses the key.
+    """
+    address, key = typed_service(given)
+    roots = [address] if re.search(r"/v\d\w*$", address) else [address, address + "/v1"]
+    with httpx.Client(**provider_options({"transport": transport, "timeout": 20.0})) as client:
+        for root in roots:
+            try:
+                reply = client.get(root + "/models", headers={"Authorization": f"Bearer {key}"})
+            except (httpx.HTTPError, httpx.InvalidURL, ValueError):
+                raise ModelsRefused("provider_unavailable", "The address did not answer",
+                                    why="unreached") from None
+            if reply.status_code == 401:
+                raise ModelsRefused("provider_unavailable", "The service refused the key",
+                                    why="http_401")
+            if names := _names(reply):
+                return {"chat_base_url": root, "models": names, "chat_model": _preferred(names)}
+    return {"chat_base_url": address, "models": [], "chat_model": ""}
+
+
+def _unchecked(error: QuoteMemError) -> dict[str, object]:
+    reason = (error.about["why"] if isinstance(error, ModelsRefused)
+              else "address" if error.code == "schema_invalid" else "missing")
+    return {"code": "chat_check_failed", "reason": reason}
+
+
+def chat_parts(chat: ChatEndpoint) -> dict[str, str]:
+    """A configured chat model as the parts a demo takes; none for one that lacks its key or
+    that the program around QuoteMem started for this service only."""
+    here = on_this_computer(chat.base_url)
+    if chat.managed or not (chat.api_key or here):
+        return {}
+    parts: dict[str, str] = dict(
+        zip(_ASKED, (chat.base_url, chat.model, chat.api_key or _NO_KEY), strict=True))
+    if chat.model_pattern is not None:
+        parts["chat_model_pattern"] = chat.model_pattern.pattern
+    return parts | {"chat_structured_output": chat.structured_output}
 
 
 class DemoControl:
@@ -326,8 +446,10 @@ class DemoControl:
         self._stop = threading.Event()
         self._touched = time.monotonic()
         self._share = False
-        self._offered = ""
-        self._answer: queue.Queue[str] = queue.Queue()
+        self._offered: dict[str, str] = {}
+        self._answer: queue.Queue[dict[str, str]] = queue.Queue()
+        self._named = ("", "")
+        """The address and model named last, to try again with another key."""
         self._counts: queue.Queue[int | None] = queue.Queue()
         self._connected = False
         self.finished = threading.Event()
@@ -356,6 +478,7 @@ class DemoControl:
             return
         with suppress(QuoteMemError):
             gateway.models.change(None, revision)
+            self._named = chat.base_url, chat.model
             self.chat_error = reason
 
     def _personal_count(self) -> int | None:
@@ -408,7 +531,7 @@ class DemoControl:
                 "state": self.state, "progress": 100 if self.state == "ready" else progress,
                 "chat": bool(self.local and self.routes.chat.api_key),
                 "chat_error": self.chat_error,
-                "provider": "Alibaba Cloud Model Studio", "chat_model": self.routes.chat.model}
+                "chat_base_url": self._named[0], "chat_model": self._named[1]}
 
     def needs_chat(self, route: str, body: dict[str, object]) -> bool:
         return not self.routes.chat.api_key and (
@@ -424,32 +547,54 @@ class DemoControl:
         else:
             self.state = "ready"
 
-    def connect(self, key: object) -> bool:
-        """Keep a checked key in the demo. A rebuild borrows one for replay only."""
+    def connect(self, parts: Mapping[str, str]) -> str | None:
+        """Keep a checked chat model in the demo; a rebuild borrows one for replay only.
+
+        Returns:
+            None, or why the model was not taken: the code of the check, else ``other``.
+        """
         gateway = self.console.gateway
         assert self.local and gateway.models and gateway.settings
-        if not isinstance(key, str) or not key.strip() or len(key) > 4096:
-            return False
-        try:
-            if not gateway.settings.stopped:
-                gateway.models.change({"chat_api_key": key.strip()},
-                                      gateway.settings.now().revision)
-                self.chat_error = None
-                return True
-            chat, _ = resolve_endpoints({"QUOTEMEM_CHAT_API_KEY": key.strip(),
-                                         "QUOTEMEM_EMBED_PROVIDER": "local",
-                                         "QUOTEMEM_CHAT_REASONING": "off"})
-            check = ProviderRoutes(chat, self.routes.embedding, self.routes.dimensions)
-            with RoutedClient(check) as client:
-                if not probe_chat(client, check).ok:
-                    return False
+        self._named = parts["chat_base_url"], parts["chat_model"]
+        # Many services know JSON replies but no strict schemas. A person who chose one has said.
+        said = parts.get("chat_structured_output")
+        why = None
+        for form in (said,) if said else ("json_schema", "json_object"):
+            asked = {"chat_provider": "custom", "chat_model_pattern": None, **parts,
+                     "chat_structured_output": form}
+            try:
+                if not gateway.settings.stopped:
+                    gateway.models.change(asked, gateway.settings.now().revision)
+                    self.chat_error = None
+                    return None
+                why = self._borrow(asked)
+            except ModelsRefused as error:
+                why = error.about.get("why", "other")
+            except (QuoteMemError, httpx.HTTPError, httpx.InvalidURL, ValueError):
+                why = "other"
+            if why not in ("http_400", "http_422", "reply_shape"):
+                break
+        return why
+
+    def _borrow(self, asked: Mapping[str, str | None]) -> str | None:
+        chat = resolve_chat({TABLE[part].variables[0]: value for part, value in asked.items()
+                             if value} | {"QUOTEMEM_CHAT_REASONING": "off"})
+        check = ProviderRoutes(chat, self.routes.embedding, self.routes.dimensions)
+        with RoutedClient(check) as client:
+            result = probe_chat(client, check)
+        if result.ok:
             self.routes.use(replace(self.routes.models, chat=chat), share=check)
-        except (QuoteMemError, httpx.HTTPError, ValueError):
-            return False
-        return True
+            return None
+        return result.code or "other"
 
     def act(self, request: dict[str, object]) -> tuple[int, dict[str, object]]:
         action = request.get("action")
+        if action == "models" and self.local:
+            assert self.console.gateway.models
+            try:
+                return 200, list_models(request, self.console.gateway.models.transport)
+            except QuoteMemError as error:
+                return 422, _unchecked(error)
         with self._lock:
             try:
                 if action == "confirm":
@@ -487,9 +632,13 @@ class DemoControl:
                     return 200, {"before": before, "after": self._personal_count()}
                 elif action in ("download", "chat", "share"):
                     if action != "download":
-                        key = request.get("key") if action == "chat" else self._shared_key()
-                        if not self.connect(key):
-                            return 422, {"code": "chat_check_failed"}
+                        try:
+                            parts = (typed_chat(request) if action == "chat"
+                                     else self._shared_chat())
+                        except QuoteMemError as error:
+                            return 422, _unchecked(error)
+                        if why := self.connect(parts) if parts else "missing":
+                            return 422, {"code": "chat_check_failed", "reason": why}
                     if self.state in ("waiting", "failed"):
                         self.state = "loading"
                         self._worker = threading.Thread(target=self._download, daemon=True)
@@ -504,10 +653,6 @@ class DemoControl:
             except (OSError, subprocess.TimeoutExpired, queue.Empty):
                 return 503, {"code": "demo_unavailable"}
         return 400, {"code": "invalid_request"}
-
-    def _key(self) -> str:
-        chat = self.routes.chat
-        return chat.api_key if chat.base_url == DEFAULT_PROVIDER_BASE_URL else ""
 
     def _open(self) -> str:
         if self.child and self.child.poll() is None:
@@ -544,11 +689,11 @@ class DemoControl:
                 for line in child.stdout:
                     answer: dict[str, object]
                     if line.strip() == b"share":
-                        answer = {"key": self._key()}
+                        answer = {"chat": chat_parts(self.routes.chat)}
                     elif line.strip() == b"count":
                         answer = {"count": self._personal_count()}
                     elif line.startswith(b"http://127.0.0.1:"):
-                        answer = {"can_share": bool(self._key())}
+                        answer = {"can_share": bool(chat_parts(self.routes.chat))}
                         links.put(line.decode("ascii").strip())
                     else:
                         continue
@@ -559,20 +704,18 @@ class DemoControl:
         finally:
             links.put("")
 
-    def _shared_key(self) -> str:
+    def _shared_chat(self) -> dict[str, str]:
         if self._offered:
             return self._offered
         if not self._share or not say("share"):
-            return ""
+            return {}
         return self._answer.get(timeout=10)
 
     def offer(self, environment: Mapping[str, str]) -> None:
-        """The stand-alone command can offer a configured key without opening a store."""
+        """The stand-alone command can offer a configured model without opening a store."""
         with suppress(QuoteMemError):
-            chat = resolve_role(environment, "chat")
-            if chat.base_url == DEFAULT_PROVIDER_BASE_URL and chat.api_key:
-                self._offered = chat.api_key
-                self._share = True
+            self._offered = chat_parts(resolve_chat(environment, optional=True))
+            self._share = bool(self._offered)
 
     def serve(self, port: int, setup: bool, show: Callable[[str], None]) -> None:
         def invite() -> None:
@@ -595,8 +738,8 @@ class DemoControl:
                             invite()
                     else:
                         data = json.loads(line)
-                        if "key" in data:
-                            self._answer.put(data["key"])
+                        if "chat" in data:
+                            self._answer.put(data["chat"])
                         elif "can_share" in data:
                             self._share = data["can_share"]
                             self._connected = True

@@ -131,10 +131,10 @@ Setup stays open while you use its demo. Its 15-minute idle timer starts
 again when the demo stops.
 
 Choose **Look around without a key** to walk in Parallel City, read the
-128 memories and open their quotes. For the assistant, use an Alibaba
-Cloud Model Studio key for DeepSeek V4.1 Flash with thinking off. The demo
-keeps the checked key in its own folder and opens directly next time
-without another check. Starting the demo downloads about 667 MB once for
+128 memories and open their quotes. For the assistant, paste the address and
+key of any service that speaks the OpenAI API and choose one of its models.
+A model on this computer works too. The demo keeps the checked settings in its own folder and
+opens directly next time without another check. Starting the demo downloads about 667 MB once for
 local search. You can explore while it downloads.
 
 The command picks a free loopback port. Use `--port PORT` to choose one.
@@ -753,9 +753,9 @@ quotemem sample --data-dir ./second-demo
 
 The finished sample memories need no model key to rebuild. If you added
 chats, run the rebuild in an interactive terminal. After the estimate,
-confirm sending those extra messages to the demo's Alibaba Cloud chat model
-and enter a key at the hidden prompt. Your provider may charge for this.
-The key lasts only for this rebuild.
+confirm sending those extra messages to a chat service. Then enter its
+address and model name, and its key at the hidden prompt. Your provider may
+charge for this. The settings last only for this rebuild.
 The demo downloads local search files to the new folder if needed. It never
 uses your normal provider settings. Use `--dry-run` to stop before the prompt
 or any download.

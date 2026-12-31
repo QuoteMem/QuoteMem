@@ -48,7 +48,7 @@ The Windows app is unsigned. The Mac apps have ad hoc signatures and lack
 Apple notarization. See the first-opening instructions below.
 
 <details>
-<summary>中文</summary>
+<summary>中</summary>
 
 ## 中文说明
 

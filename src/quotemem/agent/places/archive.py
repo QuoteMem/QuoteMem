@@ -106,7 +106,6 @@ import os
 import stat
 import string
 import struct
-import sys
 import zipfile
 import zlib
 from collections.abc import Callable, Iterator
@@ -130,15 +129,7 @@ TYPES: dict[str, str | tuple[str, ...]] = {
 
 def places_directory(root: Path) -> Path:
     """Keep deep generations usable even when Windows limits ordinary paths to 260 chars."""
-    folder = root / "places"
-    if sys.platform != "win32":
-        return folder
-    path = os.path.abspath(folder)
-    if path.startswith(("\\\\?\\", "\\\\.\\")):
-        return folder
-    if path.startswith("\\\\"):
-        return Path("\\\\?\\UNC\\" + path[2:])
-    return Path("\\\\?\\" + path)
+    return fs.tree_path(root / "places")
 
 
 @dataclass(frozen=True)

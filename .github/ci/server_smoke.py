@@ -9,6 +9,8 @@ that the startup probe makes, so the test needs no network and no API key. It ch
   body) answer;
 - a request without the token is refused;
 - an asynchronous `/memory/add` is accepted with 202;
+- `quotemem sample` opens its memories without a key, and "Clear sample data" removes the
+  whole folder. Windows refuses to delete what a process still holds or cannot name;
 - the service drains and exits on SIGINT. On Windows, where a console program cannot
   be sent a Ctrl+C on its own, it is stopped with Ctrl+Break in its own process group,
   and the check is that it stops.
@@ -27,6 +29,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -37,6 +40,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from http.cookiejar import CookieJar
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -186,6 +190,65 @@ def quotemem_command(python: str | None) -> list[str]:
     return [found]
 
 
+def _demo(quotemem: list[str], root: Path, encoding: str | None) -> None:
+    """Open the sample memories as a person does, then clear them."""
+    home, folder = root / "home", root / "demo"
+    home.mkdir()
+    environment = {key: value for key, value in os.environ.items()
+                   if not key.startswith(("QUOTEMEM_", "OPENAI_", "DASHSCOPE_"))}
+    environment.update({"HOME": str(home), "USERPROFILE": str(home)})
+    demo = subprocess.Popen(
+        [*quotemem, "sample", "--no-window", "--data-dir", str(folder)], env=environment,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding=encoding,
+        errors="replace",
+    )
+    lines: list[str] = []
+    stdout = demo.stdout
+    assert stdout is not None
+
+    def read_output() -> None:
+        for line in stdout:
+            lines.append(line.rstrip("\n"))
+
+    threading.Thread(target=read_output, daemon=True).start()
+    try:
+        link = None
+        deadline = time.monotonic() + START_TIMEOUT
+        while link is None and time.monotonic() < deadline and demo.poll() is None:
+            link = next((found for line in list(lines) if (found := re.search(
+                r"(http://127\.0\.0\.1:\d+/console/)\S*code=([0-9a-f]+)", line))), None)
+            time.sleep(0.2)
+        if link is None:
+            raise SystemExit("SMOKE FAIL: quotemem sample printed no link\n"
+                             + failure_output(lines))
+        page = urllib.request.build_opener(urllib.request.ProxyHandler({}),
+                                           urllib.request.HTTPCookieProcessor(CookieJar()))
+        key: dict[str, str] = {}
+
+        def ask(path: str, body: dict[str, Any]) -> dict[str, Any]:
+            request = urllib.request.Request(link[1] + "api/" + path, json.dumps(body).encode(),
+                                             {"Content-Type": "application/json", **key})
+            try:
+                with page.open(request, timeout=150) as response:
+                    return json.loads(response.read())
+            except urllib.error.HTTPError as error:
+                raise SystemExit(f"SMOKE FAIL: the demo's {path} answers {error.code} "
+                                 f"{error.read()[:300]!r}\n{failure_output(lines)}") from None
+
+        key["X-QuoteMem-Console"] = ask("session", {"code": link[2]})["key"]
+        rows = ask("memories", {"user_id": "Alex", "limit": 200})["memories"]
+        _check(len(rows) == 128, "quotemem sample shows its memories without a key")
+        installation = ask("demo", {"action": "confirm"})["installation"]
+        ask("demo", {"action": "clear", "installation": installation})
+        _check(demo.wait(timeout=STOP_TIMEOUT) == 0, "the demo ends after its data is cleared")
+        left = sorted(entry.name for entry in root.iterdir() if entry != home)
+        _check(not left, f"clearing leaves nothing of the demo behind {left or ''}".strip())
+    finally:
+        if demo.poll() is None:
+            demo.kill()
+            demo.wait()
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="QuoteMem server smoke test (stub provider)")
     parser.add_argument("--python", help="run `<python> -I -X utf8 -m quotemem` instead of the "
@@ -296,6 +359,9 @@ def main(argv: list[str] | None = None) -> None:
             if code not in stopped:
                 print(failure_output(lines), file=sys.stderr)
             _check(code in stopped, f"the service stops on {stop} (exit {code})")
+        trial = root / "sample"
+        trial.mkdir()
+        _demo(quotemem, trial, encoding)
     finally:
         stub.shutdown()
         shutil.rmtree(root, ignore_errors=True)

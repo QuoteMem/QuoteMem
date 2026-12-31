@@ -2,7 +2,7 @@
   "name": "quotemem",
   "displayName": "QuoteMem",
   "icon": "./assets/icon.png",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "description": "Auditable long-term memory: saves the conversation every few turns, recalls memories with their source quotes when you ask about the past, and forgets on request, all without extra steps.",
   "author": {
     "name": "Quei"
