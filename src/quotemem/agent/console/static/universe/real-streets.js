@@ -1,8 +1,13 @@
 /* Survey in pack metres, then give the district site-local metres. The coarse
-   grid finds candidates. Only the actual walking grid can admit a car. */
+   grid finds candidates. Only the actual walking grid can admit a car.
+   A place whose streets are known gets the network of its roads (real-roads.js),
+   any other one lanes that go round on its longest straight stretches. */
+import { curve, network, roadway } from "./real-roads.js";
+
 const CELL = 2;
 const BEND = 4.6;
 const STEP = 1.5;
+const BESIDE = 8; // m from a way out of the district (real-way.js) nobody else drives
 
 // Leave both ends of every kerb for turning and crossing.
 export function kerbSlots(length, random, park) {
@@ -22,6 +27,8 @@ export function survey(plan, home, clear, lane) {
   const centre = k => [x0 + (k % w + 0.5) * CELL, z0 + (Math.floor(k / w) + 0.5) * CELL];
   const open = new Uint8Array(w * h), road = new Uint8Array(w * h);
   const depth = new Uint8Array(w * h);
+  // The colours of a photograph do not tell a street from a walk under trees.
+  const streets = plan.streets && roadway(plan.streets, x0, z0, CELL, w, h);
   let start = -1, best = Infinity;
   for (let k = w + 1; k < open.length - w; k++) {
     if (k % w === 0 || k % w === w - 1) { continue; }
@@ -34,7 +41,7 @@ export function survey(plan, home, clear, lane) {
     const d = (p.x - home.x) ** 2 + (p.z - home.z) ** 2;
     if (d < best) { best = d; start = k; }
     open[k] = 1;
-    road[k] = kind;
+    road[k] = streets ? streets[k] : kind;
   }
   const queue = [];
   if (start >= 0) { queue.push(start); open[start] = 2; }
@@ -106,6 +113,47 @@ export function survey(plan, home, clear, lane) {
     return u >= x0 && u < x1 && v >= z0 && v < z1 && paving[key(u, v)] === 1;
   };
   const routes = [], kerbs = [], crossings = [], used = new Uint8Array(w * h);
+  let bays = null, mouths = [];
+  const net = streets && network({ box: [x0, z0, x1, z1], streets: plan.streets,
+    clear(x, z, r) { const p = point(x, z); return clear(p.x, p.z, r); },
+    seen: (x, z) => Boolean(plan.ways) && plan.ways.distance(x, z) > -BESIDE });
+  if (net && net.lanes.length) { join(net); }
+  // The lanes of the network, the crossings over all of them, and the places to park beside them.
+  function join(net) {
+    for (const { points, rank, away } of net.lanes) {
+      routes.push(curve({ rank, away, points: points.map(([x, z]) => { const p = point(x, z); return [p.x, p.z]; }) }));
+      for (const [x, z] of points) {
+        for (const [u, v] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) {
+          if (x + u > x0 && x + u < x1 && z + v > z0 && z + v < z1) { paving[key(x + u, z + v)] = 0; }
+        }
+      }
+    }
+    for (const path of routes) {
+      if (path.rank) { continue; }
+      for (let m = 9; m < path.length - 9; m += 6) {
+        const p = path.at(m), rx = Math.sin(p.yaw), rz = Math.cos(p.yaw);
+        if (path.away(m) || Math.cos(path.at(m - 7).yaw - path.at(m + 7).yaw) < 0.96) { continue; }
+        const ends = [[1, 9], [-1, 30]].map(([side, most]) => {
+          for (let v = 1.8; v < most; v += 0.4) {
+            const x = p.x + side * v * rx, z = p.z + side * v * rz;
+            if (!clear(x, z, 0.4)) { return null; }
+            if (pavement(x, z)) { return [x, z]; }
+          }
+          return null;
+        });
+        if (!ends[0] || !ends[1]) { continue; }
+        const middle = ([a, b]) => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2], [mx, mz] = middle(ends);
+        if (crossings.some(c => { const [x, z] = middle(c); return Math.hypot(x - mx, z - mz) < 42; })) { continue; }
+        crossings.push(ends);
+      }
+    }
+    const over = (p, [[ax, az], [bx, bz]]) => {
+      const dx = bx - ax, dz = bz - az, k = Math.max(0, Math.min(1, ((p.x - ax) * dx + (p.z - az) * dz) / (dx * dx + dz * dz)));
+      return Math.hypot(ax + k * dx - p.x, az + k * dz - p.z) < 4;
+    };
+    bays = net.bays.map(({ x, z, yaw }) => ({ ...point(x, z), yaw: yaw + turn })).filter(p => !crossings.some(c => over(p, c)));
+    mouths = net.mouths.map(({ x, z, nx, nz, half }) => ({ x, z, nx, nz, half }));
+  }
   function fit({ x, z, dx, dz, length }) {
     const at = (u, v) => point(x + dx * u - dz * v, z + dz * u + dx * v);
     const index = u => key(x + dx * u, z + dz * u);
@@ -134,19 +182,19 @@ export function survey(plan, home, clear, lane) {
       const p = path.at(m);
       if (!clear(p.x, p.z, 1.3)) { return; }
     }
-    routes.push(path);
+    if (!bays) { routes.push(path); }
     for (let u = from; u <= to; u += STEP) {
       const k = index(u);
       for (let j = -7; j <= 7; j++) {
         for (let i = -7; i <= 7; i++) {
           const d = i * i + j * j, n = k + i + j * w;
           if (d <= 49) { used[n] = 1; }
-          if (d <= 6) { paving[n] = 0; }
+          if (d <= 6 && !bays) { paving[n] = 0; }
         }
       }
     }
     // A crossing must reach a pavement on both sides, past the parked cars.
-    for (const u of [from + 4, to - 4]) {
+    for (const u of bays ? [] : [from + 4, to - 4]) {
       const ends = [];
       for (const side of [-1, 1]) {
         for (let v = BEND + 2.85; v <= 15; v += 0.4) {
@@ -164,5 +212,5 @@ export function survey(plan, home, clear, lane) {
   }
   candidates.sort((a, b) => b.length - a.length).forEach(fit);
   const ground = queue.filter(k => paving[k]).map(k => point(...centre(k)));
-  return { routes, kerbs, crossings, ground, area: CELL ** 2, pavement };
+  return { routes, kerbs, crossings, ground, area: CELL ** 2, pavement, bays, mouths };
 }

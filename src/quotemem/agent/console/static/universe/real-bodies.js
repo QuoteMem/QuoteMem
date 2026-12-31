@@ -18,6 +18,11 @@ export const VEHICLE = Object.freeze({
 export const WALKER = Object.freeze({
   mass: 72, strength: 112, grip: 10, lift: 0.34, threshold: -6, recovery: 2.6,
 });
+// A parked bicycle gives to the gentlest push, falls over and can be pushed on.
+export const CYCLE = Object.freeze({
+  mass: 18, strength: 0, grip: 6, lift: 0.26, threshold: 4, loose: true,
+});
+const FLAT = 1.36; // rad: on its pedal and the end of its bars
 export const WOOD = Object.freeze({ mass: 310, strength: 850, pivot: true }); // a car breaks it from 10 km/h
 
 export function motion(y, vx = 0, vz = 0, vy = 0) {
@@ -28,13 +33,13 @@ export function motion(y, vx = 0, vz = 0, vy = 0) {
 export function contact(a, b, nx, nz, above = false) {
   const m = b.material;
   if (above && m?.carries) { return "carry"; }
-  if (!m || !a || ((!a.driven || b.motion) && !m.carries)) { return "stop"; }
+  if (!m || !a || ((!a.driven || b.motion) && !m.carries && !m.loose)) { return "stop"; }
   const v = a.motion, w = b.motion;
   const speed = m.carries ? b.speed || 0 : 0;
   const vx = w ? w.vx : cos(b.yaw) * speed;
   const vz = w ? w.vz : -sin(b.yaw) * speed;
   const closing = (v.vx - vx) * nx + (v.vz - vz) * nz;
-  if (closing <= 0) { return "stop"; }
+  if (closing <= 0) { return w && m.loose ? "give" : "stop"; }
   const impulse = 1.22 * closing / (1 / a.material.mass + 1 / m.mass);
   if (!w && impulse < m.strength) { return "stop"; }
   const kick = impulse / m.mass;
@@ -106,6 +111,14 @@ export function flight(walk, dt, push, angle, sweep) {
   }
 }
 
+function topple(o, u, h) {
+  const a = min(FLAT, abs(o.lean) + u.tip * h);
+  u.tip += G * 0.9 * sin(a) * h;
+  if (a === FLAT) { u.tip = u.tip > 1 ? -0.22 * u.tip : 0; }
+  o.lean = u.side * a;
+  o.y = u.y;
+}
+
 // A body sleeps only after its last slide, swing or recovery. No scan of sleeping bodies.
 export function createBodies({ move, ground, finish, reset, pose }) {
   const awake = new Set(), changed = new Map();
@@ -124,14 +137,16 @@ export function createBodies({ move, ground, finish, reset, pose }) {
     }
     if (!move(body, h)) { u.vx = u.vz = u.spin = 0; }
     const falling = !u.grounded;
-    if (!gravity(u, h, ground(body.x, body.z))) { return false; }
+    const landed = gravity(u, h, ground(body.x, body.z));
+    if (m.loose) { topple(body, u, h); }
+    if (!landed) { return false; }
     if (falling && m.recovery) { u.vx *= 0.32; u.vz *= 0.32; }
     const speed = hypot(u.vx, u.vz);
     const f = speed > 0 ? max(0, 1 - m.grip * h / speed) : 0;
     u.vx *= f;
     u.vz *= f;
     u.spin *= 1 - 5 * h;
-    if (f || abs(u.spin) > 0.05) { return false; }
+    if (f || abs(u.spin) > 0.05 || u.tip) { return false; }
     u.spin = 0;
     u.rest = h;
     return !m.recovery;
@@ -148,9 +163,15 @@ export function createBodies({ move, ground, finish, reset, pose }) {
     o.motion = null;
   }
   function remember(o, from = o) {
-    if (changed.has(o)) { return; }
+    if (changed.has(o)) { return false; }
     const { x, z, y, yaw, speed, s, path } = from;
-    changed.set(o, { x, z, y, yaw, speed, s, path });
+    const at = { x, z, y, yaw, speed, s, path };
+    if (o.material.loose) {
+      const { pitch, lean, steer } = from;
+      Object.assign(at, { pitch, lean, steer });
+    }
+    changed.set(o, at);
+    return true;
   }
   return {
     remember,
@@ -163,6 +184,13 @@ export function createBodies({ move, ground, finish, reset, pose }) {
       if (response === "break") {
         u.spin = 2 * hypot(u.vx, u.vz) / b.height;
         u.tilt = reduced ? Math.PI / 2 : 0;
+      }
+      if (b.material.loose && u.side === undefined) {
+        // It falls the way it is pushed; struck end on, the way it leans.
+        const left = -nx * sin(b.yaw) - nz * cos(b.yaw);
+        u.side = Math.sign(abs(b.lean) > 0.6 || abs(left) < 0.15 ? b.lean : left) || 1;
+        u.tip = min(5, 1.2 + 0.3 * hypot(u.vx, u.vz));
+        if (reduced) { b.lean = u.side * FLAT; }
       }
       if (reduced) { sleep(b); } else { awake.add(b); }
       return response;

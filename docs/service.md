@@ -1179,7 +1179,7 @@ The desktop console on the main service has the following protections.
   no other origin), `nosniff`, `no-referrer` and an `X-Frame-Options` that keeps
   other pages from showing it in a frame. The
   page's files are a fixed list read when the service starts: at most
-  32 MiB together. A file past that is not served, and the service writes
+  40 MiB together. A file past that is not served, and the service writes
   a JSON line `{"event": "console_file_skipped", "file", "bytes", "limit"}`
   to its output naming it.
 - Memory reads such as Search use the same routes and checks as a tool's.
@@ -1551,9 +1551,11 @@ table").
     the props, the surfaces and the sky) ship with the package.
 
     **Free walk** starts behind you as people and pets gather around you.
-    Press F or tap **First person** to see through your own eyes. Use the
-    same control to switch back. The key guide reads **F first person**
-    (**F 第一人称** in Chinese). You can also zoom all the way in with the
+    A few seconds later they go their own ways. They stroll nearby, stop,
+    and talk with each other. Someone you walk up to waits a moment, and
+    stays while you talk. With reduced motion they stay around you.
+    Press V or tap **First person** to see through your own eyes. Use the
+    same control to switch back. You can also zoom all the way in with the
     wheel or spread two fingers, then zoom out one step to return.
     The browser remembers your choice for the next walk.
     Drag to look around. In first person, W walks where you look and A
@@ -1578,25 +1580,30 @@ table").
     city limit, you step off before it leaves.
     Press C to crouch or Z to lie down and crawl. Press the same key
     again to stand, or C while lying down to come up to a crouch.
+    In the desktop app's window you can also hold Ctrl to crouch. In a
+    browser tab, Ctrl+W would close the page, so use C there.
     Space or Shift also gets you up. If there's something overhead,
     keep moving and you'll stand as soon as there's room.
     Press E near a bench, the coffee stand, the library or a person
-    to interact. You stand up before getting into a car or onto a bicycle.
+    to interact, and F beside a car or a bicycle. Either key does both.
+    You stand up before getting into a car or onto a bicycle.
     With a Chinese input method on, use the same keys. Click in the city
     to steer again after typing in a field or asking the assistant.
-    Press V or tap **Bring car** to call your car. The map marks it in gold.
-    Use V again to bring the same car back. If there's no room, move onto
-    open ground and try again. Press E or tap **Get in** beside a stopped
-    car to walk to the door and get in. Use W and S to drive and reverse,
-    A and D to steer, and Shift to speed up.
-    Press E to stop and get out. If one door is blocked, you can use the
-    other. If both are blocked, move the car and try again. Press E again
+    Press H or tap **Bring car** to call your car. The map marks it in gold.
+    Use H again to bring the same car back. If there's no room, move onto
+    open ground and try again. Press F or tap **Get in** beside a stopped
+    car to walk to the door and get in. If somebody drives it, you open the
+    door and ask first. They get out and walk off, then you take the seat.
+    Use W and S to drive and reverse,
+    A and D to steer, Shift to speed up and Space to brake.
+    Press F to stop and get out. If one door is blocked, you can use the
+    other. If both are blocked, move the car and try again. Press F again
     or steer to finish getting in or out sooner. Reduced motion skips the
     door movement.
     Choose **Bicycle** in the guide or on the enlarged map. Follow the
-    arrows to a bicycle or press V or tap **Bring bike** to call one.
-    Press E to get on. W pedals at about 15 km/h. Hold Shift for about
-    25 km/h. Steer with A and D, brake with S and press E to
+    arrows to a bicycle or press H or tap **Bring bike** to call one.
+    Press F to get on. W pedals at about 15 km/h. Hold Shift for about
+    25 km/h. Steer with A and D, brake with S or Space and press F to
     get off. At a dead end, stop pedalling and steer with one foot down
     to turn the bicycle around. It stays where you leave it. Kerbs slow you down
     and high steps stop you. After a hard hit you may tip over and get
@@ -1605,6 +1612,15 @@ table").
     under a high arch. A hard hit on a fixed object jolts the car to
     a stop. Your car can push another car along. A parked car stays where it
     stops for the rest of the walk. Traffic steers back into its lane.
+    In Lyon the traffic uses the streets round the square, in several lanes,
+    and stays off the square itself. Cars turn at junctions, wait for
+    each other, go round one that blocks the lane and leave the district or
+    come in from outside. Now and then a driver parks and walks on, and a
+    passer-by takes a parked car or a bicycle.
+    From the north-west corner of Place Bellecour a road of about 2 km leads
+    across the Saône, through the old town and up to the basilica of
+    Fourvière, 126 m above. Walk, ride or drive it. The map shows the way.
+    Only the traffic of the square stays below.
     A passer-by knocked over gets up and walks on. Your car always stops
     for the people, pets and things in your memories. From about 10 km/h,
     forward or in reverse, it breaks a street tree. Photographed trees

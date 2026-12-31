@@ -612,7 +612,8 @@ function buildHouse(s, glass, d, body, house, fine, door, lining) {
     list => s.sweep(list.map(foot), BEAD(0.011, 0.007), "chrome")));
   for (const way of [1, -1]) { // the gutters over the doors
     const over = steps(fine.trim, screen.to * 0.86, rear.to + 0.12).map((t) => way * t);
-    s.sweep(over.map((t) => ({ p: house.point(t, eaves + 0.06), across: Y,
+    // clear of the roof, whose lining they would cut through between two of their points
+    s.sweep(over.map((t) => ({ p: spot(t, eaves + 0.06, 0.005), across: Y,
       out: house.normal(t, eaves + 0.06) })), BEAD(0.005, 0.008), "chrome",
     { size: (k) => 0.2 + 0.8 * swell(k, 0.08) });
   }
@@ -1316,8 +1317,29 @@ export function carTop(car, x, z, margin = 0) {
   const r = (p) => (abs((a - p.x) / p.a) ** p.n + (b / p.b) ** p.n) ** (1 / p.n);
   const edge = r(cant), foot = r(base);
   const roof = mix(crown.y, cant.y, min(1, edge) ** 2.7);
-  return (car.y ?? 0) + (edge <= 1 ? roof : foot >= 1 ? deck(a)
-    : mix(deck(a), roof, (1 - foot) / (edge - foot)));
+  const h = edge <= 1 ? roof : foot >= 1 ? deck(a)
+    : mix(deck(a), roof, (1 - foot) / (edge - foot));
+  const pitch = car.pitch || 0;
+  return (car.yBase ?? car.y ?? 0) + h * cos(pitch) + a * sin(pitch);
+}
+
+// Axle pitch and wheel-grounded origin height on a sloped street.
+export function pitchCar(car, floor) {
+  if (!floor) { return car; }
+  const arches = DESIGNS[car.design]?.arches;
+  const x0 = arches ? arches[0].x : -1.32, x1 = arches ? arches[1].x : 1.35;
+  const c = cos(car.yaw), s = sin(car.yaw);
+  const y0 = floor(car.x + x0 * c, car.z - x0 * s);
+  const y1 = floor(car.x + x1 * c, car.z - x1 * s);
+  if (Number.isFinite(y0) && Number.isFinite(y1) && abs(y1 - y0) < (x1 - x0) * 0.45) {
+    const pitch = Math.atan2(y1 - y0, x1 - x0);
+    car.pitch = pitch;
+    car.yBase = 0.5 * (y0 + y1) - 0.5 * (x0 + x1) * sin(pitch);
+  } else {
+    car.pitch = 0;
+    car.yBase = car.y ?? 0;
+  }
+  return car;
 }
 
 // design, paint and driver (one number for a figure and its clothes) of the car with this number,
@@ -1533,7 +1555,8 @@ function groundMaterial(light) {
   m.name = light ? "car-beam" : "car-shade";
   const drawn = light ? /* glsl */ `
     vec2 q = vec2(vAt.x * 0.5 + 0.5, abs(vAt.y));
-    float beam = smoothstep(0.0, 0.14, q.x) * pow(1.0 - q.x, 1.6);
+    // (at its rim q.x can pass 1 by a hair, and a power of less than nothing is no number: a black dot)
+    float beam = smoothstep(0.0, 0.14, q.x) * pow(max(0.0, 1.0 - q.x), 1.6);
     beam *= 1.0 - smoothstep(0.12 + 0.5 * q.x, 0.3 + 0.7 * q.x, q.y);
     diffuseColor.a = beam * vShown * 0.5;` : /* glsl */ `
     vec2 q = abs(vAt) - vec2(0.74, 0.62);
@@ -1637,6 +1660,7 @@ const angle = (a) => Math.atan2(sin(a), cos(a));
      {sit(frame, seat, turn)}: a figure of the caller's own, which is told every frame where it sits
      (real-seat.js createSitter). Somebody at the wheel is seen there, the car's lamps burn at
      night, and its brake lamps while it slows down or stands.
+     guest: another figure told the same, who opens the door from outside.
      door: opening in radians, negative left, positive right, zero closed.
    build(kit, sunlit, drivers) → the group with carKit()'s meshes (sunlit: see carMaterial; drivers:
      the street's people, of real-seat.js).
@@ -1738,7 +1762,7 @@ export function createFleet({ parent, camera, air, street = [0.3, 1] }) {
     return group;
   }
   function prepareDriver(car) {
-    if (car.driven === true) { sets?.[car.design].prepare?.((car.who ?? 0) % FOLK); }
+    if (car.driven === true) { car.expect(); }
   }
   function add(at, look) {
     const car = { at, shown: 1, driven: false, turn: 0, door: 0, ...look,
@@ -1751,6 +1775,10 @@ export function createFleet({ parent, camera, air, street = [0.3, 1] }) {
         move(car, dt);
         seat(car);
         car.seated = true;
+      },
+      expect(who) { // their skin, before they take the wheel
+        car.who = who ?? car.who;
+        sets?.[car.design].prepare?.((car.who ?? 0) % FOLK);
       },
       remove() { cars.delete(car); } };
     cars.add(car);
@@ -1794,24 +1822,75 @@ export function createFleet({ parent, camera, air, street = [0.3, 1] }) {
     else if (wanted !== car.level) { car.was = car.level; car.level = wanted; car.mix = 0; }
     car.tick = tick;
   }
-  function place(mesh, { at }, lift = 0, long = 1) {
+  function ensureStrip(car, name, [half, side, ahead]) {
+    if (!car.ground) { return null; }
+    const { at } = car, long = sets[car.design].reach / CAR.long;
+    const strip = car[name] ??= { left: [], right: [] };
+    if (strip.x !== at.x || strip.z !== at.z || strip.yaw !== at.yaw ||
+        strip.y !== at.y || strip.long !== long || strip.floor !== car.ground) {
+      const c = cos(at.yaw), s = sin(at.yaw);
+      for (let k = 0; k < 4; k++) {
+        const x = (ahead + half * (k * 2 / 3 - 1)) * long;
+        const u = at.x + x * c, v = at.z - x * s;
+        strip.left[k] = car.ground(u - side * s, v - side * c) - (at.y ?? 0);
+        strip.right[k] = car.ground(u + side * s, v + side * c) - (at.y ?? 0);
+      }
+      strip.x = at.x; strip.z = at.z; strip.y = at.y; strip.yaw = at.yaw;
+      strip.long = long; strip.floor = car.ground;
+    }
+    return strip;
+  }
+  function carPose(car) {
+    const { at } = car;
+    const pose = car.pose ??= { x: NaN, z: NaN, yaw: NaN, y: NaN, pitch: 0, base: 0, floor: null };
+    if (pose.x !== at.x || pose.z !== at.z || pose.yaw !== at.yaw ||
+        pose.y !== at.y || pose.floor !== car.ground) {
+      pose.x = at.x; pose.z = at.z; pose.yaw = at.yaw; pose.y = at.y; pose.floor = car.ground;
+      const strip = ensureStrip(car, "shade", SHADE_AT);
+      if (strip) {
+        const dx = (2 / 3) * SHADE_AT[0] * strip.long;
+        const y0 = (at.y ?? 0) + 0.5 * (strip.left[1] + strip.right[1]);
+        const y1 = (at.y ?? 0) + 0.5 * (strip.left[2] + strip.right[2]);
+        if (Number.isFinite(y0) && Number.isFinite(y1) && abs(y1 - y0) < dx * 0.45) {
+          pose.pitch = Math.atan2(y1 - y0, dx);
+          pose.base = 0.5 * (y0 + y1);
+          at.pitch = pose.pitch;
+          at.yBase = pose.base;
+          return pose;
+        }
+      }
+      pose.pitch = at.pitch || 0;
+      pose.base = at.yBase ?? at.y ?? 0;
+    }
+    return pose;
+  }
+  function place(mesh, car, lift = 0, long = 1) {
+    const { at } = car;
     const m = mesh.instanceMatrix.array, i = mesh.count++, c = cos(at.yaw), s = sin(at.yaw);
     const k = i * 16;
     const u = at.motion;
+    const pose = lift ? null : carPose(car);
+    const base = pose ? pose.base : (at.y ?? 0);
+    const slopePitch = pose ? pose.pitch : 0;
     if (at.impact && !lift) {
       const { speed, age } = at.impact;
-      const pitch = -0.004 * speed * sin(22 * age) * Math.exp(-9 * age);
+      const pitch = slopePitch - 0.004 * speed * sin(22 * age) * Math.exp(-9 * age);
       view.makeRotationY(at.yaw).multiply(behind.makeRotationZ(pitch));
-      view.setPosition(at.x, (at.y ?? 0) + abs(pitch), at.z).toArray(m, k);
+      view.setPosition(at.x, base + abs(pitch - slopePitch), at.z).toArray(m, k);
       return i;
     }
     if (u && !lift) {
       const rock = min(0.32, (abs(u.spin) + 0.4) * 0.075) * sin(u.age * 11)
         * Math.exp(-2.1 * u.age);
       view.makeRotationY(at.yaw).multiply(behind.makeRotationX(rock));
-      view.multiply(behind.makeRotationZ(rock * 0.48));
-      const y = max(u.y, (at.y ?? 0) + 1.38 * abs(rock));
+      view.multiply(behind.makeRotationZ(slopePitch + rock * 0.48));
+      const y = max(u.y, base + 1.38 * abs(rock));
       view.setPosition(at.x, y, at.z).toArray(m, k);
+      return i;
+    }
+    if (slopePitch) {
+      view.makeRotationY(at.yaw).multiply(behind.makeRotationZ(slopePitch));
+      view.setPosition(at.x, base, at.z).toArray(m, k);
       return i;
     }
     m[k + 1] = m[k + 4] = m[k + 6] = m[k + 9] = 0;
@@ -1837,52 +1916,44 @@ export function createFleet({ parent, camera, air, street = [0.3, 1] }) {
     aCar.setXYZW(i, paint, shown, car.roll, car.lock);
     aLit.setXYZW(i, car.brake, car.driven ? night : 0, car.turn, car.door);
   }
-  function ground(mesh, car, shown, lift, [half, side, ahead]) {
+  function ground(mesh, car, shown, lift, spec) {
     if (mesh.count === mesh.instanceMatrix.count) { return; }
     const long = sets[car.design].reach / CAR.long, i = place(mesh, car, lift, long);
-    const { aShown, aLeft, aRight } = mesh.geometry.attributes, { at } = car;
+    const { aShown, aLeft, aRight } = mesh.geometry.attributes;
     aShown.setX(i, shown);
-    if (!car.ground) {
+    const strip = ensureStrip(car, mesh === shades ? "shade" : "beam", spec);
+    if (!strip) {
       aLeft.setXYZW(i, 0, 0, 0, 0);
       aRight.setXYZW(i, 0, 0, 0, 0);
       return;
     }
-    // Instance slots change with the view. The street under a stopped car stays put.
-    const name = mesh === shades ? "shade" : "beam";
-    const strip = car[name] ??= { left: [], right: [] };
-    if (strip.x !== at.x || strip.z !== at.z || strip.yaw !== at.yaw ||
-        strip.y !== at.y || strip.long !== long || strip.floor !== car.ground) {
-      const c = cos(at.yaw), s = sin(at.yaw);
-      for (let k = 0; k < 4; k++) {
-        const x = (ahead + half * (k * 2 / 3 - 1)) * long;
-        const u = at.x + x * c, v = at.z - x * s;
-        strip.left[k] = car.ground(u - side * s, v - side * c) - (at.y ?? 0);
-        strip.right[k] = car.ground(u + side * s, v + side * c) - (at.y ?? 0);
-      }
-      strip.x = at.x; strip.z = at.z; strip.y = at.y; strip.yaw = at.yaw;
-      strip.long = long; strip.floor = car.ground;
-    }
     aLeft.array.set(strip.left, 4 * i);
     aRight.array.set(strip.right, 4 * i);
   }
-  function seat({ at, driven, design, lock }) { // the caller's own figure, at the wheel
+  function seat(car) { // the caller's own figures, about the wheel
+    const { at, driven, guest, design, lock } = car;
+    const pose = carPose(car);
     const { x, z, ...own } = sets[design].seat;
-    view.makeRotationY(at.yaw).setPosition(at.x, at.y ?? 0, at.z).premultiply(parent.matrixWorld);
+    view.makeRotationY(at.yaw).multiply(behind.makeRotationZ(pose.pitch))
+      .setPosition(at.x, pose.base, at.z).premultiply(parent.matrixWorld);
     view.multiply(behind.makeRotationY(PI / 2).setPosition(x, 0, z));
-    driven.sit(view, own, lock / CAR.lock);
+    driven?.sit?.(view, own, lock / CAR.lock);
+    guest?.sit(view, own, lock / CAR.lock);
   }
   function glow(car, shown) { // round its brake lamps and, at night, all its lamps
     const { at } = car, lit = car.driven ? night : 0, c = cos(at.yaw), s = sin(at.yaw);
+    const pose = carPose(car), cp = cos(pose.pitch), sp = sin(pose.pitch);
     const { head, tail } = sets[car.design].lamps, m = glows.instanceMatrix.array;
     const back = car.brake * (0.15 + 0.45 * night) + lit * 0.12;
     for (const [[x, y, z], red, power] of [[tail, 1, back], [head, 0, lit * 0.6]]) {
+      const xp = x * cp - y * sp, yp = x * sp + y * cp;
       for (const w of [z, -z]) {
         if (power * shown < 0.01 || glows.count === glows.instanceMatrix.count) { continue; }
         const i = glows.count++, k = i * 16, way = red ? -1 : 1;
         m[k] = m[k + 5] = m[k + 10] = m[k + 15] = 1;
-        m[k + 12] = at.x + x * c + w * s;
-        m[k + 13] = (at.y ?? 0) + y;
-        m[k + 14] = at.z - x * s + w * c;
+        m[k + 12] = at.x + xp * c + w * s;
+        m[k + 13] = pose.base + yp;
+        m[k + 14] = at.z - xp * s + w * c;
         glows.geometry.attributes.aGlow.setXYZW(i, red, power * shown, way * c, -way * s);
       }
     }
@@ -1916,7 +1987,7 @@ export function createFleet({ parent, camera, air, street = [0.3, 1] }) {
           move(car, car.elapsed);
           car.elapsed = 0;
         }
-        if (car.shown && car.driven?.sit) { seat(car); }
+        if (car.shown && (car.driven?.sit || car.guest)) { seat(car); }
       }
       if (visible) { shape(car, dt); seen.push(car); }
     }

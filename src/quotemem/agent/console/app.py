@@ -212,7 +212,7 @@ MAX_BODY: Final = 65_536
 MAX_ADD_BODY: Final = 262_144
 MAX_PHOTO_BODY: Final = 6 * 1_048_576
 """A photo upload: a picture of at most 4 MiB and its thumbnail, in base64 (``agent.photos``)."""
-MAX_STATIC_BYTES: Final = 32 * 1_048_576
+MAX_STATIC_BYTES: Final = 40 * 1_048_576
 """The page files include all the Parallel City figures, their textures and the lighter
 models for traffic, even when the browser needs only a few. Beyond this total,
 `static_files` skips the file and writes a ``console_file_skipped`` line."""

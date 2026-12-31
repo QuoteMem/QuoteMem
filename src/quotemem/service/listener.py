@@ -182,6 +182,30 @@ HEADER_PRESSURE_SECONDS = 10.0
 """Time left to finish pending headers when the listener runs out of file descriptors."""
 
 
+class _TimedBody:
+    """A request's ``receive`` whose waits for body bytes have the connection's idle deadline.
+
+    ``transport`` is the connection, as on the Uvicorn request cycle whose ``receive`` it
+    wraps: whoever ends a request's connection finds it on the method's owner
+    (`quotemem.agent.console.app`, for a phone that is removed).
+    """
+
+    def __init__(self, protocol: _TimedH11, receive: Receive) -> None:
+        self.transport = protocol.transport
+        self._protocol = protocol
+        self._receive = receive
+
+    async def receive(self) -> Message:
+        protocol = self._protocol
+        if not protocol.cycle.more_body:
+            return await self._receive()
+        deadline = protocol.loop.call_later(protocol.request_seconds, protocol.end)
+        try:
+            return await self._receive()
+        finally:
+            deadline.cancel()
+
+
 class _TimedH11(H11Protocol):
     """An H11 connection that ends when its client begins a request and does not send it.
 
@@ -202,16 +226,7 @@ class _TimedH11(H11Protocol):
         app: ASGIApp = self.app
 
         async def timed(scope: Scope, receive: Receive, send: Send) -> None:
-            async def read() -> Message:
-                if not self.cycle.more_body:
-                    return await receive()
-                deadline = self.loop.call_later(self.request_seconds, self.end)
-                try:
-                    return await receive()
-                finally:
-                    deadline.cancel()
-
-            await app(scope, read, send)
+            await app(scope, _TimedBody(self, receive).receive, send)
 
         self.app = timed
 

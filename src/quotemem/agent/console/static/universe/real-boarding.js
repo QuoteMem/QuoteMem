@@ -8,8 +8,10 @@ function ease(t, a, b) {
   return k * k * (3 - 2 * k);
 }
 
-export function opening(t) {
-  return cars.OPEN * ease(t, 0.115, 0.345) * (1 - ease(t, 0.725, 0.9));
+// ajar: it stands open already and whoever gets in shuts it. held: it also stays open.
+export function opening(t, { ajar, held } = {}) {
+  return cars.OPEN * (ajar || held ? 1 : ease(t, 0.115, 0.345))
+    * (held ? 1 : 1 - ease(t, 0.725, 0.9));
 }
 
 // In vehicle axes, +x forward, +z right. Yaw from straight ahead.
@@ -38,14 +40,16 @@ function shoe(start, yaw, size, s) {
 }
 
 // Lead with the inside leg. Pivot on the other foot, sit, then clear the sill with that shoe.
-export function atDoor({ t, side, door, ground = 0 }, size, height, back, slide) {
+// wait: the hand opens the door while the body stays where it stands.
+export function atDoor(transfer, size, height, back, slide) {
+  const { t, side, door, ground = 0, ajar, held, wait } = transfer;
   const { seat } = door, spot = boardingSpot(door, side);
-  const step = (a, b) => ease(t, a, b);
-  const take = step(0, 0.115), pull = take * (1 - step(0.142, 0.247));
+  const step = (a, b) => wait ? 0 : ease(t, a, b);
+  const take = ajar || held ? 0 : ease(t, 0, 0.115), pull = take * (1 - ease(t, 0.142, 0.247));
   const turnIn = step(0.14, 0.34), move = step(0.275, 0.49), lower = step(0.36, 0.59);
   const sit = step(0.42, 0.69), settle = step(0.5, 0.68);
   const across = side < 0 ? step(0.805, 0.995) : 1;
-  const angle = opening(t), close = step(0.75, 0.92);
+  const angle = opening(t, transfer), close = step(0.75, 0.92);
   const start = [-spot.z, ground, spot.x], lane = -seat.z * mix(side, 1, across);
   const yaw = spot.yaw * (1 - turnIn) + side * (0.18 * move * (1 - settle)
     - 0.19 * settle * (1 - close));
@@ -97,10 +101,10 @@ export function atDoor({ t, side, door, ground = 0 }, size, height, back, slide)
       const at = [-z, y, x];
       if (!inside) {
         // The fingers let go round the free edge, clear of its moving face.
-        const release = step(0.17, 0.245);
+        const release = ease(t, 0.17, 0.245);
         const goal = add(at, turn([side * (0.016 + 0.03 * release), 0, -0.225 * release], a));
         hand = reach(hip, yaw, size, s, goal, [0, -1, 0], turn([-side, 0, 0], a),
-          take * (1 - step(0.225, 0.34)));
+          take * (1 - ease(t, 0.225, 0.34)));
       } else {
         hand = reach(hip, yaw, size, s, at, turn([side, 0, 0], a), [0, -1, 0],
           step(0.34, 0.64), step(0.891, 1));

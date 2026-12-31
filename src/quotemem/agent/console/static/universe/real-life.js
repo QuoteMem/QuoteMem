@@ -16,14 +16,21 @@
      across the way like a wall, and `around` holds circles ([{x, z, r}]) for a way round it. Whoever
      is on the road then and finds none goes to `aside` ({x, z}), beside the road: the car may wait for it.
      The cars' step keeps the time: while nobody calls it, or with a dt of 0, whoever waits goes on waiting.
-   onRoad(x, z, r): whether a circle there reaches ground that cars sweep. */
+   onRoad(x, z, r): whether a circle there reaches ground that cars sweep.
+
+   On a network of roads (real-roads.js) a car follows its lane, and now and then takes a link to another:
+   straight on over the mouth of a side street, a turn, the lane next to it, or a way round something
+   that stands. While `car.link` is set it is on that way, and in the row of the lane it leads to.
+   It begins one only when nobody it would cut off is near, waits for that at the line for a while
+   (`car.turn`), and else goes on in its lane. `car.away`: it turns round out of sight beyond the edge. */
 import * as THREE from "./three.js";
 import { WALKER } from "./real-bodies.js";
 import { CAR } from "./real-cars.js";
+import { SLOT, STEP, links } from "./real-roads.js";
 
 const far = (x, z) => Math.sqrt(x * x + z * z); // much faster than Math.hypot
 const gap = (a, b) => far(a.x - b.x, a.z - b.z);
-const wrap = (s, n) => ((s % n) + n) % n;
+export const wrap = (s, n) => ((s % n) + n) % n;
 const halfPi = Math.PI / 2;
 
 const LONG = CAR.long, WIDE = CAR.wide; // m: half a car
@@ -37,6 +44,15 @@ const FAR = 34;          // m: a longer way along a road is judged by its first 
 const PATIENCE = 6;      // s somebody waits before the next car gives way
 const TIRED = 8;         // s: before a car that has stood this long only those who waited PATIENCE set off
 const STILL = 0.3;       // m/s: slower than this a car counts as standing
+const APART = 90;        // m of a network's lane for each car
+const ROUND = 7.6;       // m from the front of a car to one that it goes round
+const BEHIND = 10.5;     // m between a car and one that has stood long: it can pull out from there
+const LONGER = 5;        // s that a car stands before others go round it
+const CHOICES = [["on", 0.3], ["left", 0.12], ["right", 0.12]]; // how often a turn is taken where it can be
+const CHANGES = [0.02, 0.1]; // how often, each SLOT, the lane at the kerb is changed for the next one, and the others
+const FULL = 32;         // m of a lane for each car, at least, or nobody else turns into it
+const BACKS = 1.2;       // m/s of a car that backs away from what it stands before
+const EDGE = 0.6;        // m from the middle of its lane: a bicycle keeps to the kerb
 export const FREE = Object.freeze({ metres: Infinity, why: null, around: null, aside: null });
 
 const NOBODY = Object.freeze([]);
@@ -44,14 +60,15 @@ const NOBODY = Object.freeze([]);
 // `on`: metres the car has driven on straight ahead.
 function reach(x, z, car, on = 0) {
   const c = Math.cos(car.yaw), s = Math.sin(car.yaw), dx = x - car.x, dz = z - car.z;
-  const u = Math.abs(dx * c - dz * s - on / 2) - LONG - Math.abs(on) / 2, v = Math.abs(dz * c + dx * s) - WIDE;
+  const u = Math.abs(dx * c - dz * s - on / 2) - (car.w ?? LONG) - Math.abs(on) / 2;
+  const v = Math.abs(dz * c + dx * s) - (car.d ?? WIDE);
   return u > 0 || v > 0 ? far(Math.max(0, u), Math.max(0, v)) : Math.max(u, v);
 }
 // Whether a car has `length` metres of its lane behind it well before somebody gets there in `t` s.
 const passes = (car, length, t) => length / car.cruise + (car.cruise - car.speed) ** 2 / (4.8 * car.cruise) + 1.5 < t;
-// Three circles that cover a car, `r` wider.
-const discs = (car, r) => [-1.453, 0, 1.453].map(a =>
-  ({ x: car.x + a * Math.cos(car.yaw), z: car.z - a * Math.sin(car.yaw), r: 1.19 + r }));
+// Circles that cover a car or a bicycle, `r` wider.
+const discs = (car, r) => (car.kind === "bike" ? [-0.55, 0.55] : [-1.453, 0, 1.453]).map(a =>
+  ({ x: car.x + a * Math.cos(car.yaw), z: car.z - a * Math.sin(car.yaw), r: (car.kind === "bike" ? 0.5 : 1.19) + r }));
 
 // Each block keeps its own lane. Follow the surveyed kerbs, joining successive
 // straight stretches with tangent arcs. Adjacent blocks run in opposite lanes.
@@ -115,20 +132,37 @@ export function streetLife({ streets = [], parkX, parkZ, quayZ, clear, inRange, 
   const random = () => (seed = Math.imul(1664525, seed) + 1013904223 >>> 0) / 4294967296;
   const cars = [], walkers = [], visible = [], lanes = [], spot = { s: 0, off: 0 };
   const displaced = new Set(), parked = new WeakMap();
+  const doors = new Set(); // those that passers-by are using (real-trips.js), like player.passage
   const addWalk = (x, z, yaw, path = null, s = 0) => {
     const point = { x, z };
     if (!clear(x, z, 0.4) || gap(point, home) < 3 || onRoad(x, z, 0.95) ||
         people.some(p => gap(p, point) < 1.2) || walkers.some(p => gap(p, point) < 3.2)) { return; }
-    walkers.push({ x, z, yaw, path, s, origin: point, sign: random() > 0.5 ? 1 : -1,
+    walkers.push(passer(point, yaw, path, s));
+  };
+  function passer(origin, yaw, path = null, s = 0) {
+    return { ...origin, yaw, path, s, origin, sign: random() > 0.5 ? 1 : -1,
       speed: 1.05 + random() * 0.55, distance: 0, wait: 0, turn: random() * 6 + 2,
       kind: "visitor", material: WALKER, tip: tips[walkers.length % tips.length],
-      w: 0.22, d: 0.22, moving: false, r: BODY, vx: 0, vz: 0 });
-  };
+      w: 0.22, d: 0.22, moving: false, r: BODY, vx: 0, vz: 0 };
+  }
+  // Somebody who got out of a car walks off the road first, to where they can go on like anybody.
+  // free(x, z, r): the way there. With `still` they are there at once.
+  function join(who, free, still) {
+    const to = goal => directions(who, who, free, goal).slice(1);
+    let way = to(p => atKerb(p.x, p.z) && roomy(p.x, p.z));
+    if (!way.length) { way = to(p => atKerb(p.x, p.z)); }
+    const end = way.at(-1);
+    if (end) { who.origin = { x: end.x, z: end.z }; }
+    if (still && end) { Object.assign(who, who.origin); }
+    Object.assign(who, { roaming: true, trail: still || !end ? null : way, tries: 0, wait: 0 });
+    if (!walkers.includes(who)) { walkers.push(who); }
+  }
   const blocks = streets.filter(({ corners }) => corners.every(([x, z]) => inRange(x, z, -3)));
   for (const path of survey?.routes ?? blocks.map(b => lane(b.corners))) {
     lanes.push(path);
     path.cars = [];
-    const count = Math.max(2, Math.floor(path.length / 60 + random()));
+    const count = path.away ? Math.max(path.rank ? 0 : 2, Math.floor(path.length / APART + random()))
+      : Math.max(2, Math.floor(path.length / 60 + random()));
     const phase = random(), first = cars.length;
     for (let i = 0; i < count; i++) {
       const s = path.length * (i + phase) / count;
@@ -136,7 +170,7 @@ export function streetLife({ streets = [], parkX, parkZ, quayZ, clear, inRange, 
       const p = path.at(s);
       if (ground) { p.y = ground(p.x, p.z); }
       cars.push({ ...p, kind: "car", s, path, next: first + (i + 1) % count, cruise, speed: cruise,
-        w: LONG, d: WIDE, held: false, waited: 0, yields: NOBODY });
+        w: LONG, d: WIDE, held: false, waited: 0, yields: NOBODY, link: null, turn: null, slot: -1, back: 0, look: 0, away: false });
       path.cars.push(cars[cars.length - 1]);
     }
   }
@@ -145,11 +179,39 @@ export function streetLife({ streets = [], parkX, parkZ, quayZ, clear, inRange, 
     const line = car.path.cars;
     line.splice(line.indexOf(car), 1);
     cars.splice(cars.indexOf(car), 1);
-    car.path = null;
+    car.path = car.link = car.turn = null;
+    order();
+  }
+  function order() {
     for (const lane of lanes) {
       lane.cars.forEach((o, i, row) => { o.next = cars.indexOf(row[(i + 1) % row.length]); });
     }
   }
+  // A car or a bicycle that stands at `s` of a lane goes on from there with the traffic.
+  function enter(car, path, s, cruise) {
+    file(car, path, s);
+    cars.push(car);
+    Object.assign(car, { path, s, cruise, held: false, waited: 0, yields: NOBODY, link: null, turn: null, slot: -1, back: 0, look: 0 });
+    order();
+  }
+  // Where a car, or a bicycle nearer to the kerb, is `s` metres along a lane.
+  function along(car, s, path = car.path) {
+    const { link } = car;
+    const p = link && path === car.path && s < car.until ? poseOn(link, link.long - car.until + s) : path.at(s);
+    p.w = car.w; p.d = car.d;
+    if (car.kind === "bike") { // a block's lane runs round its kerb, a surveyed one inside of it
+      const side = survey ? EDGE : -EDGE;
+      p.x += side * Math.sin(p.yaw);
+      p.z += side * Math.cos(p.yaw);
+    }
+    return p;
+  }
+  function poseOn({ way }, m) {
+    const i = Math.max(0, Math.min(way.length - 2, Math.floor(m / STEP))), k = Math.max(0, m / STEP - i);
+    const a = way[i], b = way[i + 1], t = Math.atan2(Math.sin(b.yaw - a.yaw), Math.cos(b.yaw - a.yaw));
+    return { x: a.x + k * (b.x - a.x), z: a.z + k * (b.z - a.z), yaw: a.yaw + k * t };
+  }
+  const net = lanes.some(path => path.away) ? links(lanes, (x, z, r) => clear(x, z, r, true)) : null;
   const roads = new Map();
   const tile = (x, z) => Math.floor(x / 8) + Math.floor(z / 8) * 65536;
   for (const path of lanes) {
@@ -214,14 +276,19 @@ export function streetLife({ streets = [], parkX, parkZ, quayZ, clear, inRange, 
   // when it waits, when it last asked, whether it may go, whether it is on the road, and the places
   // where cars stand for it: {path, s, long, at}, `long` metres that it needs from `at` on.
   const bodies = [], askers = new Map();
-  let clock = 0;
+  let clock = 0, crossers = NOBODY;
 
   // How far a car may drive along its lane before it is `spare` from somebody, up to `most` metres.
   // `soon`: also from where they will be within a second. It may always leave whoever it is
-  // nearer to already, and never goes nearer.
+  // nearer to already, and never goes nearer. `blocker`: who that is.
+  let blocker = null;
   function room(car, most, spare, soon) {
     let free = most;
-    for (const b of bodies) {
+    blocker = null;
+    // On its way over other lanes a car looks out for those that drive there.
+    const near = car.link ? cars.filter(o => o !== car && !o.link && !o.motion && gap(o, car) < 14)
+      .flatMap(o => discs(o, 0).map(d => ({ ...d, r: 1, car: o, vx: 0, vz: 0 }))) : NOBODY;
+    for (const b of near.length ? [...bodies, ...near] : bodies) {
       if (b.car === car) { continue; }
       const vx = soon ? b.vx : 0, vz = soon ? b.vz : 0;
       const near = free + LONG + WIDE + b.r + spare + Math.abs(vx) + Math.abs(vz);
@@ -231,8 +298,8 @@ export function streetLife({ streets = [], parkX, parkZ, quayZ, clear, inRange, 
         const now = reach(x, z, car) - b.r, keep = Math.min(spare, now - 1e-6);
         if (k && now <= 0) { break; }
         for (let u = 0, last = 0; ; ) {
-          const left = reach(x, z, u ? car.path.at(car.s + u) : car) - b.r - keep;
-          if (left < 0) { free = last; break; }
+          const left = reach(x, z, u ? along(car, car.s + u) : car) - b.r - keep;
+          if (left < 0) { free = last; blocker = b; break; }
           if (u >= free) { break; }
           last = u;
           // The outer corner of the nose goes faster than the middle of the car in a bend.
@@ -249,15 +316,18 @@ export function streetLife({ streets = [], parkX, parkZ, quayZ, clear, inRange, 
       const goes = !waits || waits.go || waits.on;
       bodies.push({ x: o.x, z: o.z, vx: goes && o.vx || 0, vz: goes && o.vz || 0, r: o.r ?? BODY });
     }
+    const turning = net && showPeople ? cars.filter(car => car.link || car.turn) : NOBODY;
     for (const o of walkers) {
       if (showPeople && (o.cross || o.motion || o.roaming)) { bodies.push(o); }
+      else if (turning.some(car => Math.abs(car.x - o.x) < 24 && Math.abs(car.z - o.z) < 24)) {
+        bodies.push({ x: o.x, z: o.z, r: o.r, vx: 0, vz: 0 }); // a turn may cut the corner where they stand
+      }
     }
     if (displaced.size) {
       for (const car of displaced) {
         let outline = parked.get(car);
         if (!outline || outline.x !== car.x || outline.z !== car.z || outline.yaw !== car.yaw) {
-          const cover = car.kind === "bike" ? [{ x: car.x, z: car.z, r: car.w }] : discs(car, 0);
-          const circles = cover.map(d => ({ ...d, car, vx: 0, vz: 0 }));
+          const circles = discs(car, 0).map(d => ({ ...d, car, vx: 0, vz: 0 }));
           outline = { x: car.x, z: car.z, yaw: car.yaw, circles };
           parked.set(car, outline);
         }
@@ -265,11 +335,17 @@ export function streetLife({ streets = [], parkX, parkZ, quayZ, clear, inRange, 
       }
     }
     // Reserve the swept door and the rider's foothold for the whole transfer.
-    if (player.passage) {
-      const { sector, spot } = player.passage;
+    for (const car of cars) {
+      if (!car.link || car.motion) { continue; }
+      const vx = Math.cos(car.yaw) * car.speed, vz = -Math.sin(car.yaw) * car.speed;
+      for (const o of discs(car, 0)) { bodies.push({ ...o, r: 1, car, vx, vz }); }
+    }
+    const reserve = ({ sector, spot }) => {
       for (const q of sector) { bodies.push({ ...q, r: 0.27, vx: 0, vz: 0 }); }
       bodies.push({ ...spot, r: BODY, vx: 0, vz: 0 });
-    }
+    };
+    if (player.passage) { reserve(player.passage); }
+    doors.forEach(reserve);
     if (driving && driven?.yaw !== undefined) {
       const vx = Math.cos(driven.yaw) * (driven.speed || 0), vz = -Math.sin(driven.yaw) * (driven.speed || 0);
       for (const o of discs(driven, 0)) { bodies.push({ ...o, vx, vz }); }
@@ -278,29 +354,227 @@ export function streetLife({ streets = [], parkX, parkZ, quayZ, clear, inRange, 
         r: player.r ?? BODY + (player.reach || 0) });
     }
   }
+  // Whether a car stands beyond the edge as a whole, or in part.
+  const beyond = (car, all) => {
+    const { path, s } = car, far = m => path.away?.(s + m);
+    return !car.link && (all ? far(0) && far(-3) && far(3) : far(0) || far(-4) || far(4));
+  };
+  // The street goes on level beyond the edge.
+  function level(path, s, p) {
+    for (let m = 0; m < 60 && path.away?.(s); m++) {
+      for (const at of [s + m, s - m]) {
+        if (!path.away(at)) { const q = path.at(at); return ground(q.x, q.z); }
+      }
+    }
+    return ground(p.x, p.z);
+  }
+  // Whether a car may take a way now: nobody drives into it, stands in it or needs to brake for it.
+  function open(car, link) {
+    const { way, long, lane, to, cuts, round } = link, late = car.speed < 1 ? 1.2 : 0.3;
+    const tired = Math.max(car.waited, car.turn?.wait ?? 0) > LONGER / 2;
+    for (const o of lane.cars) {
+      if (o === car) { continue; }
+      const past = wrap(o.s - (round ? to : to - long), lane.length), before = lane.length - past;
+      // Only what stands is passed, nobody who is about to go on.
+      if (round && (o.link || o.back || o.speed > STILL) &&
+          wrap((o.link?.round ? o.until : o.s) - car.s, lane.length) < wrap(to - car.s, lane.length) - 1) { return false; }
+      if (past < 7.5 + link.room || (!round && before < 6.5 + 1.6 * Math.max(0, o.speed))) { return false; }
+    }
+    // It does not end right before something that stands there: from so near nobody gets round it.
+    for (const b of bodies) {
+      if (!b.car || b.vx || b.vz || b.car.link) { continue; }
+      spot.s = null;
+      lane.beside(b.x, b.z, spot, 1 + BODY + SPARE);
+      if (spot.s !== null && wrap(spot.s - to, lane.length) < ROUND + LONG + 1) { return false; }
+    }
+    for (const { lane: o, s, half, to: end } of cuts) {
+      const time = late + (end + 2 * LONG) / 4 + 0.8, wide = half + LONG + 1;
+      for (const c of o.cars) {
+        if (c === car || c.link) { continue; }
+        const past = wrap(c.s - s + wide, o.length), before = o.length - past;
+        // Those who come stop for it (see `giveWay`), but only one that has waited makes them.
+        const v = Math.max(0, c.speed), stops = 2 + v + v * v / 5;
+        if (past < 2 * wide || before < (c.waited > LONGER ? 1 : tired ? stops : c.cruise * time)) { return false; }
+      }
+    }
+    for (const o of cars) {
+      if (o === car || gap(o, car) > long + 24) { continue; }
+      const after = o.link && o.link.lane === lane && Math.abs(o.link.to - to) < 1;
+      // One that has stood for long on its way keeps only the place where it stands: two that wait for each
+      // other would wait for ever.
+      if (o.link && !after && o.waited <= LONGER) {
+        const first = Math.max(0, Math.floor((o.link.long - o.until + o.s - LONG) / STEP));
+        for (let i = first; i < o.link.way.length; i += 4) {
+          if (way.some((p, k) => !(k % 4) && gap(p, o.link.way[i]) < 3)) { return false; }
+        }
+      }
+      if (o.speed < (o.path === car.path ? 2.5 : 1) || o.motion) {
+        const outline = discs(o, -0.19);
+        if (way.some((p, k) => !(k % 2) && outline.some(d => reach(d.x, d.z, p) - d.r < SPARE))) { return false; }
+      }
+    }
+    return way.every((p, k) => k % 2 || bodies.every(b => b.car === car || b.car?.link ||
+      reach(b.x + b.vx, b.z + b.vz, p) - b.r > SPARE && reach(b.x, b.z, p) - b.r > SPARE));
+  }
+  // How far a car may go before a stretch of its lane that another one is about to cross or to use.
+  function giveWay(car) {
+    let free = Infinity;
+    for (const o of crossers) {
+      if (o === car || o.link === null) { continue; }
+      const gone = o.link.long - o.until + o.s;
+      for (const { lane: path, s, half, to } of o.link.cuts) {
+        if (path !== car.path || gone > to + 2 * LONG) { continue; }
+        const d = wrap(s - half - LONG - 1 - car.s, path.length);
+        if (d < 40 && car.speed * car.speed <= 7 * d + 0.5) { free = Math.min(free, d); }
+      }
+    }
+    return free;
+  }
+  // It leaves its lane, `m` metres along the way already. In the row it goes behind those ahead of its end.
+  function take(car, link, m) {
+    const { path } = car, { lane, to, long } = link;
+    path.cars.splice(path.cars.indexOf(car), 1);
+    file(car, lane, link.round ? to : to - long);
+    Object.assign(car, { path: lane, link, s: to - long + m, until: to, turn: null, slot: -1 });
+    order();
+    if (!crossers.includes(car)) { crossers = [...crossers, car]; }
+  }
+  function file(car, path, s) {
+    // One that goes round something has its place where it comes back, whoever follows it is behind it.
+    const line = path.cars, ahead = o => o.link?.round
+      ? wrap(o.until + 1 - s, path.length) - (o.until - o.s) / 1000 : wrap(o.s - s, path.length);
+    const at = line.reduce((best, o, i) => best < 0 || ahead(o) < ahead(line[best]) ? i : best, -1);
+    line.splice(Math.max(0, at), 0, car);
+  }
+  // Every few metres a car makes up its mind about the turns that come.
+  function choose(car) {
+    const { path } = car, slot = Math.floor(wrap(car.s + 14 + car.speed, path.length) / SLOT);
+    if (slot === car.slot) { return; }
+    car.slot = slot;
+    if (path.hold || path.away(slot * SLOT)) { return; }
+    let link = null;
+    if (random() < CHANGES[Math.min(1, path.rank)]) {
+      const next = net.side(path, slot * SLOT, 14);
+      link = next[Math.floor(random() * next.length)];
+    } else {
+      const turns = net.turns(path, slot * SLOT);
+      for (const [kind, chance] of CHOICES) {
+        if (random() < chance && !link) { link = turns[kind]; }
+      }
+    }
+    if (link && link.lane.cars.length < Math.floor(link.lane.length / FULL)) {
+      car.turn = { link, look: 0, go: false, wait: 0 };
+    }
+  }
+  // What a car stands before: metres to the near and the far end of it, along its lane.
+  function queue(car) {
+    const { path } = car, row = [];
+    for (const b of bodies) {
+      if (b.car === car || gap(b, car) > 40) { continue; }
+      path.beside(b.x, b.z, spot);
+      if (spot.off < b.r + SPARE) { row.push([wrap(spot.s - car.s, path.length), b.r]); }
+    }
+    for (const o of path.cars) {
+      if (o !== car && o.speed < STILL) { row.push([wrap(o.s - car.s, path.length), LONG]); }
+    }
+    let near = 0, end = 0;
+    for (const [d, r] of row.sort((a, b) => a[0] - b[0])) {
+      if (d - r > (end ? end + 2 * LONG + 3 : LONG + BEHIND)) { break; }
+      near ||= d - r;
+      end = Math.max(end, d + r);
+    }
+    return end && [near - LONG, end];
+  }
+  // One that has stood for long looks for a way round, and backs up where it has come too near for that.
+  function pass(car) {
+    const { path, s } = car, before = queue(car);
+    if (!before) { return; }
+    const [near, end] = before;
+    const go = link => open(car, link) && (take(car, link, 0), true);
+    if ([9, 13].some(d => net.side(path, s, d).some(go)) || car.waited < 2 * LONGER) { return; }
+    if (end < 34 && [8, 10].some(d => net.over(path, s, d, Math.max(0, end + LONG + 1 - d)).some(go))) { return; }
+    if (near < ROUND - 0.6) { car.back = ROUND - near; }
+  }
+  function backUp(car, dt) {
+    const step = Math.min(car.back, BACKS * dt), p = along(car, car.s - step);
+    const tail = along(car, car.s - step - 3.1);
+    // Not into the way of one that already goes round it.
+    const ways = crossers.filter(o => o !== car && o.link && gap(o, car) < 24)
+      .flatMap(o => o.link.way.slice(Math.max(0, Math.floor((o.link.long - o.until + o.s) / STEP))));
+    const outline = discs({ ...car, ...p }, -0.19);
+    const free = !beyond(car) && clear(tail.x, tail.z, 1.03, true) &&
+      ways.every(q => outline.every(d => reach(d.x, d.z, q) - d.r > SPARE)) &&
+      car.path.cars.every(o => o === car || wrap(car.s - o.s, car.path.length) > 2 * LONG + 1 + step) &&
+      [...bodies, ...cars.filter(o => o !== car && gap(o, car) < 8).flatMap(o => discs(o, -0.19))].every(b => b.car === car ||
+        reach(b.x, b.z, p) - b.r > Math.min(SPARE, reach(b.x, b.z, car) - b.r - 1e-6));
+    if (ground) { p.y = ground(p.x, p.z); }
+    if (!free || (!net && strikes?.(car, p.x, p.z, p.yaw, p.y))) { car.back = car.speed = 0; return; }
+    car.back -= step;
+    car.s -= step;
+    Object.assign(car, p);
+    car.speed = car.back > 1e-6 ? -BACKS : 0;
+    car.back = Math.max(0, car.back > 1e-6 ? car.back : 0);
+  }
   function traffic(dt, player, driving, showPeople, rejoin) {
     clock += dt;
     for (const [who, o] of askers) { if (clock - o.asked > 1) { askers.delete(who); } }
+    crossers = net ? cars.filter(car => car.link) : NOBODY;
     for (const car of cars) {
+      if (car.motion || car.returning) { car.link = car.turn = null; car.back = 0; }
       if (car.motion) { continue; }
-      if (car.returning) { rejoin(car, dt); continue; }
-      const close = showPeople && car !== player.riding && gap(car, player) < 90;
-      const ahead = car.path.at(car.s + 3.1 + car.speed * 0.38);
+      // Its driver is being spoken to (real-handover.js).
+      if (car.hailed) { car.speed = 0; car.held = true; continue; }
+      if (car.returning) {
+        rejoin(car, dt);
+        if (!car.returning) { // it may have been pushed past others
+          car.path.cars.splice(car.path.cars.indexOf(car), 1);
+          file(car, car.path, car.s);
+          order();
+        }
+        continue;
+      }
+      if (car.back) { backUp(car, dt); continue; }
+      const out = beyond(car), free = net && car.kind !== "bike";
+      if (free && !car.link && !car.turn && car.speed > 1) { choose(car); }
+      const close = showPeople && !car.link && car !== player.riding && gap(car, player) < 90;
+      const bike = car.kind === "bike";
+      const ahead = along(car, car.s + 3.1 + car.speed * 0.38);
       const leader = cars[car.next];
-      const headway = leader === car ? car.path.length : wrap(leader.s - car.s, car.path.length);
-      const slow = !clear(ahead.x, ahead.z, 1.03, true) ||
+      let headway = leader === car ? car.path.length : wrap(leader.s - car.s, car.path.length), pace = Math.max(0, leader.speed);
+      // One that is going round it comes back into the lane there: it stays where it is until then.
+      if (leader.link?.from === car.path && leader.link.lane === car.path && headway > car.path.length / 2) {
+        headway = wrap(leader.until - car.s, car.path.length);
+        pace = 0;
+      }
+      // The lanes of a network were drawn round what stands there.
+      const slow = (!net && !clear(ahead.x, ahead.z, bike ? 0.5 : 1.03, true)) ||
         (close && gap(ahead, player) < (driving ? 4.1 : 2.25)) ||
         headway < 6.5 + car.speed * 0.5;
       let speed = Math.max(0, Math.min(car.cruise, car.speed + dt * (slow ? -11 : 2.4)));
       const most = car.speed * car.speed / 10 + 2 * dt * car.speed + 1;
       let top = Infinity;
       if (survey) {
-        const bend = car.path.at(car.s + 4);
-        if (Math.cos(bend.yaw - car.yaw) < 0.99) { top = 3.5; }
-        top = Math.min(top, Math.sqrt(6 * Math.max(0, headway - 6) + leader.speed ** 2));
+        // About 2.5 m/s² sideways in a bend.
+        const bend = Math.acos(Math.min(1, Math.cos(along(car, car.s + 4).yaw - car.yaw)));
+        if (bend > 0.14) { top = Math.max(2.6, Math.sqrt(10 / bend)); }
+        const behind = net && leader.waited > LONGER && headway > BEHIND - 1 ? BEHIND : 6;
+        top = Math.min(top, Math.sqrt(6 * Math.max(0, headway - behind) + pace ** 2));
       }
-      const free = room(car, most, SPARE, true);
-      if (free < most) { top = Math.min(top, Math.sqrt(10 * Math.max(0, free - AHEAD + SPARE))); }
+      if (crossers.length && !car.link) { top = Math.min(top, Math.sqrt(5 * giveWay(car))); }
+      // One is about to back into its place: it stops beyond, those behind leave it the room.
+      const { hold } = car.path, parks = hold?.car === car;
+      let last = Infinity;
+      if (hold) {
+        last = wrap((parks ? hold.at : hold.from) - car.s, car.path.length);
+        if (last > car.path.length - 0.5) { last = 0; }
+        if (parks || last < 0.5 || (last < 40 && car.speed * car.speed <= 10 * last)) {
+          top = Math.min(top, Math.sqrt(5 * last));
+        }
+      }
+      const left = room(car, most + (net ? ROUND : 0), SPARE, true);
+      // From a car that stands on its lane it keeps the room to go round it.
+      const keep = net && blocker?.car && !car.link && !blocker.vx && !blocker.vz && left > ROUND - 1.2 ? ROUND : AHEAD - SPARE;
+      if (left < most + keep) { top = Math.min(top, Math.sqrt(10 * Math.max(0, left - keep))); }
       // Whoever has waited long enough is let across.
       let yields = NOBODY;
       for (const o of askers.values()) {
@@ -318,18 +592,39 @@ export function streetLife({ streets = [], parkX, parkZ, quayZ, clear, inRange, 
         }
       }
       car.yields = yields;
+      // A turn waits at its line until the way is free, but not for ever.
+      const { turn } = car;
+      let line = Infinity;
+      if (turn) {
+        line = wrap(turn.link.begin - car.s, car.path.length);
+        if (line > 40 || car.path.hold || turn.wait > LONGER) { car.turn = null; line = Infinity; }
+        else if (car.speed * car.speed > 5 * line - 8) {
+          if (clock > turn.look) { turn.look = clock + 0.2; turn.go = open(car, turn.link); }
+          if (!turn.go) { top = Math.min(top, Math.sqrt(5 * line)); }
+          if (speed < STILL) { turn.wait += dt; }
+        }
+      }
       speed = Math.min(speed, Math.max(top, car.speed - 11 * dt));
       car.held = slow || top < car.cruise;
       let step = dt * speed;
-      const left = room(car, step, 0.04, false);
-      if (left < step) { step = left; speed = step / dt; }
+      if (parks && last < step) { step = last; speed = step / dt; }
+      const rest = room(car, step, 0.04, false);
+      if (rest < step) { step = rest; speed = step / dt; }
+      if (line <= step + 0.02) {
+        if (open(car, turn.link)) { take(car, turn.link, Math.max(0, step - line)); step = 0; }
+        else { step = Math.min(step, line); speed = step / dt; turn.go = false; }
+      }
       car.speed = speed;
       car.waited = speed < STILL ? car.waited + dt : speed > 2.5 ? 0 : car.waited;
+      if (free && !car.link && car.waited > LONGER / 2 && !yields.length && !car.path.hold && !out && !(clock < car.look)) {
+        car.look = clock + 0.7;
+        pass(car);
+      }
       if (!speed) { continue; }
       const s = car.s + step;
-      const p = car.path.at(s);
-      if (ground) { p.y = ground(p.x, p.z); }
-      if (strikes?.(car, p.x, p.z, p.yaw, p.y) ||
+      const p = along(car, s);
+      if (ground) { p.y = level(car.path, s, p); }
+      if ((!net && strikes?.(car, p.x, p.z, p.yaw, p.y)) ||
           (close && gap(p, player) < (driving ? 4.6 : 2.95) && gap(p, player) < gap(car, player))) {
         car.speed = 0;
         car.held = true;
@@ -337,6 +632,8 @@ export function streetLife({ streets = [], parkX, parkZ, quayZ, clear, inRange, 
       }
       car.s = s;
       Object.assign(car, p);
+      if (car.link && s >= car.until) { car.link = null; }
+      car.away = Boolean(beyond(car, true));
     }
   }
 
@@ -441,9 +738,11 @@ export function streetLife({ streets = [], parkX, parkZ, quayZ, clear, inRange, 
         const o = spot.off - r;
         off = Math.min(off, o);
         if (o >= 0) { continue; }
-        let span = spans.find(q => q.lane === lane);
+        // Both ways of a narrow street are one lane.
+        const from = q => wrap(spot.s - q.s + lane.length / 2, lane.length) - lane.length / 2;
+        let span = spans.find(q => q.lane === lane && Math.abs(from(q)) < FAR);
         if (!span) { spans.push(span = { lane, from: m, to: m, s: spot.s, low: 0, high: 0 }); }
-        const d = wrap(spot.s - span.s + lane.length / 2, lane.length) - lane.length / 2;
+        const d = from(span);
         span.low = Math.min(span.low, d);
         span.high = Math.max(span.high, d);
         span.to = m;
@@ -469,6 +768,7 @@ export function streetLife({ streets = [], parkX, parkZ, quayZ, clear, inRange, 
   // Whether these lanes may be crossed in one go: [metres to stop at, why, the car in the way], from
   // where it stands (`on` the road) or from the last spot off it (`hold`).
   function judge(state, claims, at, spans, on, hold, end, speed, lag, r) {
+    const same = (a, b) => a.path === b.path && Math.abs(wrap(a.s - b.s + a.path.length / 2, a.path.length) - a.path.length / 2) < FAR;
     const marks = [], due = state.since && clock - state.since > PATIENCE;
     let bad = false, stopAt = Infinity;
     for (const span of spans) {
@@ -507,13 +807,13 @@ export function streetLife({ streets = [], parkX, parkZ, quayZ, clear, inRange, 
       marks.push({ path: lane, s: wrap(first, length), long, at: clock + t, leans });
     }
     if (on) {
-      state.claims.push(...marks.filter(o => claims.some(c => c.path === o.path)));
+      state.claims.push(...marks.filter(o => claims.some(c => same(c, o))));
       return [stopAt, stopAt < Infinity ? "traffic" : null, null];
     }
     state.go = !bad;
     if (!bad) {
       // The cars that stand for this crossing stand until it is over.
-      state.claims.push(...marks.filter(o => o.leans || claims.some(c => c.path === o.path)));
+      state.claims.push(...marks.filter(o => o.leans || claims.some(c => same(c, o))));
       return [Infinity, null, null];
     }
     if (hold < 0.5) { state.since ||= clock || 1e-6; }
@@ -524,13 +824,23 @@ export function streetLife({ streets = [], parkX, parkZ, quayZ, clear, inRange, 
     const near = r <= 3 ? roads.get(tile(x, z)) ?? NOBODY : lanes;
     return near.some(lane => {
       if ((x - lane.x) ** 2 + (z - lane.z) ** 2 > (lane.wide + r) ** 2) { return false; }
-      lane.beside(x, z, spot);
+      lane.beside(x, z, spot, Math.max(4, r + 2.2));
       return spot.off < r;
     });
   }
   // The unparked ends of a kerb, or the two ends of a painted zebra crossing.
   function atKerb(x, z) {
     return (!survey?.pavement || survey.pavement(x, z)) && !onRoad(x, z, BODY + KERB);
+  }
+  // Whether somebody can walk on from there, and does not stand between parked cars and the road.
+  function roomy(x, z) {
+    for (let i = 0; i < 8; i++) {
+      const u = Math.sin(i * Math.PI / 4), v = Math.cos(i * Math.PI / 4);
+      let d = 0.6;
+      while (d < 5 && clear(x + d * u, z + d * v, BODY) && atKerb(x + d * u, z + d * v)) { d += 0.6; }
+      if (d >= 5) { return true; }
+    }
+    return false;
   }
   const ways = [];
   for (const [[x, z], [u, v]] of crossings) {
@@ -561,7 +871,42 @@ export function streetLife({ streets = [], parkX, parkZ, quayZ, clear, inRange, 
     }
     return false;
   }
-  function stroll(dt, player, driving, people, talking, things) {
+  // Where somebody goes who cannot go on: where the way is open farthest, rather ahead than back, and
+  // off the road by the shortest way. They turn there and stop only where there is hardly any room.
+  function look(o, barred) {
+    const street = survey?.pavement && !survey.pavement(o.x, o.z), lost = onRoad(o.x, o.z, BODY + KERB);
+    const first = random() * 0.5;
+    let yaw = o.yaw + Math.PI, most = 0, room = 0;
+    for (let i = 0; i < 12; i++) {
+      const a = o.yaw + first + i * Math.PI / 6, u = Math.sin(a), v = Math.cos(a);
+      let far = 0, off = false;
+      if (barred(o, { x: o.x + 0.1 * u, z: o.z + 0.1 * v })) { continue; }
+      for (let d = 0.6; d < (lost ? 14 : 8) && !off; d += 0.6) {
+        const x = o.x + d * u, z = o.z + d * v, road = onRoad(x, z, BODY + KERB);
+        if (!clear(x, z, BODY) || (road && !lost) || (survey?.pavement && !street && !survey.pavement(x, z))) { break; }
+        far = d;
+        off = lost && !road;
+      }
+      const worth = off ? 50 - far : far * (lost ? 0.1 : 1.4 + Math.cos(a - o.yaw)) * (0.7 + 0.6 * random());
+      if (worth > most) { most = worth; yaw = a; room = far; }
+    }
+    o.yaw = yaw;
+    return room;
+  }
+  function stroll(dt, player, driving, people, talking) {
+    const held = player.passage ? [player.passage, ...doors] : [...doors];
+    // Whether something is in the way of a step to p. Whoever is too close to it already may step away.
+    const barred = (o, p, crossing = false) => !clear(p.x, p.z, BODY, false, null, { from: o, y: p.y }) ||
+      (!crossing && survey?.pavement && !survey.pavement(p.x, p.z) && survey.pavement(o.x, o.z)) ||
+      (!crossing && onRoad(p.x, p.z, BODY + KERB) && !onRoad(o.x, o.z, BODY + KERB)) ||
+      ((o.cross || displaced.size || crossers.length) && cars.some(car =>
+        Math.abs(p.x - car.x) < 4 && Math.abs(p.z - car.z) < 4 &&
+        reach(p.x, p.z, car) < Math.min(BODY + 0.1, reach(o.x, o.z, car)))) ||
+      gap(p, player) < Math.min(gap(o, player), driving ? 2.9
+        : player.r ? player.r + BODY : 0.92 + (player.reach || 0)) ||
+      held.some(({ spot, sector, who }) => who !== o && (gap(p, spot) < Math.min(0.78, gap(o, spot)) ||
+        sector.some(v => gap(p, v) < Math.min(BODY + 0.27, gap(o, v))))) ||
+      people.some(v => gap(p, v) < 0.78 && gap(p, v) < gap(o, v)) || crowded(o, p);
     neighbours.clear();
     for (const o of walkers) {
       const k = cell(o.x, o.z);
@@ -580,10 +925,15 @@ export function streetLife({ streets = [], parkX, parkZ, quayZ, clear, inRange, 
         o.yaw = Math.atan2(player.x - o.x, player.z - o.z);
         continue;
       }
+      if (o.busy) { continue; } // at the door of a car (real-trips.js)
       o.wait -= dt;
       if (o.wait > 0) { continue; }
       o.turn -= dt;
-      if (o.turn <= 0 && !o.cross) {
+      if (o.trail && gap(o, o.trail[0]) < (o.trip ? 0.05 : 0.3)) { // round a vehicle no corner is cut
+        o.trail.shift();
+        if (!o.trail.length) { o.trail = null; }
+      }
+      if (o.turn <= 0 && !o.cross && !o.trail) {
         o.turn = 3 + random() * 7;
         if (!o.way && random() < 0.45) {
           const way = ways.find(w => gap(w.a, o) < 8 && gap(w.b, o.origin) < 32);
@@ -592,11 +942,11 @@ export function streetLife({ streets = [], parkX, parkZ, quayZ, clear, inRange, 
         if (!o.path) {
           const d = gap(o.origin, o);
           if (d > 19) { o.yaw = Math.atan2(o.origin.x - o.x, o.origin.z - o.z); }
-          o.yaw += random() * 1.6 - 0.8;
+          if (survey?.pavement) { look(o, barred); } else { o.yaw += random() * 1.6 - 0.8; }
         }
         if (random() < 0.32) { o.wait = 0.8 + random() * 2; continue; }
       }
-      const step = dt * o.speed;
+      const step = o.trip && o.trail ? Math.min(dt * o.speed, gap(o, o.trail[0])) : dt * o.speed;
       if (o.way) {
         if (gap(o, o.aim) < 0.3) {
           if (o.aim === o.way.a) { o.aim = o.way.b; }
@@ -604,34 +954,26 @@ export function streetLife({ streets = [], parkX, parkZ, quayZ, clear, inRange, 
         }
         if (o.way) { o.yaw = Math.atan2(o.aim.x - o.x, o.aim.z - o.z); }
       }
+      if (o.trail) { o.yaw = Math.atan2(o.trail[0].x - o.x, o.trail[0].z - o.z); }
       const s = o.s + step * o.sign;
       const p = o.path ? o.path.at(s) : { x: o.x + step * Math.sin(o.yaw), z: o.z + step * Math.cos(o.yaw) };
-      const crossingNow = o.way && o.aim === o.way.b;
+      const crossingNow = o.trail || (o.way && o.aim === o.way.b);
       const nearRoad = onRoad(p.x, p.z, BODY + KERB + 0.45);
       o.cross = nearRoad || Boolean(crossingNow);
       if (crossingNow) {
-        const signal = crossing(o, [o, o.aim], { speed: o.speed });
+        const signal = crossing(o, [o, ...(o.trail || [o.aim])], { speed: o.speed });
         if (signal.metres < step && signal.why === "traffic") { continue; }
       }
       const outside = !o.way && !spots && !survey && !o.path && !o.roaming && p.z > quayZ + 7 &&
         (Math.abs(p.x) > parkX - 1 || p.z > parkZ - 1);
       if (ground) { p.y = ground(p.x, p.z); }
-      if (outside || !clear(p.x, p.z, BODY, false, null, { from: o, y: p.y }) ||
-          (!crossingNow && survey?.pavement && !survey.pavement(p.x, p.z) &&
-            survey.pavement(o.x, o.z)) ||
-          (nearRoad && !crossingNow && onRoad(p.x, p.z, BODY + KERB)
-            && !onRoad(o.x, o.z, BODY + KERB)) ||
-          ((o.cross || displaced.size) && cars.some(car =>
-            Math.abs(p.x - car.x) < 4 && Math.abs(p.z - car.z) < 4 &&
-            reach(p.x, p.z, car) < Math.min(BODY + 0.1, reach(o.x, o.z, car)))) ||
-          gap(p, player) < Math.min(dist, driving ? 2.9
-            : player.r ? player.r + BODY : 0.92 + (player.reach || 0)) ||
-          things.some(v => Math.abs(p.x - v.x) < v.w + v.d + BODY &&
-            gap(p, v) < far(v.w, v.d) + BODY && gap(p, v) < gap(o, v)) ||
-          (player.passage && (gap(p, player.passage.spot) < 0.78 ||
-            player.passage.sector.some(v => gap(p, v) < BODY + 0.27))) ||
-          people.some(v => gap(p, v) < 0.78 && gap(p, v) < gap(o, v)) ||
-          crowded(o, p)) {
+      if (outside || barred(o, p, crossingNow)) {
+        if (o.trail) { // somebody passes: try again, then give the way up
+          o.wait = 0.25;
+          o.tries = (o.tries || 0) + 1;
+          if (o.tries > 12) { o.trail = null; }
+          continue;
+        }
         if (crossingNow && !atKerb(o.x, o.z)) {
           o.way = { a: o.way.b, b: o.way.a };
           o.aim = o.way.b;
@@ -640,8 +982,8 @@ export function streetLife({ streets = [], parkX, parkZ, quayZ, clear, inRange, 
         }
         o.sign *= -1;
         o.way = null;
-        o.yaw += Math.PI * (0.72 + random() * 0.56);
-        o.wait = 0.3 + random() * 0.7;
+        if (o.path) { o.yaw += Math.PI; }
+        if (o.path || look(o, barred) < 1.5) { o.wait = 0.3 + random() * 0.7; }
         continue;
       }
       o.yaw = Math.atan2(p.x - o.x, p.z - o.z);
@@ -652,13 +994,13 @@ export function streetLife({ streets = [], parkX, parkZ, quayZ, clear, inRange, 
     }
     visible.sort((a, b) => a.far - b.far);
   }
-  return { cars, walkers, visible, displaced, release, crossing, onRoad,
-    step(dt, player, driving, people, talking, showPeople = true, rejoin, things = NOBODY) {
+  return { cars, walkers, visible, displaced, lanes, doors, release, enter, along, crossing, onRoad, passer, join,
+    step(dt, player, driving, people, talking, showPeople = true, rejoin) {
     if (dt > 0 && cars.length) {
       gather(player, driving, people, talking, showPeople);
       traffic(dt, player, driving, showPeople, rejoin);
     }
-    if (showPeople) { stroll(dt, player, driving, people, talking, things); }
+    if (showPeople) { stroll(dt, player, driving, people, talking); }
   } };
 }
 

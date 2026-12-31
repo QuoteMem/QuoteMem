@@ -467,6 +467,16 @@ export function treeTexts(dir) {
   const gone = (error) => {
     if (error.code !== 'ENOENT') throw error;
   };
+  // Windows refuses to open a file that is being removed until its last handle closes.
+  const settled = (file) => {
+    for (const end = Date.now() + HANG_MS; ;) {
+      try { return fs.readFileSync(file, 'utf8'); } catch (error) {
+        if (error.code === 'ENOENT') return null;
+        if (!['EPERM', 'EBUSY'].includes(error.code) || Date.now() > end) throw error;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
+      }
+    }
+  };
   const walk = (folder) => {
     let entries = [];
     try { entries = fs.readdirSync(folder, { withFileTypes: true }); } catch (error) { gone(error); return; }
@@ -474,7 +484,8 @@ export function treeTexts(dir) {
       const file = path.join(folder, entry.name);
       if (entry.isDirectory()) walk(file);
       else if (entry.isFile()) {
-        try { out.push({ file, text: fs.readFileSync(file, 'utf8') }); } catch (error) { gone(error); }
+        const text = settled(file);
+        if (text !== null) out.push({ file, text });
       }
     }
   };

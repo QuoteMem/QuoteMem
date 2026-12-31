@@ -1,4 +1,5 @@
 import * as THREE from "./three.js";
+import "./real-way.js";
 
 const stipple = "fract(dot(floor(gl_FragCoord.xy), vec2(0.75488, 0.56984)))";
 
@@ -15,9 +16,11 @@ export const LEAF_CLEARANCE = /* glsl */ `
     if (fade > ${stipple}) { discard; }
   }`;
 
+const CORNERS = [[-1, -1], [-1, 1], [0, -1], [0, 1], [1, -1], [1, 1]];
+
 /* The edge of a walk in map metres. The district faces the site's axes.
    A survey can be offset and turned inside it. */
-export function boundary({ bounds, grid, limits, x = 0, z = 0, turn = 0 }) {
+export function boundary({ bounds, grid, limits, ways = null, x = 0, z = 0, turn = 0 }) {
   const rect = bounds || limits || [grid.x0, grid.z0,
     grid.x0 + grid.nx * grid.cell, grid.z0 + grid.nz * grid.cell];
   const [left, top, right, bottom] = rect;
@@ -25,20 +28,44 @@ export function boundary({ bounds, grid, limits, x = 0, z = 0, turn = 0 }) {
   function site(u, v) {
     return { x: x + c * u + s * v, z: z + c * v - s * u };
   }
-  function distance(a, b, radius = 0, depth = radius) {
-    const u = (a - x) * c - (b - z) * s, v = (b - z) * c + (a - x) * s;
+  function boxDistance(u, v, radius, depth) {
     return Math.min(u - left - radius, right - u - radius, v - top - depth, bottom - v - depth);
   }
+  function distance(a, b, radius = 0, depth = radius) {
+    const u = (a - x) * c - (b - z) * s, v = (b - z) * c + (a - x) * s;
+    const d = boxDistance(u, v, radius, depth);
+    return ways ? Math.max(d, ways.distance(u, v, radius, depth)) : d;
+  }
   function fits(body, a, b, yaw) {
-    const l = Math.abs(Math.cos(yaw - turn)), w = Math.abs(Math.sin(yaw - turn));
-    return distance(a, b, l * body.w + w * body.d, w * body.w + l * body.d) > 0;
+    if (!ways) {
+      const l = Math.abs(Math.cos(yaw - turn)), w = Math.abs(Math.sin(yaw - turn));
+      return distance(a, b, l * body.w + w * body.d, w * body.w + l * body.d) > 0;
+    }
+    const u = (a - x) * c - (b - z) * s, v = (b - z) * c + (a - x) * s;
+    const alpha = yaw - turn, ca = Math.cos(alpha), sa = Math.sin(alpha);
+    for (let i = 0; i < CORNERS.length; i++) {
+      const lx = CORNERS[i][0] * body.w, lz = CORNERS[i][1] * body.d;
+      const pu = u + lx * ca + lz * sa, pv = v + lz * ca - lx * sa;
+      if (Math.max(boxDistance(pu, pv, 0, 0), ways.distance(pu, pv, 0, 0)) <= 0) { return false; }
+    }
+    return true;
   }
   function inside(a, b, r) {
     const u = (a - x) * c - (b - z) * s, v = (b - z) * c + (a - x) * s;
-    return site(Math.min(right - r, Math.max(left + r, u)),
-      Math.min(bottom - r, Math.max(top + r, v)));
+    const bu = Math.min(right - r, Math.max(left + r, u));
+    const bv = Math.min(bottom - r, Math.max(top + r, v));
+    if (!ways) { return site(bu, bv); }
+    const bd = boxDistance(u, v, r, r);
+    const wn = ways.nearestInside(u, v, r);
+    if (bd >= 0 || wn.margin >= 0) { return site(u, v); }
+    return (u - wn.u) ** 2 + (v - wn.v) ** 2 < (u - bu) ** 2 + (v - bv) ** 2
+      ? site(wn.u, wn.v) : site(bu, bv);
   }
-  return { bounds: rect, cut: Boolean(limits), distance, site, fits, inside };
+  return {
+    bounds: rect, cut: Boolean(limits), ways,
+    edgeIntervals: ways ? ways.edgeIntervals : null,
+    distance, site, fits, inside,
+  };
 }
 
 // A printed skyline on the panels closing unfinished streets.
@@ -120,10 +147,11 @@ function passPanel(shader) {
 
 // Front faces look into the walk. An eye above or behind the limit can
 // still see the walker. Where roads continue, paint the limit on the road.
-export function markEdge(outline, ground, streetLevel) {
+// `mouths`, in the outline's own metres: dark openings the traffic comes from (real-roads.js).
+export function markEdge(outline, ground, streetLevel, mouths = []) {
   const [x, z, u, v] = outline.bounds;
   const corners = [[x, z], [u, z], [u, v], [x, v]];
-  const positions = [], uv = [], indices = [];
+  const positions = [], uv = [], indices = [], shade = [];
   for (let i = streetLevel ? 0 : 1; i < 4; i++) {
     const [a, b] = corners[i], [c, d] = corners[(i + 1) % 4];
     const length = Math.hypot(c - a, d - b);
@@ -134,34 +162,53 @@ export function markEdge(outline, ground, streetLevel) {
     }
     const quad = k => indices.push(k, k + 2, k + 1, k + 1, k + 2, k + 3);
     if (streetLevel) {
-      const height = j => {
-        const t = Math.max(0, Math.min(count, j)) / count;
-        const e = Math.max(x + 0.3, Math.min(u - 0.3, a + (c - a) * t));
-        const f = Math.max(z + 0.3, Math.min(v - 0.3, b + (d - b) * t));
+      const heightAt = t => {
+        const n = Math.max(0, Math.min(1, t));
+        const e = Math.max(x + 0.3, Math.min(u - 0.3, a + (c - a) * n));
+        const f = Math.max(z + 0.3, Math.min(v - 0.3, b + (d - b) * n));
         return streetLevel(e, f);
       };
-      for (let j = 0; j <= count; j++) {
-        const t = j / count, p = point(t, 0);
-        const h = j && j < count ? (height(j - 1) + 2 * height(j) + height(j + 1)) / 4
-          : height(j);
+      const cuts = outline.edgeIntervals?.(a, b, c, d) ?? []; // where a way leaves, nothing closes the street
+      const open = t => cuts.some(([from, to]) => t > from && t < to);
+      const stops = Array.from({ length: count + 1 }, (_, j) => [j / count, 1]).filter(([t]) => !open(t));
+      for (const m of mouths) {
+        if (m.nx * nx + m.nz * nz > -0.5) { continue; }
+        const middle = ((m.x - a) * (c - a) + (m.z - b) * (d - b)) / length / length;
+        const from = middle - m.half / length, to = middle + m.half / length;
+        if (cuts.some(([t0, t1]) => t0 < to && t1 > from)) { continue; }
+        for (const s of stops) { if (Math.abs(s[0] - middle) < to - middle) { s[1] = 0; } }
+        stops.push([from, 1], [from, 0], [to, 0], [to, 1]);
+      }
+      for (const [from, to] of cuts) { stops.push([from, 1], [to, 1, true]); }
+      stops.sort(([j], [k]) => j - k);
+      let start = positions.length / 3;
+      for (const [t, light, anew] of stops) {
+        const p = point(t, 0), dt = 1 / count;
+        const h = t > dt / 2 && t < 1 - dt / 2
+          ? (heightAt(t - dt) + 2 * heightAt(t) + heightAt(t + dt)) / 4 : heightAt(t);
         const s = t * Math.round(length / 10);
-        const k = positions.length / 3;
+        const k = positions.length / 3, dark = light || 0.035;
+        if (anew) { start = k; }
         positions.push(p.x, h - 1.2, p.z, p.x, h + 2.52, p.z);
+        shade.push(dark, dark, dark, dark, dark, dark);
         uv.push(s, -0.45, s, 1);
         if (!outline.cut) {
-          if (j) { quad(k - 2); }
+          if (k > start) { quad(k - 2); }
           continue;
         }
         // A survey can end between paving triangles. Cap the seam from both
-        // sides, with mitred corners for the view back towards the street.
+        // sides, with mitred corners for the view back towards the street. Beside a way on it ends flush.
+        const apron = Math.min(1, length / 6 * cuts.reduce((m, [from, to]) =>
+          Math.min(m, Math.abs(t - from), Math.abs(t - to)), Infinity));
+        const skew = (1 - 2 * t) * apron;
         const foot = inset => outline.site(
-          a + (c - a) * t + inset * (nx + nz * (1 - 2 * t)),
-          b + (d - b) * t + inset * (nz - nx * (1 - 2 * t)));
-        const inner = foot(1.4), outer = foot(-6);
+          a + (c - a) * t + inset * (nx + nz * skew), b + (d - b) * t + inset * (nz - nx * skew));
+        const inner = foot(1.4 * apron), outer = foot(-6 * apron);
         positions.push(inner.x, h - 0.21, inner.z, p.x, h - 0.17, p.z,
-          p.x, h + 0.1, p.z, outer.x, h + 0.32, outer.z);
+          p.x, h + 0.1 * apron, p.z, outer.x, h + 0.32 * apron, outer.z);
+        shade.push(...Array(12).fill(1));
         uv.push(s, 0.08, s, 0.08, s, 0.13, s, 0);
-        if (j) {
+        if (k > start) {
           for (const n of [k, k + 2, k + 4]) {
             indices.push(n - 6, n, n - 5, n - 5, n, n + 1);
           }
@@ -182,11 +229,15 @@ export function markEdge(outline, ground, streetLevel) {
   }
   const geometry = new THREE.BufferGeometry();
   geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
-  if (streetLevel) { geometry.setAttribute("uv", new THREE.Float32BufferAttribute(uv, 2)); }
+  if (streetLevel) {
+    geometry.setAttribute("uv", new THREE.Float32BufferAttribute(uv, 2));
+    geometry.setAttribute("color", new THREE.Float32BufferAttribute(shade, 3));
+  }
   geometry.setIndex(indices);
   geometry.computeVertexNormals();
   const material = new THREE.MeshStandardMaterial({
     color: streetLevel ? 0xffffff : 0xffbd36, map: streetLevel ? skyline() : null,
+    vertexColors: Boolean(streetLevel),
     roughness: 0.84, alphaHash: true, opacity: 0,
   });
   if (streetLevel) { material.onBeforeCompile = passPanel; }

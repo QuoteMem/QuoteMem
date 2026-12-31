@@ -4,6 +4,53 @@ All notable changes to QuoteMem are listed here. Dates are UTC.
 
 ## Unreleased
 
+## 0.8.2 - 2026-12-31
+
+**Company that walks about, tracks in the snow, and keys as in other games.**
+
+- In Free walk, the people and pets from your memories no longer stand
+  around you all the time. They come to greet you, then stroll nearby,
+  stop, and talk with each other. Someone you walk up to waits for you.
+- A car that waits in the traffic has a driver, who used to vanish when you
+  took it. Now you open the door and ask, they answer, get out and walk
+  off to the pavement, and then you get in. Press F again to hurry it all
+  along.
+- Your car no longer gets stuck in the middle of a square. The memories'
+  tables and signs, which are out of sight in Free walk, still blocked it.
+  It can always pull away from what it stands close to, people before it
+  step aside, and a hint says when something holds it.
+- Your car knocks bicycles over. Before, they stopped it like a wall.
+- A car that brushes a wall or the edge of the road slides on along it.
+  Before, it stopped dead.
+- In a real place the traffic now uses the whole district, where it used to
+  go round and round on a few straight stretches. The streets have several
+  lanes. Cars change lanes, turn at junctions, give way, go round one that
+  stands in the road, and drive out of the district and back in. The lanes
+  follow open street data by IGN, so cars stay off the square and off the
+  walks under its trees.
+- In Lyon a road now leads from Place Bellecour across the Saône and up
+  the hill to the basilica of Fourvière, about 2 km. Walk, ride or drive
+  up. It follows the real streets and slopes from open data by IGN.
+- Now and then somebody in the street gets into a parked car, or onto a
+  bicycle, and joins the traffic. Drivers pull over, park and walk on.
+- People in the street turn to where the way is open, where they used to
+  turn back and forth on one spot.
+- In snowy Lyon, shoes, paws, tyres and bicycles leave tracks. Falling
+  snow slowly fills them in.
+- The car you drive keeps the snow on its roof, bonnet and boot.
+- The dark dotted line at the far end of the headlights is gone.
+- Houses in Lyon look whole from every side. Many walls could only be seen
+  from inside the house, so the backs of the pavilions on Place Bellecour
+  were missing. They stand now, with windows, doors and a cornice.
+- The keys of Free walk now follow the games most people know. V switches
+  between first and third person. F gets into and out of a car or a
+  bicycle, and E does everything else nearby. Either key does both. Space
+  brakes at the wheel. H brings your car, which was V before.
+- In the desktop app's window, hold Ctrl to crouch. C works everywhere.
+- Removing a phone closes its open connections at once again. It always
+  lost access immediately, but a connection in use could stay open for a
+  moment.
+
 ## 0.8.1 - 2026-12-31
 
 **Clear the sample memories on Windows, and use any chat service in the demo.**

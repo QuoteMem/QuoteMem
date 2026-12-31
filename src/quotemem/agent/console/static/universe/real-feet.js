@@ -11,7 +11,8 @@
    createFeet(figure) → feet; figure: {person (Rocketbox's skeleton in its first pose), mixer, actions, walks,
      steps, gait, posture}. feet.step(dt, legs, at, floor): one step of all its clips, then its feet.
      at: {x, y, z, yaw, slope} in metres, or null where no ground holds it.
-     A mapped slope gives the rise per metre in x and z. The town has floor(x, z) for kerbs. */
+     A mapped slope gives the rise per metre in x and z. The town has floor(x, z) for kerbs.
+     figure.tread(foot), if there is one, hears of every foot that comes down: {ball, heel, level, side}. */
 
 import * as THREE from "./three.js";
 import { strideStart } from "./real-gait.js";
@@ -177,7 +178,7 @@ export function createFeet(figure) {
     b, side, outward: side ? -1 : 1,                 // (across, its own side is this way)
     down: true, x: 0, z: 0, twist: 0,                // how far it is off the recording (m, in the figure's own axes; rad)
     from: { x: 0, z: 0, twist: 0 }, lead: { x: 0, z: 0, twist: 0 }, // where that was when it was lifted, and where it goes
-    part: 0, next: 0, early: false,                  // of its way through the air; cycles left; down before the gait says so
+    part: 0, next: 0, early: false, fell: false,     // of its way through the air; cycles left; down before the gait says so; just now
     reach: 0.3, above: 0, bent: 0,                   // m before the body where it came down last; cm over the ground; its knee (rad)
     level: 0, ball: { x: 0, z: 0 }, heel: { x: 0, z: 0 }, // the ground it is on, and where it was drawn last (m)
     to: v3(), size: 0, roll: quat(), rolls: false,   // where its ankle goes (cm), the leg's length for it, and the heel's way up
@@ -189,7 +190,7 @@ export function createFeet(figure) {
   let poses;
   moved.push(root.quaternion);
   const given = moved.map((o) => o.clone()); // what the clips gave them: a mixer writes only what changes
-  let held = false; let known = false; let idle = true;
+  let held = false; let known = false; let idle = true; let flew = false;
   let low = 0; let late = 0; // how far the hips are down for a foot (cm), and the body behind the ground under it (m)
   const last = { x: 0, y: 0, z: 0, yaw: 0 }; const ahead = { x: 0, z: 0 };
   const spot = v3(); const aim = v3(); const v = v3(); const q = quat(); const p = quat(); const calf = quat();
@@ -249,8 +250,9 @@ export function createFeet(figure) {
       for (const f of feet) {
         Object.assign(f, { down: true, x: 0, z: 0, twist: 0 }); Object.assign(f.lead, { x: 0, z: 0, twist: 0 });
         f.level = put(f, f.b.ball, last, floor); f.bent = knee(f.b, f.b.ankle.distanceTo(f.b.hip));
+        if (flew) { figure.tread?.(f); }
       }
-      idle = false;
+      idle = flew = false;
     }
     const c = cos(at.yaw); const n = sin(at.yaw); let sink = 0; let done = true;
     const dx = tilted ? at.slope.x * c - at.slope.z * n : 0;
@@ -287,7 +289,7 @@ export function createFeet(figure) {
         f.early = own > walked; f.part += max(own, walked);
         // A low heel can touch in the last frame before the recorded landing.
         if (f.part >= 1 || (goes && f.next <= was - f.next && f.above * s <= LIFT[0])) {
-          f.down = true; f.reach = b.ball.z * s;
+          f.down = f.fell = true; f.reach = b.ball.z * s;
         }
       }
       const { part } = f; const stays = f.down ? 1 : 1 - smooth(part / (LEAVE[0] * goes + LEAVE[1] * (1 - goes)));
@@ -357,6 +359,7 @@ export function createFeet(figure) {
         sink = max(sink, min(SINK / s, b.hip.y + late / s - f.to.y - deep));
       }
       if (!f.down || f.x || f.z || f.twist || f.level !== level) { done = false; }
+      if (f.fell) { f.fell = false; figure.tread?.(f); }
     }
     low += (sink - low) * (1 - exp(-GIVE * dt));
     if (abs(late) < 1e-4) { late = 0; }
@@ -426,6 +429,7 @@ export function createFeet(figure) {
         moved.forEach((o, i) => given[i].copy(o));
         held = true;
       }
+      flew ||= Boolean(air);
       if (at && !(pose?.depth >= 1)) { hold(dt, at, legs, floor); }
       else { known = false; }
       if (air?.recovery) { tumble(air); }

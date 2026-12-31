@@ -16,9 +16,11 @@ export function createStance() {
     get reach() { return this.scale * 0.78 * this.prone; },
     get standing() { return HEAD * this.scale; },
     get speed() { return this.scale * (1.12 - 0.68 * this.prone); },
-    toggle(kind) {
+    // `on`: a key held down asks for it outright. Let go, it takes back only what it asked for.
+    toggle(kind, on) {
       const to = kind === "prone" ? 2 : 1;
-      this.want = this.want === to ? 0 : to;
+      if (on === false && this.want !== to) { return; }
+      this.want = (on ?? this.want !== to) ? to : 0;
       this.blocked = false;
     },
     reset() {

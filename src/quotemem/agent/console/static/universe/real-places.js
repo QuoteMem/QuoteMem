@@ -6,8 +6,10 @@ import { t, onLang, number, getLang } from "./i18n.js";
 import { reloadLook } from "./skin.js";
 import { placeModels } from "./real-place-models.js";
 import { placeFrame, framePack, sharedFrame } from "./place-frame.js";
+import { LYON_WAY } from "./real-way-lyon.js";
 
 const LYON = "lyon-bellecour";
+export const PLACE_WAYS = Object.freeze({ [LYON]: Object.freeze([LYON_WAY]) });
 const HOME = "waterfront";
 const LYON_CENTER = { lat: 45.7578, lon: 4.8327, radius: 120 }; // the gravel of Place Bellecour
 // The waterfront is not a real place: the city view draws it around latitude 0, longitude 0.

@@ -242,7 +242,11 @@ test('queue: concurrent writers in several processes, FIFO per writer, dedupe by
     const settings = { stateDir: ${JSON.stringify(stateDir)}, userId: 'quei', url: 'http://127.0.0.1:9' };
     const q = new DiskQueue(settings, { warn() {}, warnOnce() {}, debug() {} });
     for (let i = 0; i < 20; i += 1) {
-      q.enqueue(buildJobs(settings, 'test:W${n}', i, i, [{ role: 'user', content: 'w${n} ' + i, timestamp: 1 }]));
+      const jobs = buildJobs(settings, 'test:W${n}', i, i, [{ role: 'user', content: 'w${n} ' + i, timestamp: 1 }]);
+      // On a loaded computer its turn may not come in time. A hook then tries again later.
+      for (let queued = false; !queued;) {
+        try { q.enqueue(jobs); queued = true; } catch (error) { if (error.code !== 'EBUSY') throw error; }
+      }
     }
   `;
   const codes = await Promise.all([0, 1, 2, 3, 4, 5].map((n) => runChild(writer(n))));

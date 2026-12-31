@@ -2,21 +2,23 @@
    The very same walking recording, sampled around one stride, drives all copies. */
 import * as THREE from "./three.js";
 import * as SkeletonUtils from "./three-skeleton-utils.js";
+import { ADULTS } from "./figure-cast.js";
 import { DYED, fabric } from "./real-people.js";
 import { posed } from "./real-seat.js";
 
 const SAMPLES = 12;
 
+const SPARE = 4; // more of each figure who may join the walkers in one view
+
 // Both the full rig and the distant copies use this assignment, even as people move.
+export function dressWalker(o, pick, slot, heightScale = 1) {
+  return Object.assign(o, { pick, dye: fabric(pick, slot), facing: o.yaw, heightScale,
+    look: pick + slot * ADULTS.length, footfall: 0, weight: 0 });
+}
 export function dressWalkers(walkers, outfits) {
   for (const [i, o] of walkers.entries()) {
     const { pick, slot = 0 } = outfits[i % outfits.length];
-    o.pick = pick;
-    o.dye = fabric(pick, (slot + Math.floor(i / outfits.length)) % 4);
-    o.facing = o.yaw;
-    o.heightScale = 0.95 + (i * 7 % 10) * 0.01;
-    o.footfall = 0;
-    o.weight = 0;
+    dressWalker(o, pick, (slot + Math.floor(i / outfits.length)) % 4, 0.95 + (i * 7 % 10) * 0.01);
   }
 }
 
@@ -101,10 +103,11 @@ export function procession({ camera, site, map, shadow, figures, walkers, crowd,
     return mesh;
   }
   const shade = copies(new THREE.PlaneGeometry(0.83, 0.8).rotateX(-Math.PI / 2),
-    shadow, walkers.length);
+    shadow, walkers.length + SPARE * figures.length);
   const batches = figures.map(({ source, idle, walk, gait, pick }) => {
     const geometry = poses(source, idle, walk, gait);
-    const mesh = copies(geometry, paint, Math.ceil(walkers.length / figures.length));
+    const room = Math.ceil(walkers.length / figures.length) + SPARE;
+    const mesh = copies(geometry, paint, room);
     mesh.receiveShadow = true;
     const attribute = n => new THREE.InstancedBufferAttribute(new Float32Array(mesh.count * n), n);
     const top = attribute(4), legs = attribute(3);
@@ -112,13 +115,18 @@ export function procession({ camera, site, map, shadow, figures, walkers, crowd,
     const frames = attribute(4);
     geometry.setAttribute("walkFrames", frames);
     mesh.morphTargetInfluences = new Float32Array(SAMPLES);
-    return { mesh, top, legs, frames, pick, length: gait.strides[0].length };
+    return { mesh, room, top, legs, frames, pick, length: gait.strides[0].length };
   });
   const byPick = new Map(batches.map(batch => [batch.pick, batch]));
-  for (const o of walkers) {
+  const all = [];
+  // Somebody who comes later has a copy too, once there is one of their figure.
+  function join(o) {
     o.batch = byPick.get(o.pick);
+    if (!o.batch) { return; }
     o.stride = o.batch.length * o.heightScale;
+    all.push(o);
   }
+  walkers.forEach(join);
   function draw(dt, ground, opacity, reduced) {
     group.visible = opacity > 0;
     if (!opacity) { return; }
@@ -126,10 +134,10 @@ export function procession({ camera, site, map, shadow, figures, walkers, crowd,
     frustum.setFromProjectionMatrix(view.multiply(site.matrixWorld));
     eye.setFromMatrixPosition(camera.matrixWorld).applyMatrix4(matrix.copy(site.matrixWorld).invert());
     for (const mesh of group.children) { mesh.count = 0; }
-    for (const o of walkers) {
-      const { mesh, top, legs, frames } = o.batch;
+    for (const o of all) {
+      const { mesh, room, top, legs, frames } = o.batch;
       const alpha = opacity * (1 - (o.rig?.shown ?? 0));
-      if (alpha <= 0) { continue; }
+      if (alpha <= 0 || o.seat || o.away || mesh.count === room) { continue; }
       // Reuse the actual surface tested by the step, even during a held picture.
       const at = o.footing;
       const y = at && at.x === o.x && at.z === o.z ? at.y : ground(o.x, o.z);
@@ -171,7 +179,7 @@ export function procession({ camera, site, map, shadow, figures, walkers, crowd,
       topColour.needsUpdate = legsColour.needsUpdate = walkFrames.needsUpdate = true;
     }
   }
-  return { group, draw, dispose() {
+  return { group, draw, join, dispose() {
     group.removeFromParent();
     for (const mesh of group.children) { mesh.geometry.dispose(); mesh.dispose(); }
     paint.dispose();

@@ -4,12 +4,16 @@ import { dressFir } from "./real-fir.js";
 import { SNOW } from "./real-budget.js";
 import { CELL } from "./real-map.js";
 import { gridAdd, gridAt } from "./real-twin.js";
+import { DESIGNS, PARTS } from "./real-cars.js";
+import { BIKE } from "./real-bikes.js";
+import { createTracks } from "./real-tracks.js";
 
 const { sin, cos, PI, hypot, floor, max, min } = Math;
 const TAU = 2 * PI;
 const HEIGHT = 17.75;
 const PITCH = 8.1 * PI / 180;
 const RADIUS = 4.65;
+const PACE = 1.35; // m/s, a walker's
 const eveningAt = lit => 1 - THREE.MathUtils.smoothstep(lit.elevation, -2, 10);
 
 // The people occupy the middle. Keep the star below the top and the base above
@@ -92,6 +96,7 @@ function frost(sh, uniform) {
   }
   sh.fragmentShader = `
     #define QM_CHRISTMAS
+    #define QM_CHROME ${PARTS.indexOf("chrome")}
     uniform sampler2D uDrift, uStreet;
     uniform vec4 uBounds;
     uniform float uMetre, uEvening, uSnowLight;
@@ -115,8 +120,13 @@ function frost(sh, uniform) {
         float tread = (0.3+0.7*qmLoose)*(1.0-smoothstep(0.02,0.31,dust));
         layer = smoothstep(0.1,0.63,slope)*(1.0-0.12*tread)*(1.0-0.91*street.r);
       #endif
+      #ifdef QM_WAY_WEAR
+        layer *= 1.0 - 0.88 * vWayWear;
+      #endif
       #ifdef QM_PAINTS
-        layer *= gl_FrontFacing && vWho < 0.0 ? 0.94 : 0.0;
+        // Whoever drives has wiped the windows. The snow stays on the panels and the bumpers.
+        bool outside = qp < 2 || (qp == QM_CHROME && abs(vFrom.x) > 1.4);
+        layer *= gl_FrontFacing && (vWho < 0.0 || outside) ? 0.94 : 0.0;
       #endif
       vec3 snow = mix(vec3(0.65,0.77,0.87),vec3(0.61,0.73,0.92),uEvening);
       snow *= 0.86 + 0.18*dust + 0.12*drift;
@@ -342,7 +352,7 @@ function winterStreets({ plan, camera, group, paving }, lamps, keep, uniform) {
     ctx.fillRect(x-r,z-r,r*2,r*2);
   }
   for (const [x, n] of lamps) { pool(x, -n, 10, 0.88); }
-  const toPack = group.matrix.clone().invert();
+  const toPack = uniform.uPack.value.copy(group.matrix).invert();
   const pack = (x,z) => new THREE.Vector3(x,0,z).applyMatrix4(toPack);
   return ({ routes, kerbs }) => {
     for (const path of routes) {
@@ -415,7 +425,7 @@ export function createSeason({ site, stage, M, keep, plazaR, bakeHidden }) {
     uDrift: { value: noise }, uSeconds: { value: 0 }, uSnowLight: { value: 1 },
     uEvening: { value: 0 }, uMetre: { value: M }, uPixels: { value: 1000 },
     uEye: { value: new THREE.Vector3() }, uFir: { value: new THREE.Vector2(1e4, 1e4) },
-    uCount: { value: 0 },
+    uCount: { value: 0 }, uPack: { value: new THREE.Matrix4() },
     uCars: { value: Array.from({ length: 24 }, () => new THREE.Vector3()) },
   };
   const root = new THREE.Group();
@@ -424,7 +434,56 @@ export function createSeason({ site, stage, M, keep, plazaR, bakeHidden }) {
   bakeHidden.push(root);
   const snow = flurry(keep, uniform, rand);
   root.add(snow);
+  const tracks = createTracks(keep, uniform);
+  root.add(...tracks.meshes);
+  const turned = new THREE.Quaternion(), spots = [new THREE.Vector3(), new THREE.Vector3()];
+  // a figure of the memories stands in the turned frame of the view, not in the site's
+  function drive(car) { // the user's own car: the traffic keeps to the lanes it has cleared
+    const { at, lock } = car, { arches, tyre } = DESIGNS[car.design];
+    const c = cos(at.yaw), s = sin(at.yaw), wheels = car.wheels ??= [{}, {}, {}, {}];
+    wheels.forEach((wheel, i) => {
+      const front = i > 1, side = i % 2 ? tyre.z : -tyre.z, along = arches[front ? 1 : 0].x;
+      if (at.motion) { tracks.lift(wheel); return; }
+      const x = at.x + along*c + side*s, z = at.z - along*s + side*c;
+      const y = car.ground ? car.ground(x, z) : at.y || 0;
+      tracks.roll(wheel, x, y, z, at.yaw + (front ? lock : 0), tyre.half*2);
+    });
+  }
+  const inSite = (p, k) => spots[k].set(p.x, 0, p.z).applyQuaternion(turned.copy(site.quaternion).invert());
   return {
+    // a shoe that came down (real-feet.js)
+    tread({ ball, heel, level, side }, turnedFrame = false) {
+      if (turnedFrame) { ball = inSite(ball, 0); heel = inSite(heel, 1); }
+      tracks.step(ball, heel, level, side ? -1 : 1);
+    },
+    // a walker's last steps before the picture opened, from how far it came with each
+    past({ x, z, yaw, stride }, ground) {
+      const c = cos(yaw), s = sin(yaw);
+      for (let k = 22; k > 0; k--) {
+        const back = k * stride / 2, side = k % 2 ? 1 : -1;
+        const at = d => ({ x: x - s*(back - d) + c*side*0.075, z: z - c*(back - d) - s*side*0.075 });
+        const heel = at(-0.06), ball = at(0.13);
+        tracks.step(ball, heel, ground(heel.x, heel.z), side, back / PACE);
+      }
+    },
+    // an animal's paws, left and right by turns
+    paws(trail, { x, y, z, yaw }) {
+      const p = inSite({ x, z }, 0), way = hypot(p.x - trail.x, p.z - trail.z);
+      if (way < 0.13) { return; }
+      if (way < 1) {
+        trail.side = -trail.side || 1;
+        const turn = Math.atan2(p.x - trail.x, p.z - trail.z);
+        tracks.paw(p.x + cos(turn)*trail.side*0.05, y, p.z - sin(turn)*trail.side*0.05, turn, 0.034);
+      }
+      trail.x = p.x; trail.z = p.z;
+    },
+    cycle(bike) {
+      const { x, y, z, yaw, pitch = 0, steer = 0 } = bike, half = BIKE.base / 2;
+      const wheels = bike.wheels ??= [{}, {}];
+      const spot = (way, turn) => [x + way*half*cos(yaw), y + way*half*sin(pitch), z - way*half*sin(yaw), turn, 0.05];
+      tracks.roll(wheels[0], ...spot(-1, yaw));
+      tracks.roll(wheels[1], ...spot(1, yaw + steer));
+    },
     fixed, overcast,
     surface(sh) { frost(sh, uniform); },
     direction(toward) { return toward.clone().setY(Math.tan(PITCH)).normalize(); },
@@ -498,6 +557,7 @@ export function createSeason({ site, stage, M, keep, plazaR, bakeHidden }) {
       fog.color.lerp(new THREE.Color(0.35, 0.49, 0.71), 0.44);
     },
     frame(t, reduced, cars) {
+      for (const car of cars) { if (car.driven?.sit) { drive(car); } }
       const { camera, quality } = stage;
       const tier = quality.name;
       for (const { lamps, points } of strings) {

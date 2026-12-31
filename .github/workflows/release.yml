@@ -656,7 +656,7 @@ jobs:
             echo "::error::The files differ. Rerun the failed job with its original artifacts."
             exit 1
           }
-          notes="**QuoteMem ${VERSION} clears the sample memories on Windows and lets the demo use any chat service.**
+          notes="**QuoteMem ${VERSION} leaves tracks in the snow of Lyon and gives Parallel City the keys of other games.**
 
           ## Updating to ${VERSION}
 
@@ -670,15 +670,20 @@ jobs:
           [1]: https://github.com/QuoteMem/QuoteMem/blob/v${VERSION}/docs/agents.md#update-quotemem
           [2]: https://github.com/QuoteMem/QuoteMem/blob/v${VERSION}/docs/service.md#start-fresh
 
-          ## What’s new since 0.8.0
+          ## What’s new since 0.8.1
 
-          - **Any chat service in the demo.** Paste the address and key of a service that speaks the OpenAI API, then choose one of its models. A model on your computer works too.
-          - **Clear sample data now works on Windows.** In 0.8.0 most Windows computers reported an error and kept the demo’s files, and the demo no longer opened. Open it once in ${VERSION} and what was left is removed. Your own memories were never touched.
+          - **Your company walks about.** In Free walk, the people and pets from your memories come to greet you, then stroll nearby and talk with each other. Walk up to someone and they wait for you.
+          - **Ask for the car.** When somebody sits at the wheel, you open the door and ask. They get out and walk off, then you get in.
+          - **Tracks in the snow.** Shoes, paws and tyres leave tracks in snowy Lyon, and the car you drive keeps the snow on its roof. The dark dots at the far end of the headlights are gone.
+          - **Whole houses.** The backs of the pavilions on Place Bellecour were missing. They now stand on every side, with windows and doors.
+          - **Keys as in other games.** V switches between first and third person, F gets into and out of a car, Space brakes and H brings your car. In the desktop app’s window you can hold Ctrl to crouch.
 
           ## New in 0.8
 
+          - **Any chat service in the demo.** Paste the address and key of a service that speaks the OpenAI API, then choose one of its models. A model on your computer works too.
+          - **Clear sample data works on Windows.** In 0.8.0 most Windows computers reported an error and kept the demo’s files, and the demo no longer opened. Open it once in ${VERSION} and what was left is removed. Your own memories were never touched.
           - **[Demo mode](https://github.com/QuoteMem/QuoteMem/blob/v${VERSION}/docs/service.md#sample-memories).** Explore 128 fictional memories in a space of their own. Your memories stay as they are, and one button clears the demo.
-          - **Lyon is included.** Parallel City opens on Place Bellecour with cars, bicycles and people around you. Buildings, posts and trees are solid. Press F to look through your own eyes.
+          - **Lyon is included.** Parallel City opens on Place Bellecour with cars, bicycles and people around you. Buildings, posts and trees are solid. Press V to look through your own eyes.
           - **Christmas in Lyon.** Until February 1, the square has a Christmas tree, warm lights and falling snow. You can switch it on or off under Place.
           - **Right-click a figure** to find the memories you share, by person and by date.
           - **Cooler laptops.** The 3D views rest when little happens.

@@ -21,12 +21,15 @@ export function pickup(here, facing, free, floor, boardable, bike) {
         const y = floor(x, z);
         if (!Number.isFinite(y)) { continue; }
         // Check both wheel tracks and the first metres ahead for steps and holes.
+        const clampGrade = g => Number.isFinite(g) ? Math.max(-0.16, Math.min(0.16, g)) : 0;
+        const ga = clampGrade(floor(x + c, z - s) - y);
+        const gb = clampGrade(floor(x + s, z + c) - y);
         let level = true;
         for (const b of bike ? [0] : [-0.8, 0.8]) {
           let last;
           for (let a = -w; a < (bike ? 2.7 : 4.6); a += 0.48) {
             const h = floor(x + c * a + s * b, z - s * a + c * b);
-            if (!Number.isFinite(h) || Math.abs(h - y) > 0.22 ||
+            if (!Number.isFinite(h) || Math.abs(h - (y + ga * a + gb * b)) > 0.22 ||
                 (last != null && Math.abs(h - last) > 0.085)) { level = false; break; }
             last = h;
           }

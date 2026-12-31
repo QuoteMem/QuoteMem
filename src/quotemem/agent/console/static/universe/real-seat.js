@@ -191,6 +191,13 @@ export function createSitter(person, clip, crown = CROWN, { ratio = 1, lap } = {
     return { feet, hips, size, l, has: atan2(-trunk.dot(ahead), trunk.dot(up)) };
   }
 
+  // round to whoever stands at the door, with a nod
+  function gaze({ look = 0, nod = 0 }, k) {
+    swing(bones.Neck, up, 0.3 * k * look);
+    swing(bones.Head, up, 0.62 * k * look);
+    swing(bones.Head, side, 0.16 * k * nod);
+  }
+
   function sit(frame, seat, turn = 0, time = 0, transfer = null) {
     const { Root, Neck, Head } = bones, { wheel } = seat;
     const { feet, hips, size, l, has } = base(frame, time);
@@ -223,9 +230,11 @@ export function createSitter(person, clip, crown = CROWN, { ratio = 1, lap } = {
     if (transfer && transfer.t < 1) {
       const pose = atDoor(transfer, size, hip + raise, back, slide / S.x);
       fit(pose, size, feet, hips, back, hands);
+      gaze(transfer, clamp((transfer.t - 0.72) / 0.28, 0, 1));
       return;
     }
     if (slide) { shift(Root, ahead.clone().multiplyScalar(slide)); }
+    if (transfer) { gaze(transfer, 1); }
 
     // the legs: on the floor under the knees, or with the soles on the pedals
     const floor = seat.floor ?? 0, pitch = wheel ? PEDAL : 0;

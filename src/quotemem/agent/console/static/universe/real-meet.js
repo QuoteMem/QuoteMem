@@ -288,9 +288,14 @@ export function company(members, { x, z, toward, taken = [], clear = () => true,
    Out for a walk (real.js beginWalk): street.visit(user) says whom they come to, a body that moves on its
    own (drift: its way in m/s, wide: how far it keeps the others off, eye: the camera, which they walk
    round). street.invite(body, at): it joins from where it is (or from `at`, nobody looking),
-   comes to its place in the company and stays there, turned to the user; until
+   comes to its place in the company and stands there a while, turned to the user; until
    it has arrived it follows the user's present place. One left far behind stops where it is, and so does
-   one the user speaks to (street.halt(body)). A body's `guest`: "coming" or "here".
+   one the user speaks to (street.halt(body)). Then each goes about on its own: a stroll to a clear spot
+   not far from the user, or over to somebody who stands (`mate`: they face each other, and `talks` says
+   whose turn it is), a while there, and on. One the user has just come up to waits, and one the user
+   speaks to (street.talkTo(body), null: to nobody) stays. A body's `guest`: "coming", "here" (it
+   stands) or "away" (on a stroll). The user's `sweep` ({x, z, w}: as far as there, w to each side) is
+   the ground a car or bicycle takes as it sets off: whoever stands on it steps out of the way.
    street.homeward(body, at): it goes home from where it is (or from `at`);
    the walk is over with street.rebase(dx, dz, walking), which gives every home its new place. */
 const ROOM = 0.64;       // m: a way keeps this far from the middle of whoever stands
@@ -310,6 +315,10 @@ const ROADSIDE = 0.8;    // m: whoever stands keeps the middle this far from whe
 const JAM_S = 3;         // s: on the road before a car that stands there, one leaves the road
 const SET_OFF = 3;       // new ways laid in one step at most
 const LOST_S = 2;        // s until one who found no way tries again
+const LOOKS = 4.5;       // m: whoever stands this near the user looks at the user
+const CALLED = 2.4;      // m: one the user comes up to this near waits
+const VISIT = 0.4;       // share of the strolls that lead to somebody
+const TURN_S = 5;        // s: two who talk take turns
 
 // Choose a foothold in camera metres (x to the right, d forward). A
 // difference in x / d keeps faces apart on screen even at different depths.
@@ -360,6 +369,8 @@ export function squareSpot({ cap, wide, preferred, depth, radius, homes, clear }
 export function createStreet({ fixed = [], clear = null } = {}) {
   const bodies = []; const byId = new Map(); let key = ""; let members = [];
   let passers = []; let walls = null; let road = null; let host = null; let aimed = null; let since = 0; // whom the guests come to, and where that was when they last looked
+  let clock = 0; let heard = null; let seed = 1; // heard: whom the user speaks to
+  const rand = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
   const living = (b) => b.type === "person" || b.type === "pet" || b.type === "user";
   const stays = (b) => b.fixed || (b.type !== "person" && b.type !== "pet");
   const spot = (b) => (b.out ? b.walk : b.home);
@@ -372,7 +383,8 @@ export function createStreet({ fixed = [], clear = null } = {}) {
   const room = (x, z, r) => (walls ? walls.open(x, z, r) : !clear || clear(x, z, r));
   function add(body) {
     const b = { home: { x: 0, z: 0 }, homed: false, present: true, yaw: 0, look: () => 0, gait: gaitOf([evenStride(1.1, 1.2)]), reach: 0, ...body, walk: createWalker(), out: false, place: null, rest: 0, hold: 0, shut: 0, tight: null, aside: null,
-      wide: 0, drift: null, guest: null, trip: null, seat: null, far: 0, lost: 0,
+      wide: 0, drift: null, sweep: null, yields: false, guest: null, trip: null, seat: null, far: 0, lost: 0,
+      pause: 0, near: false, fresh: false, mate: null, talks: false,
       seen: null, cars: null, jam: 0 };
     bodies.push(b); byId.set(b.id, b);
     return b;
@@ -384,7 +396,7 @@ export function createStreet({ fixed = [], clear = null } = {}) {
     if (me.cars) { list.push(...me.cars); }
     for (const p of passers) { list.push({ x: p.x, z: p.z, r: ROOM }); }
     for (const o of bodies) {
-      if (o === me || !there(o)) { continue; }
+      if (o === me || !there(o) || (me.yields && o === host)) { continue; }
       const p = spot(o); const r = radius(o, me.tight ? me.tight[1] : ROOM);
       if (!o.out || o.walk.phase === "stand") { list.push({ x: p.x, z: p.z, r }); continue; }
       const to = bound(o); list.push({ x: to.x, z: to.z, r });
@@ -409,7 +421,7 @@ export function createStreet({ fixed = [], clear = null } = {}) {
     const step = Math.max(1, w.v + TRIP.accel * dt) * dt + 0.005;
     const space = me.tight ? me.tight[2] : CLOSE;
     bodies.forEach((o, j) => {
-      if (o === me || !there(o)) { return; }
+      if (o === me || !there(o) || (me.yields && o === host)) { return; }
       const p = spot(o); const now = dist(p, w);
       const closing = o.drift ? Math.hypot(o.drift.x, o.drift.z) * REACH_S : o.walk.v;
       if (now > Math.max(5, v + closing) + o.reach) { return; }
@@ -423,7 +435,7 @@ export function createStreet({ fixed = [], clear = null } = {}) {
       }
       // never asked for more room than it has now, or than there is at its own place (if the other stays there)
       const here = !o.out || (dist(bound(o), p) < 0.05 && !(o.guest === "coming" && o.seat));
-      const margin = moving ? PASS + (w.held ? 0.1 : 0) :
+      const margin = moving ? Math.max(o.wide, PASS) + (w.held ? 0.1 : 0) :
         living(o) ? Math.max(o.wide, space) : o.reach + 0.15;
       const room = Math.min(margin, now - 0.02, here ? dist(p, end) - 0.02 : Infinity);
       for (let k = 1; k < mine.length; k++) {
@@ -463,15 +475,18 @@ export function createStreet({ fixed = [], clear = null } = {}) {
   function sendHome(b) { go(b, { x: b.home.x, z: b.home.z, yaw: b.look() }); }
   // nobody else stands at p or is on the way there
   const alone = (b, p) => !bodies.some((q) => q !== b && there(q) && Math.min(dist(spot(q), p), dist(bound(q), p)) < radius(q, 0.75));
-  // a clear spot near b, off the way of `o`
-  function aside(b, o) {
-    const me = spot(b); const it = spot(o); const to = bound(o); let best = null;
+  const offWay = (p, a, b) => { // how far p is from the way from a to b
+    const t = Math.min(1, Math.max(0, ((p.x - a.x) * (b.x - a.x) + (p.z - a.z) * (b.z - a.z)) / Math.max(1e-6, dist(a, b) ** 2)));
+    return Math.hypot(p.x - a.x - (b.x - a.x) * t, p.z - a.z - (b.z - a.z) * t);
+  };
+  // a clear spot near b, `free` m off the way of `o`
+  function aside(b, o, to = bound(o), free = 0.8) {
+    const me = spot(b); const it = spot(o); let best = null;
     for (let far = 0.5; far < 2.8 && !best; far += 0.25) {
       for (let k = 0; k < 16; k++) {
         const p = { x: me.x + Math.sin((k / 16) * TAU) * far, z: me.z + Math.cos((k / 16) * TAU) * far };
-        const t = Math.min(1, Math.max(0, ((p.x - it.x) * (to.x - it.x) + (p.z - it.z) * (to.z - it.z)) / Math.max(1e-6, dist(it, to) ** 2)));
-        const off = Math.hypot(p.x - it.x - (to.x - it.x) * t, p.z - it.z - (to.z - it.z) * t); // from the other's way
-        if (off < 0.8 || fixed.some((f) => dist(f, p) < f.r) || !room(p.x, p.z, 0.4) || !offRoad(p.x, p.z)) { continue; }
+        const off = offWay(p, it, to);
+        if (off < free || fixed.some((f) => dist(f, p) < f.r) || !room(p.x, p.z, 0.4) || !offRoad(p.x, p.z)) { continue; }
         if (!alone(b, p)) { continue; }
         if (!best || off > best.off) { best = { ...p, off }; }
       }
@@ -512,7 +527,7 @@ export function createStreet({ fixed = [], clear = null } = {}) {
   function stay(b) { // where it can stop without a jolt
     const w = b.walk;
     const at = w.v > 0.05 ? w.ahead(w.v * w.v / (2 * TRIP.brake) + 0.05) : w;
-    b.guest = "here"; b.seat = null; b.aside = null;
+    b.guest = "here"; b.seat = null; b.aside = null; b.yields = false;
     b.place = { x: at.x, z: at.z, yaw: bearing(at, host.home) };
     go(b, b.place);
   }
@@ -527,6 +542,77 @@ export function createStreet({ fixed = [], clear = null } = {}) {
     }
     for (const b of who) { b.seat = places.get(b.id) || null; b.aim = Boolean(b.seat); }
   }
+  function part(b) { // two who stood together, no longer
+    const { mate } = b;
+    b.mate = null; b.talks = false;
+    if (mate?.mate === b) { mate.mate = null; mate.talks = false; mate.pause = Math.min(mate.pause, 1 + rand() * 3); }
+  }
+  function stroll(b) {
+    const w = b.walk; const pet = b.type === "pet";
+    part(b); b.pause = 2; b.fresh = b.yields = false; // no clear spot: another look then
+    const free = (o) => o !== b && o !== heard && o.type === "person" && o.guest === "here" && !o.mate && !o.walk.moving;
+    const others = pet || rand() > VISIT ? [] : bodies.filter((o) => free(o) && dist(o.walk, w) < LEFT_BEHIND);
+    const mate = others[Math.floor(rand() * others.length)];
+    // a user who has gone far is not run after
+    const about = dist(w, host.home) < 2 * LEFT_BEHIND ? host.home : w;
+    for (let i = 0; i < 16; i++) {
+      const by = mate && i < 9 ? mate.walk : about;
+      const far = by !== about ? NEIGHBOURS : pet ? 2 + rand() * 6 : 3.5 + rand() * 12;
+      const a = by !== about ? bearing(by, w) + (i % 2 ? 1 : -1) * Math.ceil(i / 2) * 0.4 : rand() * TAU;
+      const p = { x: by.x + Math.sin(a) * far, z: by.z + Math.cos(a) * far };
+      if ((by === about && (dist(p, w) < 2.5 || dist(p, w) > LEFT_BEHIND)) || !alone(b, p) || !room(p.x, p.z, 0.45) || !offRoad(p.x, p.z)
+        || fixed.some((f) => dist(f, p) < f.r) || passers.some((o) => dist(o, p) < ROOM) || (host.eye && offWay(p, host.eye, host.home) < 1.6)) { continue; }
+      if (by !== about) { b.mate = mate; mate.pause = Math.max(mate.pause, 4 + dist(p, w)); }
+      Object.assign(b, { guest: "away", place: { ...p }, seat: null, trip: null, shut: 0, tight: null });
+      go(b, b.place);
+      return;
+    }
+  }
+  // The user's car stops for whoever stands before it, and they wait for the user: one of the two has to
+  // go. Straight aside, past the front of the car and not in a wide curve round it.
+  function giveWay(reduced) {
+    const { home, sweep } = host;
+    if (!sweep) { return; }
+    const on = (p) => offWay(p, home, sweep) < sweep.w;
+    for (const b of bodies) {
+      if (!b.guest || !there(b) || b.walk.v > 0.1 || !on(b.walk) || (b.walk.moving && b.shut < 0.5 && !on(bound(b)))) { continue; }
+      const p = aside(b, host, sweep, sweep.w + 0.25);
+      if (!p) { continue; }
+      part(b);
+      Object.assign(b, { guest: "away", place: { x: p.x, z: p.z }, seat: null, aside: null, trip: null, shut: 0, tight: null, yields: true });
+      if (reduced) { b.walk.put(p.x, p.z); b.guest = "here"; } else { go(b, b.place); }
+    }
+  }
+  // once they have come, each goes about on its own; one new way in a step
+  function goAbout(dt) {
+    let off = false;
+    clock += dt;
+    for (const b of bodies) {
+      if ((b.guest !== "here" && b.guest !== "away") || !there(b)) { continue; }
+      const near = dist(b.walk, host.home) < CALLED;
+      if (near && !b.near) { b.pause = Math.max(b.pause, 4); }
+      b.near = near;
+      if (b === heard) {
+        part(b); b.pause = 4;
+        if (b.guest === "away") { stay(b); }
+      } else if (b.guest === "away") {
+        if (b.aside) { continue; }
+        if (b.walk.lost || b.shut > 5) { part(b); stay(b); b.pause = 1 + rand() * 2; } else if (!b.walk.moving && dist(b.walk, b.place) < 0.02) {
+          const { mate } = b;
+          b.guest = "here"; b.yields = false; b.pause = b.type === "pet" ? 1 + rand() * 4 : 3 + rand() * 7;
+          if (mate?.guest === "here" && !mate.mate && !mate.walk.moving && dist(mate.walk, b.walk) < 2) {
+            mate.mate = b; b.pause = 2 * TURN_S + rand() * 8; mate.pause = b.pause + 2;
+          } else { b.mate = null; }
+        }
+      } else {
+        b.pause -= dt;
+        if (b.pause <= 0 && !off && !b.walk.moving) { off = true; stroll(b); }
+      }
+    }
+    for (const b of bodies) {
+      b.talks = Boolean(b.mate?.mate === b) && Math.floor(clock / TURN_S) % 2 === Number(bodies.indexOf(b) < bodies.indexOf(b.mate));
+    }
+  }
   function visitors(dt, reduced) {
     let sought = false;
     const at = host.home; const coming = bodies.filter((b) => b.guest === "coming" && there(b));
@@ -539,7 +625,7 @@ export function createStreet({ fixed = [], clear = null } = {}) {
     if (dist(at, aimed) > MOVED_ON && since > FOLLOW_S) {
       since = 0; aimed = { x: at.x, z: at.z };
       // one spoken to on the road does not stay there
-      for (const b of bodies) { if (b.guest === "here" && dist(b.walk, at) > 3 && !offRoad(b.walk.x, b.walk.z)) { b.guest = "coming"; coming.push(b); } }
+      for (const b of bodies) { if (b.guest === "here" && dist(b.walk, at) > 3 && !offRoad(b.walk.x, b.walk.z)) { b.guest = "coming"; b.yields = false; coming.push(b); } }
       if (coming.length) { aim(coming); sought = true; }
     } else { const fresh = coming.filter((b) => b.seat === undefined); if (fresh.length) { aim(fresh); sought = true; } }
     let laid = sought ? SET_OFF : 0; // places in one step, the ways to them from the next on
@@ -550,8 +636,12 @@ export function createStreet({ fixed = [], clear = null } = {}) {
       if (b.aim && laid < SET_OFF) { laid += 1; b.aim = false; b.place = b.seat; go(b, b.place); }
       else if (b.seat && b.place === b.seat && !b.walk.moving && dist(b.walk, b.place) < 0.02) { b.guest = "here"; }
     }
-    for (const b of bodies) { // whoever stands looks at the user
-      if (b.guest && !b.walk.moving && dist(b.walk, at) > 0.3) { b.place.yaw = b.walk.goal().yaw = bearing(b.walk, at); }
+    giveWay(reduced);
+    if (!reduced) { goAbout(dt); }
+    for (const b of bodies) { // whoever has come looks at the user, later only nearby, or at whom it talks to
+      if (!b.guest || b.walk.moving) { continue; }
+      const to = b.mate?.mate === b ? b.mate.walk : b.fresh || dist(b.walk, at) < LOOKS ? at : null;
+      if (to && dist(b.walk, to) > 0.3) { b.place.yaw = b.walk.goal().yaw = bearing(b.walk, to); }
     }
   }
   function stepOne(b, i, dt, reduced) {
@@ -603,22 +693,25 @@ export function createStreet({ fixed = [], clear = null } = {}) {
     passing(list) { passers = list; },
     visit(user) {
       key = ""; members = []; host = user; aimed = { x: user.home.x, z: user.home.z }; since = 0;
-      for (const b of bodies) { b.place = b.aside = b.guest = null; if (b === user) { b.out = false; } }
+      heard = null; seed = 1 + Math.abs(Math.round(user.home.x * 100) * 31 + Math.round(user.home.z * 100)) % 99991;
+      for (const b of bodies) { b.place = b.aside = b.guest = b.mate = null; b.talks = false; if (b === user) { b.out = false; } }
     },
     invite(b, at = null) {
       startTrip(b, at);
       const { x, z } = b.walk.moving ? b.walk.goal() : b.walk;
-      b.guest = "coming"; b.seat = undefined; b.aim = false;
+      part(b);
+      b.guest = "coming"; b.seat = undefined; b.aim = false; b.pause = 4 + rand() * 6; b.near = b.fresh = true;
       b.far = dist(b.walk, host.home); b.place = { x, z, yaw: b.walk.yaw };
     },
-    halt(b) { if (host && b.guest === "coming") { stay(b); } },
+    halt(b) { if (host && (b.guest === "coming" || b.guest === "away")) { stay(b); } },
+    talkTo(b) { heard = b; },
     // Reopen at the new homes without any routes or meeting places left over from the previous square
     // position. Whoever is in `walking` goes there from where it is, the others stand there at once.
     rebase(dx, dz, walking = []) {
-      key = ""; members = []; host = null;
+      key = ""; members = []; host = heard = null;
       for (const b of bodies) {
         if (b.homed) { b.home.x += dx; b.home.z += dz; }
-        b.place = b.aside = b.guest = b.seat = b.drift = null; b.wide = 0;
+        b.place = b.aside = b.guest = b.seat = b.drift = b.sweep = b.mate = null; b.wide = 0; b.talks = false;
         if (b.out && !walking.includes(b)) {
           b.walk.put(b.home.x, b.home.z); b.out = false; b.trip = null;
         }

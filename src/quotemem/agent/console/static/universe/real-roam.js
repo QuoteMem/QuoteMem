@@ -58,6 +58,9 @@ export function walkMemory(user, place) {
 
 // All interaction controls live inside the walk surface. Cards use textContent
 // only and are discarded when leaving a conversation or the current moment.
+// Ctrl crouches only in a window of its own, as the desktop app opens. In a browser's tab,
+// Ctrl+W closes the page before it hears of the key.
+const ownWindow = () => Boolean(window.matchMedia?.("(display-mode: standalone)").matches);
 function streetHud(surface, hint, world, t, run, clear) {
   const node = (tag, parent, cls) => {
     const el = document.createElement(tag);
@@ -81,7 +84,6 @@ function streetHud(surface, hint, world, t, run, clear) {
   const action = node("button", box, "roam-action");
   action.setAttribute("aria-live", "polite");
   const key = node("kbd", action);
-  key.textContent = "E";
   const title = node("strong", action);
   const stick = node("button", surface, "roam-stick");
   const knob = node("span", stick);
@@ -89,9 +91,9 @@ function streetHud(surface, hint, world, t, run, clear) {
   const brake = node("button", surface, "roam-brake");
   const jump = node("button", surface, "roam-jump");
   const bring = node("button", surface, "roam-bring");
-  bring.setAttribute("aria-keyshortcuts", "V");
+  bring.setAttribute("aria-keyshortcuts", "H");
   const eyes = node("button", surface, "roam-eyes");
-  eyes.setAttribute("aria-keyshortcuts", "F");
+  eyes.setAttribute("aria-keyshortcuts", "V");
   const crouch = node("button", surface, "roam-crouch");
   const prone = node("button", surface, "roam-prone");
   crouch.addEventListener("click", () => world.posture("crouch"));
@@ -157,9 +159,10 @@ function streetHud(surface, hint, world, t, run, clear) {
     const driving = riding || (view?.held && view.kind === "car");
     const label = t(goal.value === "bike" ? "real.roam.bringBike" : "real.roam.bring");
     if (!messageUntil || view?.held) {
-      const keys = driving ? tr("drive") : view?.low ? t("real.roam.low")
-        : t("real.roam.keys", { bring: label.toLowerCase() });
-      set(hint, view?.noRoom ? t("real.roam.room") : riding ? tr(touch ? "pedalTouch" : "pedal")
+      const crouch = ownWindow() ? "C / Ctrl" : "C";
+      const keys = driving ? tr("drive") : view?.low ? t("real.roam.low", { crouch })
+        : t("real.roam.keys", { bring: label.toLowerCase(), crouch });
+      set(hint, view?.noRoom ? t("real.roam.room") : view?.stuck ? t("real.roam.stuck") : riding ? tr(touch ? "pedalTouch" : "pedal")
         : touch ? t("real.roam.touch") : keys);
     }
     bring.hidden = Boolean(view?.held || view?.low);
@@ -225,13 +228,20 @@ function streetHud(surface, hint, world, t, run, clear) {
     const disabled = kind === "coffee" && (tokens < 3 || boost > 0);
     if (previous?.held !== held || previous?.busy !== view.busy || action.disabled !== disabled ||
         previous?.low !== view.low || previous?.stance !== view.stance ||
-        previous?.noRoom !== view.noRoom) {
+        previous?.noRoom !== view.noRoom || previous?.stuck !== view.stuck) {
       action.disabled = disabled;
       instructions();
     }
-    card.hidden = !records;
+    // what is said to a driver whose car is asked for, and the answer
+    if (view.words) {
+      set(heading, tr(view.words === "ask" ? "you" : "driver"));
+      set(content, tr(view.words + ".car"));
+      more.hidden = true;
+    }
+    card.hidden = !records && !view.words;
     box.hidden = !kind;
     if (!kind) { return; }
+    set(key, kind === "car" || kind === "bike" ? "F" : "E"); // either one works
     const id = view.busy ? "hurry" : view.blocked ? "blocked"
       : held ? kind === "bike" ? "off" : driving ? "out" : kind === "seat" ? "stand" : "close"
       : kind === "coffee" ? boost ? "enjoy" : tokens < 3 ? "short" : "buy" : "use." + kind;
@@ -310,6 +320,8 @@ export function createRoam(container, stage, world, t, enter, leave, mode, settl
     return result;
   }, clear);
   const input = walkInput(surface, hud, look, zoom);
+  const own = ownWindow();
+  let ducked = false; // crouching for as long as Ctrl is down
   let first = QMPrefs.getItem(VIEW, true) === "1";
   let outside = null; // the orbit to resume, including its lens
   let glance = 0, lastSeat = null, lastTalk = false;
@@ -639,20 +651,23 @@ export function createRoam(container, stage, world, t, enter, leave, mode, settl
   }
   function down(ev) {
     if (ev.key === "Tab") { pointed = null; }
-    if (!active || paused || ev.defaultPrevented || ev.ctrlKey || ev.altKey || ev.metaKey ||
-        editing(ev)) { return; }
+    if (!active || paused || ev.defaultPrevented || ev.altKey || ev.metaKey || editing(ev)) { return; }
     const place = placeOf(ev);
+    // While Ctrl is down every key of the walk stays with it. Ctrl+C still copies.
+    if (ev.ctrlKey && (!own || place === "KeyC")) { return; }
+    const letter = ev.ctrlKey ? place.slice(3).toLowerCase() : shortcut(ev);
     if (place === "Space") {
       if (ev.target.closest?.("button") && ev.target !== pointed) { return; }
-      if (!ev.repeat && !hud.engaged) { input.leap(); }
+      if (world.inCar || world.onBike) { input.press(ev); }
+      else if (!ev.repeat && !hud.engaged) { input.leap(); }
     }
     else if (place === "KeyC" || place === "KeyZ") {
       if (!ev.repeat && !hud.engaged) { world.posture(place === "KeyC" ? "crouch" : "prone"); }
     }
     else if (map && place === "KeyM") { if (!ev.repeat) { map.toggle(); } }
-    else if (shortcut(ev) === "f") { if (!ev.repeat) { choose(!first); } }
-    else if (shortcut(ev) === "v") { if (!ev.repeat) { summon(); } }
-    else if (place === "Escape" || place === "KeyE") {
+    else if (letter === "v") { if (!ev.repeat) { choose(!first); } }
+    else if (letter === "h") { if (!ev.repeat) { summon(); } }
+    else if (place === "Escape" || place === "KeyE" || letter === "f") {
       if (!ev.repeat) {
         if (place === "Escape") { exit(true); }
         else { hud.use(); }
@@ -662,7 +677,8 @@ export function createRoam(container, stage, world, t, enter, leave, mode, settl
       input.press(ev);
       if (hud.busy && !ev.repeat) { hud.use(); }
     }
-    else if (place === "Shift" || place === "ShiftLeft" || place === "ShiftRight") {
+    else if (place === "Shift" || place === "ShiftLeft" || place === "ShiftRight" ||
+        (own && /^Control(Left|Right)$/.test(place))) {
       input.press(ev);
     }
     else { return; }
@@ -675,6 +691,8 @@ export function createRoam(container, stage, world, t, enter, leave, mode, settl
     const yaw = viewYaw();
     const was = world.inCar || world.onBike;
     world.walkFeet(feet);
+    const duck = input.ducking;
+    if (duck !== ducked && world.posture("crouch", duck) !== false) { ducked = duck; }
     const jump = input.takeJump();
     const rise = world.low;
     const forward = world.onBike && input.braking ? -1 : input.forward;
@@ -698,7 +716,7 @@ export function createRoam(container, stage, world, t, enter, leave, mode, settl
       const current = Math.atan2(offset.y, Math.hypot(offset.x, offset.z));
       const pitch = pitchBeforeCover ?? current;
       if (pitchBeforeCover !== null) { offset.copy(round(yaw, pitch, orbitLength)); }
-      const heading = world.drivingYaw;
+      const heading = world.behindYaw;
       if (heading != null && !input.looking && !stage.reducedMotion) {
         const diff = heading + Math.PI - yaw;
         const turn = Math.atan2(Math.sin(diff), Math.cos(diff)) * (1 - Math.exp(-dt * 4));

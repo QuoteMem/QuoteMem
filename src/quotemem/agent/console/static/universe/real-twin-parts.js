@@ -15,12 +15,13 @@
      wall    a photographed wall: its photograph a little crisper, the stone's grain within a few
              metres; on a slope the roof's rows: round tiles, slates or the seams of zinc, by its colour
      stone   the monument's pedestal: the same grain
+     trim    the dressed stone of a low house, its colour with its corners (real-twin-walls.js)
      bronze  the horse and the river figures: patina in the hollows, the grain of a cast
    partOf(materialName, role, attributes) → the part's name, or null
    grainTexture(size) → the grain (red, green: slope; blue: shade), tiling */
 import * as THREE from "./three.js";
 
-const PARTED = { "facade-panes": "panes", "facade-iron": "iron", "statue-stone": "stone", "statue-bronze": "bronze" };
+const PARTED = { "facade-panes": "panes", "facade-iron": "iron", "facade-trim": "trim", "statue-stone": "stone", "statue-bronze": "bronze" };
 export function partOf(name, role, attributes) {
   if (PARTED[name]) { return PARTED[name]; }
   return role === "facade" && attributes && attributes._ao ? "wall" : null;
@@ -192,6 +193,11 @@ export const PARTS = {
     albedo: GRAIN + "\n  diffuseColor.rgb *= 1.0 + qmNear * ( qmG1.b * 0.07 + qmG2.b * 0.09 );",
     rough: "", normal: "if ( abs( qmNf.y ) < 0.75 ) { normal = normalize( normal + ( qmToView( qmRt ) * qmG2.r + qmToView( vec3( 0.0, 1.0, 0.0 ) ) * qmG2.g ) * 0.14 * qmNear ); }",
     sun: "", ao: "vQmAo",
+  },
+  trim: {
+    vertexPars: FRAME_VARYINGS.vertexPars + AT.vertexPars, vertexMain: FRAME_VARYINGS.vertexMain + AT.vertexMain, pars: FRAME_PARS + AT_PARS,
+    albedo: GRAIN + "\n  diffuseColor.rgb = pow( vQmLook.rgb, vec3( 2.2 ) ) * ( 1.0 + qmNear * ( qmG1.b * 0.16 + qmG2.b * 0.14 ) );",
+    rough: "", normal: "", sun: "", ao: "1.0",
   },
   bronze: {
     vertexPars: FRAME_VARYINGS.vertexPars, vertexMain: FRAME_VARYINGS.vertexMain, pars: FRAME_PARS,

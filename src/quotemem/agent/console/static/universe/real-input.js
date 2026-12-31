@@ -115,18 +115,20 @@ export function walkInput(surface, { stick, knob, fast, brake, jump }, look, zoo
   }
   const held = (...places) => Number(places.some(p => keys.get(p) > performance.now()));
   const combine = (a, b) => Math.sign(a + b);
+  const stopping = () => hands.has(brake) || Boolean(held("Space")); // pressed at the wheel only
   return {
     press, lift, leap,
     takeJump() { const pressed = queued; queued = false; return pressed; },
     get looking() { return hands.has(surface); },
-    get braking() { return hands.has(brake); },
+    get braking() { return stopping(); },
     get across() {
       return combine(x, held("KeyD", "ArrowRight") - held("KeyA", "ArrowLeft"));
     },
     get forward() {
-      if (hands.has(brake)) { return 0; }
+      if (stopping()) { return 0; }
       return combine(y, held("KeyW", "ArrowUp") - held("KeyS", "ArrowDown"));
     },
+    get ducking() { return Boolean(held("ControlLeft", "ControlRight")); },
     get brisk() { return hands.has(fast) || held("Shift", "ShiftLeft", "ShiftRight"); },
     clear() {
       queued = false;

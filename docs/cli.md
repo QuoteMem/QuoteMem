@@ -241,21 +241,23 @@ In [Parallel City](service.md#memory-universe-and-memory-web), turn on
 method on. On a touch screen, drag the stick to walk or drive. Tap
 **Jump** or press Space to jump onto a bench, a low wall or a moving car.
 Drag to look around. The view moves in automatically beside walls.
-Press F or tap **First person** to switch views on foot or in a vehicle.
+Press V or tap **First person** to switch views on foot or in a vehicle.
 Zoom all the way in to enter first person and out one step to return.
 The browser remembers which view you chose.
 Press M to see the city limit marked with a dashed line on the map.
-Tap **Crouch** (C) or **Lie down** (Z) to move low. Tap **Stand up** or
+Tap **Crouch** (C) or **Lie down** (Z) to move low. In the desktop app's
+window you can also hold Ctrl to crouch. Tap **Stand up** or
 press Space or Shift to get up when there's room.
-Press V or tap **Bring car** for a car beside you. Use M to find it on the map.
-Press E or tap **Get in** beside a stopped car. Press E or tap **Get out**
+Press H or tap **Bring car** for a car beside you. Use M to find it on the map.
+Press F or tap **Get in** beside a stopped car. Press F or tap **Get out**
 to stop and step out on a clear side. Select **Bicycle** on the map and
-press V or tap **Bring bike** to bring one. Press E or tap **Ride bicycle**
+press H or tap **Bring bike** to bring one. Press F or tap **Ride bicycle**
 beside it. Pedal with W, steer with A and D, hold Shift for speed and
-brake with S. Press E or tap **Get off** to park it.
+brake with S or Space. Press F or tap **Get off** to park it.
 Posts and railings stop you on foot and on wheels. Cars can push other
 cars. Both vehicles can knock over a passer-by and stop for the people,
-pets and things in your memories. Press Esc or turn off **Free walk** and
+pets and things in your memories. People and pets come to greet you, then
+stroll about nearby. Press Esc or turn off **Free walk** and
 everyone walks or runs back into place.
 
 Automatic quality keeps the city cool and quiet by default. When you

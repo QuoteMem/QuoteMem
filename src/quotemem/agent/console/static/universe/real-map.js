@@ -250,7 +250,40 @@ function* gridChart(p) {
       .filter((ring) => ring.length > 5 && (whole ? area(ring) : Math.abs(area(ring))) >= least);
   }
   const outer = [g.x0, g.z0, g.x0 + g.nx * g.cell, g.z0 + g.nz * g.cell];
-  const { limits } = p; // of the walk, where the cells reach past them
+  const { limits, ways } = p; // of the walk, where the cells reach past them
+  let limitRings = limits ? [box(...limits)] : null;
+  let wayRings = null, endRings = null, places = [];
+  if (limits && ways) {
+    const [lx0, lz0, lx1, lz1] = limits;
+    const toWorldRings = () => outline(field, nx, nz)
+      .map((ring) => simplify(ring.map((v, i) => (i % 2 ? g.z0 : g.x0) + (v + 0.5) * cell), 0.35))
+      .filter((ring) => ring.length > 5 && Math.abs(area(ring)) >= 6);
+    for (let j = 0, k = 0; j < nz; j++) {
+      const z = g.z0 + (j + 0.5) * cell;
+      for (let i = 0; i < nx; i++, k++) {
+        const x = g.x0 + (i + 0.5) * cell;
+        const inBox = x >= lx0 && x <= lx1 && z >= lz0 && z <= lz1;
+        field[k] = inBox || ways.distance(x, z, 0) >= 0 ? 1 : 0;
+      }
+    }
+    yield;
+    const merged = toWorldRings();
+    if (merged.length) { limitRings = merged; }
+    for (let j = 0, k = 0; j < nz; j++) {
+      const z = g.z0 + (j + 0.5) * cell;
+      for (let i = 0; i < nx; i++, k++) {
+        const x = g.x0 + (i + 0.5) * cell;
+        const inBox = x >= lx0 && x <= lx1 && z >= lz0 && z <= lz1;
+        field[k] = !inBox && ways.distance(x, z, 0) >= 0 ? 1 : 0;
+      }
+    }
+    yield;
+    wayRings = toWorldRings();
+    endRings = ways.list.filter((w) => w.end).map((w) => disc(w.end.x, w.end.z, w.end.r, 48));
+    places = ways.list.filter((w) => w.end && w.name).map((w) => ({
+      id: w.id, name: w.name, kind: "church", x: w.end.x, z: w.end.z,
+    }));
+  }
   // [tone, solid, kind, least area (m²), blur, slack (m), without its holes, swell]. A roof swells by
   // a hand or two: a walker's shoulder stops that much before the wall.
   const layers = limits ? [["plaza", false, PAVED, 30, 1, 0.3, true], ["dusk"], ["water", true, WET, 150, 1, 0.5], ["stone", true, LOW, 2, 0, 0.3],
@@ -260,12 +293,14 @@ function* gridChart(p) {
   const shapes = [{ tone: limits ? "street" : "plaza", rings: [box(...outer)] }];
   for (const [tone, solid, ...how] of layers) {
     yield;
-    shapes.push(tone === "dusk" ? { tone, solid: true, rings: [box(...outer), box(...limits)] } : { tone, solid, rings: yield* trace(...how) });
+    shapes.push(tone === "dusk" ? { tone, solid: true, rings: [box(...outer), ...limitRings] } : { tone, solid, rings: yield* trace(...how) });
   }
+  if (wayRings?.length) { shapes.push({ tone: "street", solid: false, rings: wayRings }); }
+  if (endRings?.length) { shapes.push({ tone: "plaza", solid: false, rings: endRings }); }
   yield;
   const cos = Math.cos(p.turn), sin = Math.sin(p.turn);
   return {
-    shapes, box: outer, bounds: limits || outer, traced: true, roofs: [], yards: [],
+    shapes, box: outer, bounds: limits || outer, limitRings, places, traced: true, roofs: [], yards: [],
     // a crown blocks its square: a circle of about the same area
     trees: p.grown.map((t) => ({ x: t.e, z: -t.n, r: t.radius * 1.12, solid: true })),
     // from the site's metres: turned back, then moved to the frame's own middle
@@ -459,7 +494,7 @@ function paint(ctx, chart, x0, z0, scale) {
     ctx.fillStyle = TONES.beyond;
     for (const s of paths.shapes) { if (s.tone === "beyond") { ctx.fill(s.path, "evenodd"); } }
   }
-  const limit = pathOf([box(x, z, u, v)]);
+  const limit = pathOf(chart.limitRings || [box(x, z, u, v)], Boolean(chart.limitRings));
   ctx.save();
   ctx.lineWidth = Math.max(1.3, 2.6 / scale);
   ctx.strokeStyle = INK;
@@ -505,6 +540,13 @@ const GLYPHS = Object.freeze({
   },
   seat(c) { c.moveTo(-0.8, 0); c.lineTo(0.8, 0); c.moveTo(-0.6, 0); c.lineTo(-0.6, 0.55); c.moveTo(0.6, 0); c.lineTo(0.6, 0.55); c.moveTo(-0.7, -0.45); c.lineTo(0.7, -0.45); },
   home(c) { c.moveTo(-0.44, 0.8); c.lineTo(-0.44, -0.74); c.lineTo(0.62, -0.36); c.lineTo(-0.44, 0.04); },
+  church(c) {
+    c.moveTo(-0.72, 0.76); c.lineTo(-0.72, -0.44); c.lineTo(-0.42, -0.78); c.lineTo(-0.42, 0.76);
+    c.moveTo(0.42, 0.76); c.lineTo(0.42, -0.78); c.lineTo(0.72, -0.44); c.lineTo(0.72, 0.76);
+    c.moveTo(-0.42, -0.18); c.lineTo(0, -0.52); c.lineTo(0.42, -0.18);
+    c.moveTo(-0.78, 0.76); c.lineTo(0.78, 0.76);
+    c.moveTo(-0.18, 0.76); c.lineTo(-0.18, 0.28); c.arc(0, 0.28, 0.18, Math.PI, 0); c.lineTo(0.18, 0.76);
+  },
   person(c) { c.moveTo(0.34, -0.36); c.arc(0, -0.36, 0.34, 0, TAU); c.moveTo(-0.62, 0.72); c.quadraticCurveTo(-0.62, 0.16, 0, 0.16); c.quadraticCurveTo(0.62, 0.16, 0.62, 0.72); },
 });
 
@@ -828,6 +870,23 @@ export function createAreaMap(surface, world, t, { choose, focus, still }) {
       }
       landmark(chart.home, r - 1, k);
     }
+    for (const pl of chart.places || []) {
+      toScreen(view, pl.x, pl.z, p);
+      const onCard = p.x >= -r && p.y >= -r && p.x <= width + r && p.y <= width + r;
+      if (onCard) {
+        chip(pl.kind, p.x, p.y, r, false);
+        if (k > 0) { tag(pl, p.x, p.y, r, 0, t(pl.name), "way:" + pl.id); }
+      } else if (k > 0) {
+        pin(p.x, p.y, width / 2, width / 2, width, r + 6, 18, edge);
+        ctx.save();
+        ctx.translate(edge.x, edge.y); ctx.rotate(edge.angle);
+        ctx.beginPath(); ctx.moveTo(r + 5, 0); ctx.lineTo(r - 1, -4); ctx.lineTo(r - 1, 4); ctx.closePath();
+        ctx.fillStyle = CREAM; ctx.fill();
+        ctx.restore();
+        chip(pl.kind, edge.x, edge.y, r - 1, false);
+        tag(pl, edge.x, edge.y, r - 1, 0, t(pl.name), "way:" + pl.id);
+      }
+    }
     for (let i = 0; i < things.count; i++) { person(things.people[i], k); }
     destination(r, k);
     for (const o of [world.personal, world.bicycle]) {
@@ -864,10 +923,10 @@ export function createAreaMap(surface, world, t, { choose, focus, still }) {
   function tag(o, x, y, r, rank, text, goal) {
     const whose = o.sub ?? o; // a person's place in the list may change
     let a = names.get(whose);
-    if (!a) {
+    if (!a || a.raw !== text) {
       ctx.font = "600 12px " + FONT;
       const short = text.length > 22 ? text.slice(0, 21) + "…" : text;
-      names.set(whose, a = { text: short, w: ctx.measureText(short).width, h: 15, side: 0, shown: false });
+      names.set(whose, a = { raw: text, text: short, w: ctx.measureText(short).width, h: 15, side: a?.side ?? 0, shown: false });
     }
     a.x = x; a.y = y; a.r = r; a.goal = goal; a.lit = isGoal(o) || (o.sub && world.course.to?.sub === o.sub);
     a.rank = a.lit ? 0 : rank;
@@ -918,12 +977,12 @@ export function createAreaMap(surface, world, t, { choose, focus, still }) {
       ctx.restore();
     }
     for (const o of chart.items) {
-      if (o.kind === "car" || (o.kind === "bike" && o !== world.bicycle)) {
+      if (!o.path && (o.kind === "car" || (o.kind === "bike" && o !== world.bicycle))) {
         vehicle(o, "rgba(226,233,238,.5)");
       }
     }
     if (!world.life) { return; }
-    for (const o of world.life.cars) { vehicle(o, "rgba(255,245,207,.88)"); }
+    for (const o of world.life.cars) { if (!o.away) { vehicle(o, "rgba(255,245,207,.88)"); } }
     ctx.fillStyle = "rgba(42,46,52,.66)";
     ctx.beginPath();
     const r = Math.max(0.85, 0.34 * a);
@@ -1125,7 +1184,21 @@ export function createAreaMap(surface, world, t, { choose, focus, still }) {
     if (contacts.delete(ev.pointerId) && large && !slid && ev.target === canvas) {
       spot(ev);
       const a = under(p.x, p.y);
-      if (a) { choose(a.goal, a.text); dirty = true; }
+      if (a) {
+        const wayPlace = typeof a.goal === "string" && a.goal.startsWith("way:")
+          ? chart.places?.find((pl) => "way:" + pl.id === a.goal) : null;
+        if (wayPlace) {
+          follow = false;
+          middle.x = (me.x + wayPlace.x) / 2;
+          middle.z = (me.z + wayPlace.z) / 2;
+          const span = Math.max(Math.abs(me.x - wayPlace.x), Math.abs(me.z - wayPlace.z)) * 1.28 + 90;
+          scale = clamp(full / span, ...limits());
+          dirty = true;
+        } else {
+          choose(a.goal, a.text);
+          dirty = true;
+        }
+      }
     }
     focus();
   });
