@@ -198,7 +198,7 @@ or memories. To turn it off, open **Settings → Service → Automatic updates**
 
 If you start the service yourself, or use 0.6.9 or earlier,
 [update by hand][update] and keep your memory folder where it is. Each tool's
-plugin updates separately. QuoteMem 0.8.2 [opens folders from 0.6.1 onward][folders].
+plugin updates separately. QuoteMem 0.8.3 [opens folders from 0.6.1 onward][folders].
 
 [update]: https://github.com/QuoteMem/QuoteMem/blob/main/docs/agents.md#update-quotemem
 [folders]: https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md#start-fresh
@@ -247,10 +247,10 @@ You see a preview before anything is saved.
 <details>
 <summary><b>Can I use it on my phone?</b></summary>
 
-Yes, to read, search and add memories. Connect both devices to the same private
-network you trust. On the computer, turn on **Settings → Phone** and scan the
-code there. Keep the computer awake and QuoteMem running. The Memory web and
-Parallel City stay on the computer.
+Yes. You can read, search and add memories, and open the Memory web and Parallel
+City. Connect both devices to the same private network you trust. On the
+computer, turn on **Settings → Phone** and scan the code there. Keep the computer
+awake and QuoteMem running. Settings, imports and photos stay on the computer.
 [How](https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md#use-quotemem-on-your-phone).
 
 </details>

@@ -3,8 +3,6 @@
 import { portraitApi } from "./data.js";
 import { format, getLang, t } from "./i18n.js";
 
-const paired = () => window.location.protocol === "https:";
-
 function dialog({ title, onClose }) {
   const { el } = window.QM;
   const panel = el("dialog.person-dialog.portrait-dialog", { "aria-label": title });
@@ -59,7 +57,7 @@ async function album(user) {
   };
   await Promise.all([
     import(new URL("../i18n-photos.js", import.meta.url)),
-    paired() ? null : import(new URL("../views-photos.js", import.meta.url)),
+    QMPrefs.phone ? null : import(new URL("../views-photos.js", import.meta.url)),
   ]);
   return QM;
 }
@@ -109,8 +107,8 @@ export function createPortraits(state) {
       const QM = await pending;
       if (!node.isConnected || closed) { return; }
       const words = QM.t;
-      if (paired() || !QM.subjectPhotos.allowed(row)) {
-        const key = paired() ? "photos.desktop" : "photos.not_for_type";
+      if (QMPrefs.phone || !QM.subjectPhotos.allowed(row)) {
+        const key = QMPrefs.phone ? "photos.desktop" : "photos.not_for_type";
         const note = document.createElement("p");
         note.className = "card-note";
         note.textContent = words(key);

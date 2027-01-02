@@ -309,7 +309,7 @@ function buildWay(def, limits, boxFloor) {
   }
 
   return {
-    id: def.id || "way",
+    id: def.id || "way", pedestrian: def.pedestrian, turning: def.turning,
     name: def.name || "",
     bridge: def.bridge || null,
     cobble: def.cobble || null,
@@ -318,7 +318,7 @@ function buildWay(def, limits, boxFloor) {
   };
 }
 
-export function createWays(defs, { limits = null, boxFloor = null } = {}) {
+export function createWays(defs, { limits = null, boxFloor = null, access = null } = {}) {
   if (!Array.isArray(defs) || !defs.length) { return null; }
   const ways = defs.map(d => buildWay(d, limits, boxFloor)).filter(Boolean);
   if (!ways.length) { return null; }
@@ -715,6 +715,7 @@ void qmClipWay(vec3 airDir) {
 
     // First choose lamp locations every ~56 m along the climb and around the forecourt.
     for (const w of ways) {
+      if (w.pedestrian) { continue; }
       let nextLamp = 22;
       for (const p of w.nodes) {
         if (p.collar || p.s < nextLamp) { continue; }
@@ -735,6 +736,7 @@ void qmClipWay(vec3 airDir) {
           // Leave the east approach directly in front of the church porch open.
           if (e.facing && (dx * -e.facing[0] + dz * -e.facing[1]) > e.r * 0.78) { continue; }
           const lx = e.x + dx, lz = e.z + dz;
+          if (ways.some(p => p.pedestrian && p.end && Math.hypot(lx - p.end.x, lz - p.end.z) < p.end.r)) { continue; }
           const ly = e.y + e.gx * dx + e.gz * dz + KERB_H;
           lampSpots.push([lx, ly, lz, -Math.cos(ang), -Math.sin(ang)]);
         }
@@ -919,6 +921,8 @@ void qmClipWay(vec3 airDir) {
           const skirtA = isBridge ? -0.58 : Math.min(-2.4, yTerrA - A.p.y - 1.1);
           const skirtB = isBridge ? -0.58 : Math.min(-2.4, yTerrB - B.p.y - 1.1);
 
+          // At a side entrance keep the foundation, leaving the pavement flush with the drive.
+          if (access && access(uxA, uzA, uxB, uzB)) { kind = "skirt"; }
           if (kind !== "skirt") {
             const wVert = (P, lat, yOff, vUv, shade) => {
               const ux = P.p.x + P.p.nx * lat, uz = P.p.z + P.p.nz * lat;
@@ -1264,7 +1268,7 @@ void qmClipWay(vec3 airDir) {
   }
 
   return {
-    list: ways,
+    list: ways.filter(w => !w.pedestrian),
     crosses,
     box: [bx0, bz0, bx1, bz1],
     distance,

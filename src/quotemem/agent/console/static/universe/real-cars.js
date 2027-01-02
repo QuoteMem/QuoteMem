@@ -23,6 +23,7 @@
 
 import * as THREE from "./three.js";
 import { ADULTS } from "./figure-cast.js";
+import { hyper, buildHyper } from "./real-hyper.js";
 
 // m: half the length and half the width; rad: the front wheels' full lock, still inside them
 export const CAR = Object.freeze({ long: 2.18, wide: 0.94, lock: 0.42 });
@@ -34,7 +35,7 @@ const SURFACES = {
   white: [0xcfc8b8, 0.6, 0], dark: [0x0c0c0d, 0.7, 0], trim: [0x111113, 0.45, 0],
   cloth: [0x82796a, 0.95, 0], lens: [0xa9b0b2, 0.08, 0.55], tail: [0x6a0606, 0.12, 0],
   amber: [0x9c4208, 0.12, 0], plate: [0xcfcabb, 0.4, 0], glass: [0x0a0e10, 0.04, 0],
-  well: [0x060606, 1, 0],
+  well: [0x060606, 1, 0], mesh: [0x101115, 0.52, 0.32], caliper: [0x49bcfa, 0.24, 0.22],
 };
 export const PARTS = Object.freeze(Object.keys(SURFACES));
 const OWN = 4; // the first parts wear the car's own colours
@@ -137,18 +138,28 @@ class Shape {
   }
   // a face, turned the way its corners' normals look
   face(a, b, c) {
-    const p = (i) => this.position.slice(i * 3, i * 3 + 3);
-    const n = (i) => this.normal.slice(i * 4, i * 4 + 3);
-    const g = cross(sub(p(b), p(a)), sub(p(c), p(a)));
-    if (dot(g, g) < 1e-16) { return; }
-    this.index.push(a, ...(dot(g, add(add(n(a), n(b)), n(c))) < 0 ? [c, b] : [b, c]));
+    // Read the packed rows in place. Slicing them for every triangle
+    // made the worker collect thousands of temporary vectors.
+    const p = this.position, n = this.normal, i = 3 * a, j = 3 * b, k = 3 * c;
+    const u = p[j] - p[i], v = p[j + 1] - p[i + 1], w = p[j + 2] - p[i + 2];
+    const l = p[k] - p[i], m = p[k + 1] - p[i + 1], h = p[k + 2] - p[i + 2];
+    const x = v * h - w * m, y = w * l - u * h, z = u * m - v * l;
+    if (x * x + y * y + z * z < 1e-16) { return; }
+    const sum = d => n[4 * a + d] + n[4 * b + d] + n[4 * c + d];
+    const flip = x * sum(0) + y * sum(1) + z * sum(2) < 0;
+    this.index.push(a, flip ? c : b, flip ? b : c);
   }
   // rows of points, joined: at(row, column) → [point, normal, shade]
   sheet(rows, cols, part, at, loop = false) {
-    const id = Array.from({ length: rows }, (_, i) => Array.from({ length: cols }, (__, j) => {
-      const [p, n, shade] = at(i, j);
-      return this.vert(p, n, part, shade);
-    }));
+    const id = [];
+    for (let i = 0; i < rows; i++) {
+      const row = [];
+      for (let j = 0; j < cols; j++) {
+        const [p, n, shade] = at(i, j);
+        row.push(this.vert(p, n, part, shade));
+      }
+      id.push(row);
+    }
     for (let i = 0; i + 1 < rows; i++) {
       for (let j = 0; j + (loop ? 0 : 1) < cols; j++) {
         const k = (j + 1) % cols;
@@ -580,10 +591,7 @@ function buildHouse(s, glass, d, body, house, fine, door, lining) {
   const turn = cols.map((t) => (t + 2 * PI) % (2 * PI)).sort((a, b) => a - b);
   s.sheet(fine.roof + 1, turn.length, "roof", (i, j) =>
     roof([turn[j], mix(eaves, CROWN, (i / fine.roof) ** 0.9)]), true);
-  if (fine.far) { // a painted pane knows where the driver's head is behind it
-    const { x, z, hip, lean } = seatOf(d, body);
-    s.axle = [x + 0.03 - 0.605 * sin(lean), hip + 0.14 + 0.605 * cos(lean), z, 0];
-  }
+  if (fine.far) { s.axle = driverHead(seatOf(d, body)); }
   for (const { inner, middle, wide, axle } of open) {
     if (glass) { s.axle = glass.axle = axle; }
     const rings = glass && wide ? [1, 0.55, 0] : [1, 0];
@@ -847,6 +855,10 @@ function gripOf(d, body, rear) {
 export const doorOf = (design) => frontDoor(DESIGNS[design]);
 function frontDoor(d, skin) {
   if (!doors.has(d)) {
+    if (d.doors[0].hinge) {
+      doors.set(d, { ...d.doors[0], seat: seatOf(d) });
+      return doors.get(d);
+    }
     const body = skin || bodyOf(d), { front, rear, foot } = d.doors[0];
     const { handle } = gripOf(d, body, rear);
     const hinge = add(body.side(front, 0.56).p, Z, -0.035);
@@ -1026,6 +1038,11 @@ function halfRoom(d, body, x, y) {
 const DIAL = { axis: unit([-0.86, 0.5, 0]), r: 0.195, turn: 0.95 };
 DIAL.up = unit(cross(DIAL.axis, Z));
 
+// A painted pane knows where the driver's head is behind it.
+function driverHead({ x, z, hip, lean }) {
+  return [x + 0.03 - 0.605 * sin(lean), hip + 0.14 + 0.605 * cos(lean), z, 0];
+}
+
 /* Where the driver sits, the same way in every design: the head at the height of the windows, the
    back as upright as that allows, an arm's length behind the steering wheel, the feet on the floor
    before it. → {x, z: the hips over the ground, and for one who sits there (real-seat.js), in the
@@ -1035,7 +1052,7 @@ DIAL.up = unit(cross(DIAL.axis, Z));
 function seatOf(d, body) {
   const { floor: low, dash } = d.cabin, hub = [dash.x - 0.2, dash.y - 0.015];
   const about = hub[0] - 0.36, half = 0.235; // of the seat; an elbow needs a little more
-  const z = -(halfRoom(d, body, about - 0.27, dash.y + 0.1) - 0.29);
+  const z = d.cabin.z ?? -(halfRoom(d, body, about - 0.27, dash.y + 0.1) - 0.29);
   const crown = d.house.cant.y - 0.05, neck = crown - 0.285, upright = 0.31;
   const hip = max(low + 0.16, neck - 0.605 * cos(upright)), lean = Math.acos((neck - hip) / 0.605);
   const x = hub[0] - 0.535 + 0.52 * sin(lean + 0.04), { axis, up, r, turn } = DIAL;
@@ -1067,7 +1084,22 @@ function buildCabin(s, d, body, fine, lining) {
       return [[x, top(x) - 0.004, (i ? 1 : -1) * room(x)], Y, shade];
     });
   }
-  const { hip, lean, half } = seat, thick = min(0.17, hip - 0.115 - low) / 2;
+  frontSeats(s, seat, fine, lining);
+  // the rear seat lies between the wheel wells, its back above them
+  const foot = max(rear.y, d.arches[0].top + 0.02), rest = (rear.y + 0.49 - foot) / 2;
+  s.pad([rear.x + 0.05, rear.y, 0], [0.25, 0.09, WELL - 0.01], "seat", fine.pad,
+    { shade: 0.5, soft: 0.25 });
+  const across = halfRoom(d, body, shelf, rear.y + 0.49) - 0.02;
+  s.pad([rear.x - 0.17, foot + rest, 0], [0.07, rest, across], "seat",
+    fine.pad, { shade: 0.75, soft: 0.25, lean: 0.24 });
+  if (fine.rich) {
+    s.pad([cant.x + cant.a - 0.1, cant.y - 0.1, 0], [0.012, 0.03, 0.1], "trim", // the inside mirror
+      fine.post, { soft: 0.6 });
+  }
+}
+
+function frontSeats(s, seat, fine, lining, flat = false) {
+  const { hip, lean, half, floor: low } = seat, thick = min(0.17, hip - 0.115 - low) / 2;
   if (lining) { // the cushion hinges and the bases under the front seats
     lining.both(() => {
       const pin = [seat.x - 0.19, hip - 0.094, half - seat.z];
@@ -1084,32 +1116,30 @@ function buildCabin(s, d, body, fine, lining) {
       hip + out * sin(lean) + along * cos(lean), -seat.z], [0.06, 0.3, half], "seat", fine.pad,
     { shade: 0.85, soft: 0.6, lean });
   });
-  // the rear seat lies between the wheel wells, its back above them
-  const foot = max(rear.y, d.arches[0].top + 0.02), rest = (rear.y + 0.49 - foot) / 2;
-  s.pad([rear.x + 0.05, rear.y, 0], [0.25, 0.09, WELL - 0.01], "seat", fine.pad,
-    { shade: 0.5, soft: 0.25 });
-  const across = halfRoom(d, body, shelf, rear.y + 0.49) - 0.02;
-  s.pad([rear.x - 0.17, foot + rest, 0], [0.07, rest, across], "seat",
-    fine.pad, { shade: 0.75, soft: 0.25, lean: 0.24 });
   // the steering wheel
   const { axis, up, r: R } = DIAL, hub = [seat.x + seat.wheel.at[1], seat.wheel.at[0], seat.z];
   s.axle = [...hub, 3];
-  s.lathe(hub, axis, steps(fine.rich ? 4 : 3).map((t) =>
-    [R + 0.0105 * cos(t * 2 * PI), 0.0105 * sin(t * 2 * PI)]), fine.dial, "wheel", 0.9);
+  if (flat) {
+    const ring = steps(fine.dial, -PI, PI).map(a =>
+      add(add(hub, up, max(-0.82, cos(a)) * R), Z, sin(a) * R));
+    s.tube(ring, 0.016, "wheel", fine.rich ? 5 : 3);
+  } else {
+    s.lathe(hub, axis, steps(fine.rich ? 4 : 3).map((t) =>
+      [R + 0.0105 * cos(t * 2 * PI), 0.0105 * sin(t * 2 * PI)]), fine.dial, "wheel", 0.9);
+  }
   if (!fine.rich) { s.axle = [0, 0, 0, 0]; return; }
   s.lathe(hub, axis, [[0.045, -0.02], [0.042, 0], [0, 0.008]], 16, "chrome");
   for (const a of [0, PI * 0.72, PI * 1.28]) {
-    s.tube([add(hub, axis, -0.008), add(add(hub, up, -cos(a) * R), Z, sin(a) * R)],
-      0.0065, "chrome", 5);
+    const end = flat && !a ? 0.82 * R : R;
+    s.tube([add(hub, axis, -0.008), add(add(hub, up, -cos(a) * end), Z, sin(a) * end)],
+      flat ? 0.013 : 0.0065, "chrome", 5);
   }
   s.axle = [0, 0, 0, 0];
   // The short steering column angles up at the boss, leaving the knees room below.
   s.lathe(hub, unit([-1, 0.15, 0]), [[0.024, -0.21], [0.021, -0.016]], 8, "steel");
-  s.pad([cant.x + cant.a - 0.1, cant.y - 0.1, 0], [0.012, 0.03, 0.1], "trim", // the inside mirror
-    fine.post, { soft: 0.6 });
 }
 
-/* The designs, after no one car: a saloon, a coupé on wire wheels, a small town car ---- */
+/* The designs ---- */
 
 // Curves are [x, value] knots in metres. arches: middle, half width and top. tyre: radius, half
 // width, middle. house: the cabin's edge (base) and the roof's (cant) as rounded oblongs, its
@@ -1230,6 +1260,7 @@ export const DESIGNS = Object.freeze({
     cabin: { floor: 0.225, rear: { x: -0.74, y: 0.53 },
       dash: { x: 0.42, y: 0.91, part: "body" } },
   },
+  hyper,
 });
 
 // How finely each level is cut: columns over an arch, the cabin, the ends and the length, `room` m
@@ -1259,8 +1290,14 @@ const LEVELS = [
 ];
 
 export function buildCar(d, level, lining = null) {
-  const fine = LEVELS[level], body = bodyOf(d), house = houseOf(d, body);
+  const fine = LEVELS[level];
   const s = new Shape(), glass = fine.far ? null : new Shape(); // one sees through it but from afar
+  if (d === hyper) {
+    buildHyper(s, glass, d, fine, frontDoor(d), lining,
+      { curve, steps, unit, add, sub, cross, between, lineDoor, frontSeats, driverHead });
+    return { ...s.arrays(), glass: glass && glass.arrays() };
+  }
+  const body = bodyOf(d), house = houseOf(d, body);
   const door = glass && frontDoor(d, body);
   buildBody(s, d, body, fine, door, lining);
   buildHouse(s, glass, d, body, house, fine, door, lining);
@@ -1275,10 +1312,10 @@ export function buildCar(d, level, lining = null) {
 
 export function carKit() {
   return Object.fromEntries(Object.entries(DESIGNS).map(([name, d]) => {
-    const body = bodyOf(d), lining = new Shape();
+    const body = d === hyper ? null : bodyOf(d), lining = new Shape();
     return [name, {
       base: d.arches[1].x - d.arches[0].x, radius: d.tyre.r, reach: max(...d.bumper.reach),
-      lamps: lampsOf(d, body), seat: seatOf(d, body),
+      lamps: d.lights ?? lampsOf(d, body), seat: seatOf(d, body),
       levels: LEVELS.map((_, level) => buildCar(d, level, level ? null : lining)),
       lining: lining.arrays(),
     }];
@@ -1294,8 +1331,11 @@ const PAINTS = [ // body, roof, wheels, seats
   [0x8b9092, 0x8b9092, 0x8b9092, 0x6b1a14], [0x5a0b0e, 0x5a0b0e, 0x5a0b0e, 0x17130f],
   [0x17363d, 0x17363d, 0x17363d, 0x76533a], [0x486675, 0xbdb49d, 0xbdb49d, 0x74302a],
   [0x5b6e55, 0xbdb49d, 0x5b6e55, 0x6f4326], [0xbdb49d, 0xbdb49d, 0xbdb49d, 0x7a2019],
+  [0x1265a3, 0x041331, 0x1b1c23, 0x402819], [0x08090b, 0x393c42, 0x171819, 0x682416],
+  [0xe9edee, 0x061733, 0x17181a, 0x734729],
 ];
 const WEARS = { // which of them each design comes in
+  hyper: [12, 13, 14],
   saloon: [0, 3, 2, 4, 1, 5], coupe: [6, 7, 5, 11, 8, 0], town: [9, 11, 10, 7, 8, 3],
 };
 const NAMES = Object.keys(DESIGNS);
@@ -1345,12 +1385,13 @@ export function pitchCar(car, floor) {
 // design, paint and driver (one number for a figure and its clothes) of the car with this number,
 // always the same for the same number; the next whole number is another design, and another figure
 // at the wheel (steps of the golden ratio)
-export function lookOf(seed) {
+export function lookOf(seed, preferred) {
   const part = (x) => x - floor(x), kind = part(seed * 987.618034 + 0.3);
   const r = (k) => part(sin(seed * 127.1 + k * 311.7) * 43758.5453);
-  const design = NAMES[kind < 0.38 ? 0 : kind < 0.64 ? 1 : 2], paints = WEARS[design];
+  const design = preferred ?? NAMES[kind < 0.38 ? 0 : kind < 0.64 ? 1 : kind < 0.975 ? 2 : 3];
+  const paints = WEARS[design];
   const who = floor(part(seed * 0.618034 + 0.1) * FOLK) + FOLK * floor(r(4) * DYES);
-  return { design, paint: paints[floor(r(2) * paints.length)], turn: r(3) * 6.28, who };
+  return { design, paint: paints[preferred ? 0 : floor(r(2) * paints.length)], turn: r(3) * 6.28, who };
 }
 
 // Per copy: aCar = its paint, plus as many paints again for each driver, one more than `who` (none:
@@ -1406,7 +1447,7 @@ const PLACE = /* glsl */ `
     vFrom = transformed - hub.xyz; // what a painted pane needs to show who sits behind it
     vRay = transformed - transpose(mat3(instanceMatrix)) * (qmEye - instanceMatrix[3].xyz);
   #endif
-  vLit = aLit.xyz; vSpot = vec3(position.z, part.y / 255.0, 0.0);
+  vLit = aLit.xyz; vSpot = vec3(position.z, part.y / 255.0, position.y);
   #ifdef QM_TOWN
     vTown = (instanceMatrix * vec4(transformed, 1.0)).xyz;
     vTownN = mat3(instanceMatrix) * objectNormal;
@@ -1466,6 +1507,13 @@ const COLOUR = /* glsl */ `
     qs = vec4(${IS("roof")} ? vec3(0.2, 0.18, 0.15) : vec3(0.02), 0.9); metal = 0.0;
   }
   diffuseColor = vec4(qs.rgb, 1.0);
+  if (vCar.y >= 12.0 && ${IS("plate")}) { diffuseColor.rgb *= 0.035; }
+  if (${IS("mesh")}) {
+    vec2 uv = vSpot.xz * 56.0;
+    float weave = sin(uv.x * 3.14) * sin(uv.y * 3.14);
+    diffuseColor.rgb *= 0.45 + 2.5 * (1.0 - smoothstep(0.05, 0.36, abs(weave)))
+      * (1.0 - smoothstep(0.4, 1.0, length(fwidth(uv))));
+  }
 `;
 // a driver: the picture of the figure, in its own fabrics
 const PERSON = /* glsl */ `
@@ -1482,6 +1530,11 @@ const FLUTES = /* glsl */ `
   }
 `;
 const GLOW = /* glsl */ `
+  if (vCar.y >= 12.0) {
+    if (${IS("seat")}) { totalEmissiveRadiance += vec3(0.045, 0.018, 0.006) * vLit.y; }
+    if (${IS("lens")}) { totalEmissiveRadiance += vec3(0.4, 0.56, 0.72); }
+    if (${IS("tail")}) { totalEmissiveRadiance += vec3(0.22, 0.003, 0.001); }
+  }
   if (${IS("lens")}) {
     float at = saturate(dot(normal, normalize(vViewPosition)));
     totalEmissiveRadiance += vec3(1.0, 0.8, 0.5) * vLit.y * (0.9 + 4.6 * at * at);
@@ -1501,7 +1554,7 @@ const SHADE = /* glsl */ ` // the sun on a thin edge stays a glint, not a row of
 `;
 const PANE = /* glsl */ ` // what the glass mirrors, and the dark it lays over what is behind it
   float edge = 0.04 + 0.96 * pow(1.0 - saturate(dot(geometryNormal, geometryViewDir)), 5.0);
-  gl_FragColor = vec4(totalSpecular, mix(0.36, 1.0, edge));
+  gl_FragColor = vec4(totalSpecular, mix(vCar.y >= 12.0 ? 0.79 : 0.36, 1.0, edge));
 `;
 
 // One material for a whole car, near or far (kind "car"), one for the panes one sees through near
@@ -1725,7 +1778,10 @@ export function createFleet({ parent, camera, air, street = [0.3, 1] }) {
         mesh.renderOrder = order;
         return mesh;
       };
-      const levels = [...kit[name].levels, outline(DESIGNS[name])].map((level, i) => ({
+      // A rare shape keeps its last mesh to the horizon in one draw.
+      const shapes = kit[name].levels.slice();
+      if (DESIGNS[name] !== hyper) { shapes.push(outline(DESIGNS[name])); }
+      const levels = shapes.map((level, i) => ({
         mesh: part(level, i, i), // the nearest panes last
         glass: level.glass && part(level.glass, "glass" + i, i, pane, 1 - i),
       }));
@@ -1791,7 +1847,9 @@ export function createFleet({ parent, camera, air, street = [0.3, 1] }) {
     if (dt <= 0 || (!dx && !dz && !car.speed && !car.driven && !car.brake)) { return; }
     const turned = angle(at.yaw - car.yaw);
     Object.assign(car, { x: at.x, z: at.z, yaw: at.yaw });
-    if (hypot(dx, dz) > 3) { // put somewhere else, not driven there
+    // A dropped frame at speed can cover more than three metres.
+    const travel = car.driven ? (DESIGNS[car.design].drive?.top ?? 0) * dt : 0;
+    if (hypot(dx, dz) > max(3, travel + 0.01)) { // put somewhere else, not driven there
       car.speed = car.pace = 0;
       return;
     }
@@ -1808,7 +1866,7 @@ export function createFleet({ parent, camera, air, street = [0.3, 1] }) {
     // touch and a little throttle by turns, stay near it and light no lamp.
     car.pace = max(abs(car.speed), mix(car.pace, abs(car.speed), soon(2)));
     car.slows = car.pace - abs(car.speed) > (car.slows ? 0.3 : 0.8);
-    const on = car.driven && (car.slows || abs(car.speed) < 0.2) ? 1 : 0;
+    const on = car.driven && (car.slows || abs(car.speed) < 0.2 || at.braking) ? 1 : 0;
     car.brake += (on - car.brake) * soon(18);
     if (car.brake < 0.004) { car.brake = 0; }
   }
@@ -1816,7 +1874,7 @@ export function createFleet({ parent, camera, air, street = [0.3, 1] }) {
   // `mix` how much of the new one. One that comes into view shows its shape at once.
   function shape(car, dt) {
     const near = reach.findIndex((m, i) => car.far < (i === car.level ? m * SLACK : m));
-    const wanted = only ?? (near < 0 ? 3 : near);
+    const wanted = min(sets[car.design].levels.length - 1, only ?? (near < 0 ? 3 : near));
     if (car.tick !== tick - 1 || dt <= 0) { Object.assign(car, { level: wanted, mix: 1 }); }
     else if (car.mix < 1) { car.mix = min(1, car.mix + dt / CHANGE); }
     else if (wanted !== car.level) { car.was = car.level; car.level = wanted; car.mix = 0; }
@@ -1981,7 +2039,9 @@ export function createFleet({ parent, camera, air, street = [0.3, 1] }) {
       // Wheels and brakes follow at 15 Hz far away and 6 Hz out of sight. Positions stay live.
       const near = visible && (car.tick !== tick - 1 || car.far < reach[1]);
       if (car.seated) { car.seated = false; }
-      else {
+      else if (!car.shown && !car.driven?.sit && !car.guest) {
+        car.x = car.at.x; car.z = car.at.z; car.yaw = car.at.yaw; car.elapsed = 0;
+      } else {
         car.elapsed += dt;
         if (dt > 0 && (car.driven?.sit || near || car.elapsed >= (visible ? 1 / 15 : 1 / 6))) {
           move(car, car.elapsed);
@@ -2015,6 +2075,15 @@ export function createFleet({ parent, camera, air, street = [0.3, 1] }) {
   }
   return {
     group, cars, seen, add, build, update,
+    // Compile the shared shader before the first individual skin comes into view.
+    driverSample() {
+      const material = materials.find(m => m.name === "car-driver");
+      if (!material) { return null; }
+      // As on a seated driver, normals and instancing both affect the program.
+      const sample = new THREE.InstancedMesh(group.children[0].geometry, material, 0);
+      sample.receiveShadow = true;
+      return sample;
+    },
     night(value) { night = value; },
     quality(name, level = null) { reach = REACH[name] || REACH.high; only = level; },
     stats() {

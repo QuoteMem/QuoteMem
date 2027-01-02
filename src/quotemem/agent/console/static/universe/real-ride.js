@@ -131,6 +131,7 @@ export function takeVehicle(city, o, walk, people, rider, reduced) {
   if (!p) { return null; }
   // Whoever sits at the wheel is asked for the car first (real-handover.js).
   let ask = handOver(city, o, p, walk, people, rider);
+  const keptRunning = Boolean(ask);
   if (o.path && !ask) { city.claim(o); }
   const bike = o.kind === "bike", duration = bike ? 1.12 : 1.62;
   let stuck = 0; // s with the pedal down and no way to go
@@ -189,6 +190,9 @@ export function takeVehicle(city, o, walk, people, rider, reduced) {
   }
   return {
     get aboard() { return aboard && !done; },
+    get leaving() { return Boolean(stopping); },
+    get running() { return keptRunning; },
+    get door() { return p && !bike ? opening(p.t, p) : ask?.hand ? opening(ask.hand.t) : 0; },
     get transfer() { return aboard ? p : ask?.hand ?? null; },
     // What is said to the driver or answered, and whether the user is speaking.
     get words() { return ask?.words ?? null; },

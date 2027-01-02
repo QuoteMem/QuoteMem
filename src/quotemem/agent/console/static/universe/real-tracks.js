@@ -4,7 +4,7 @@
    the pressed hollow and more its raised edge, so it is right in every light. The falling snow fills a
    mark again, and the oldest makes room for the newest.
 
-   createTracks(keep, uniform) → tracks
+   createTracks(keep, uniform, bare) → tracks; bare(x, y, z): no snow lies there, so nothing is marked
      step(ball, heel, y, side, ago)     a shoe that came down: where its ball and heel are ({x, z}), the ground,
                                         left (1) or right (-1), and how many seconds ago
      paw(x, y, z, yaw, size)            one paw
@@ -81,7 +81,7 @@ function marks(name, keep, uniform, room, plane, vertexShader, fragmentShader, o
   } };
 }
 
-export function createTracks(keep, uniform) {
+export function createTracks(keep, uniform, bare = () => false) {
   const prints = marks("footprints", keep, uniform, ROOM.prints, new THREE.PlaneGeometry(2, 2), /* glsl */ `
     attribute vec4 aAt; attribute vec4 aShape; varying vec2 vAt; varying vec2 vSun; flat varying float vSide;
     void main() { // aAt: x, y, z, yaw; aShape: half its width, half its length, when, which foot (0: a paw)
@@ -165,14 +165,14 @@ export function createTracks(keep, uniform) {
     meshes: [prints.mesh, ruts.mesh],
     step(ball, heel, y, side, ago = 0) {
       const dx = ball.x - heel.x, dz = ball.z - heel.z, long = hypot(dx, dz) * SHOE.long;
-      if (!(long > 0.08 && Number.isFinite(y))) { return; }
+      if (!(long > 0.08 && Number.isFinite(y)) || bare(ball.x, y, ball.z)) { return; }
       prints.add({ aAt: [heel.x + dx * SHOE.middle, y, heel.z + dz * SHOE.middle, atan2(dx, dz)],
         aShape: [long * SHOE.broad / 2, long / 2, now() - ago, side] });
     },
-    paw(x, y, z, yaw, size) { prints.add({ aAt: [x, y, z, yaw], aShape: [size, size, now(), 0] }); },
+    paw(x, y, z, yaw, size) { if (!bare(x, y, z)) { prints.add({ aAt: [x, y, z, yaw], aShape: [size, size, now(), 0] }); } },
     // The last piece of a rut reaches to the wheel. A bend, a reversal or its full length starts the next.
     roll(wheel, x, y, z, yaw, width) {
-      if (!Number.isFinite(y)) { wheel.x = NaN; return; }
+      if (!Number.isFinite(y) || bare(x, y, z)) { wheel.x = NaN; return; }
       const step = hypot(x - wheel.x, z - wheel.z);
       if (!(step <= APART)) {
         wheel.ax = wheel.x = x; wheel.ay = wheel.y = y; wheel.az = wheel.z = z;

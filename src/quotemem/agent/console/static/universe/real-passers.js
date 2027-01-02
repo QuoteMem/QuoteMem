@@ -23,7 +23,7 @@ export function dressWalkers(walkers, outfits) {
 }
 
 // One still pose and the evenly spaced phases of the walking recording.
-function poses(source, idle, walk, gait) {
+export function streetPoses({ source, idle, walk, gait }) {
   const person = SkeletonUtils.clone(source);
   person.scale.setScalar(0.01);
   const mesh = person.getObjectByName("far");
@@ -104,8 +104,9 @@ export function procession({ camera, site, map, shadow, figures, walkers, crowd,
   }
   const shade = copies(new THREE.PlaneGeometry(0.83, 0.8).rotateX(-Math.PI / 2),
     shadow, walkers.length + SPARE * figures.length);
-  const batches = figures.map(({ source, idle, walk, gait, pick }) => {
-    const geometry = poses(source, idle, walk, gait);
+  const batches = figures.map(figure => {
+    const { gait, pick } = figure;
+    const geometry = figure.poses ?? streetPoses(figure);
     const room = Math.ceil(walkers.length / figures.length) + SPARE;
     const mesh = copies(geometry, paint, room);
     mesh.receiveShadow = true;

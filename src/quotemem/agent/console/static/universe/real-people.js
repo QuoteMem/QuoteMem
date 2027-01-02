@@ -12,6 +12,7 @@
 import * as THREE from "./three.js";
 import { ADULTS } from "./figure-cast.js";
 import { SUN_ALL, SUN_FACING } from "./real-light.js";
+import { thinAtLens } from "./real-eye.js";
 
 const SKIN_WRAP = new THREE.Color(1.0, 0.42, 0.3);   // the colour light takes under skin
 const NEAR_SHADOWS = 9;                               // people nearest the camera cast shadows
@@ -111,6 +112,7 @@ function personShader(std, spec, outfit) {
         reflectedLight.indirectDiffuse *= mix(vec3(1.0), vec3(1.06, 0.97, 0.94), skinMask);`);
   };
   std.customProgramCacheKey = () => "real-person";
+  thinAtLens(std);
 }
 
 // hair and lashes: alpha-cut cards with a soft anisotropic sheen along the strands and a warm rim
@@ -132,7 +134,7 @@ function hairMaterial(m) {
     if (m.name === "f011_opacity") { hair.side = THREE.FrontSide; }
   }
   if (hair.map) { hair.map.colorSpace = THREE.SRGBColorSpace; hair.map.anisotropy = 8; }
-  return hair;
+  return thinAtLens(hair);
 }
 
 // a person's materials: maps kept, roughness from the specular map, skin and dye in the shader
@@ -265,7 +267,7 @@ export function addScarf(person) {
   const cloth = new THREE.MeshStandardMaterial({
     color: 0xcf8942, map: knit(), roughness: 0.94, vertexColors: true,
   });
-  const scarf = new THREE.Mesh(g, cloth);
+  const scarf = new THREE.Mesh(g, thinAtLens(cloth));
   scarf.receiveShadow = scarf.castShadow = true;
   scarf.position.copy(neck.position);
   // Follow the jacket when the shoulders turn, independently of a nod or glance.

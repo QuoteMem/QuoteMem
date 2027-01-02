@@ -120,6 +120,7 @@ from quotemem.api.memory_graph import (
     view_mark,
 )
 from quotemem.api.memory_list import MemoryListing, MemoryListRequestV1
+from quotemem.api.memory_match import MatchCache, MemoryMatch, MemoryMatcher, TextVectors
 from quotemem.api.memory_neighbourhood import MemoryNeighbourhoodRequestV1
 from quotemem.api.memory_retire import MemoryRetire, QuotedRange, memories_held, memories_quoting
 from quotemem.api.memory_source import (
@@ -567,6 +568,8 @@ class AgentStore:
         self._graphs = GraphCache(clock_ms)
         self._system = DerivedCache(clock_ms)
         self._conversations = SourceCache(clock_ms)
+        self._texts = TextVectors()
+        self._matches = MatchCache()
 
     # Composition -----------------------------------------------------------------
     def capturing(self, factory: ControllerFactory) -> ControllerFactory:
@@ -610,6 +613,8 @@ class AgentStore:
     def read_waiting_again(self) -> None:
         """Read the messages set aside again now, with other models. A store that is not open
         yet does so when it opens."""
+        self._texts.clear()
+        self._matches.clear()
         if self._captured is not None:
             self._captured.controller.read_waiting_again()
 
@@ -1097,6 +1102,25 @@ class AgentStore:
 
         return self._admitted(read)
 
+    def match(self, user_id: str, texts: Sequence[str]) -> MemoryMatch | None:
+        """A page's own ``texts`` against a user's current memories (``api.memory_match``);
+        None for a user without memories. Read only, and no memory leaves the store.
+
+        Raises:
+            QuoteMemError: ``service_unhealthy`` while the store is not open or stopping;
+                the read's and the embedding provider's refusals.
+        """
+        def read(captured: _Captured) -> MemoryMatch | None:
+            ready = captured.ready
+            lifetime = self._lifetime
+            return MemoryMatcher(
+                ready.writer, captured.publisher, captured.auth, ready.providers.embedding,
+                self._texts, clock=self._clock_ms, cache=self._matches,
+                stop=None if lifetime is None else lifetime.stopping,
+            ).match(self._scope(captured, user_id), texts)
+
+        return self._admitted(read, user_id)
+
     def system_tables(self, request: SystemTablesRequestV1, mark: str | None) -> bytes:
         """A user's system data stores as ``/memory/system/tables`` answers them
         (``api.memory_system``).
@@ -1237,6 +1261,8 @@ class AgentStore:
         them anyway, since every such change commits). The system data view's kept rows and
         the label projections go with them."""
         self._graphs.clear()
+        self._matches.clear()
+        self._texts.clear()
         self._system.clear()
         self._conversations.clear()
         self._clear_projections()

@@ -1,0 +1,918 @@
+{
+ "pieces": [
+  {
+   "id": "scarf-wool-red",
+   "form": "scarf",
+   "wearer": "adult",
+   "name": {
+    "en": "Red wool scarf",
+    "zh": "红色羊毛围巾"
+   },
+   "line": {
+    "en": "Soft wool, long enough to go round twice.",
+    "zh": "柔软的羊毛，够绕上两圈。"
+   },
+   "fits": [
+    "likes warm woollen scarves",
+    "needs a warm scarf for the winter",
+    "has lost a scarf",
+    "often has a cold neck in winter",
+    "喜欢暖和的羊毛围巾",
+    "需要一条冬天戴的围巾",
+    "围巾丢了"
+   ],
+   "against": [
+    "hates wearing scarves",
+    "cannot stand anything around the neck",
+    "already has plenty of scarves",
+    "is allergic to wool",
+    "不爱戴围巾",
+    "已经有很多围巾了",
+    "对羊毛过敏",
+    "has just got a new scarf",
+    "has a cupboard full of scarves",
+    "柜子里全是围巾",
+    "刚买了一条新围巾"
+   ]
+  },
+  {
+   "id": "scarf-silk-blue",
+   "form": "square",
+   "wearer": "adult",
+   "name": {
+    "en": "Sea-blue silk square",
+    "zh": "海蓝色丝巾"
+   },
+   "line": {
+    "en": "A square of sea blue that weighs almost nothing.",
+    "zh": "一方海蓝，轻得几乎没有重量。"
+   },
+   "fits": [
+    "loves silk scarves",
+    "is looking for an elegant silk scarf",
+    "has lost a scarf",
+    "喜欢戴丝巾",
+    "想要一条好看的丝巾",
+    "丝巾丢了"
+   ],
+   "against": [
+    "hates wearing scarves",
+    "cannot stand anything around the neck",
+    "already has plenty of scarves",
+    "不爱戴围巾",
+    "已经有很多丝巾了",
+    "has just got a new silk scarf",
+    "has a cupboard full of silk scarves",
+    "柜子里全是丝巾",
+    "刚买了一条新丝巾"
+   ]
+  },
+  {
+   "id": "coat-camel",
+   "form": "coat",
+   "wearer": "adult",
+   "name": {
+    "en": "Camel coat",
+    "zh": "驼色大衣"
+   },
+   "line": {
+    "en": "A long, quiet line for the cold months.",
+    "zh": "利落的长线条，陪你过完冬天。"
+   },
+   "fits": [
+    "likes long elegant coats",
+    "needs a warm winter coat",
+    "has a winter coat that is worn out",
+    "喜欢穿大衣",
+    "需要一件冬天穿的大衣",
+    "冬天的大衣穿旧了"
+   ],
+   "against": [
+    "dislikes wearing coats",
+    "already has a good winter coat",
+    "is allergic to wool",
+    "不喜欢穿大衣",
+    "刚买了一件冬天的大衣",
+    "对羊毛过敏",
+    "has just got a new coat",
+    "has a cupboard full of coats",
+    "柜子里全是大衣",
+    "刚买了一件新大衣"
+   ]
+  },
+  {
+   "id": "coat-rain-navy",
+   "form": "raincoat",
+   "wearer": "adult",
+   "name": {
+    "en": "Navy raincoat",
+    "zh": "藏蓝色风雨衣"
+   },
+   "line": {
+    "en": "For days when the sky cannot decide.",
+    "zh": "留给天色拿不定主意的日子。"
+   },
+   "fits": [
+    "needs a raincoat",
+    "has a raincoat that leaks",
+    "需要一件风雨衣",
+    "风雨衣漏水"
+   ],
+   "against": [
+    "does not want a raincoat",
+    "already has a good raincoat",
+    "would rather get wet than wear a raincoat",
+    "不想穿雨衣",
+    "已经有一件雨衣了",
+    "dislikes being out in the rain",
+    "不喜欢下雨天出门",
+    "has just got a new raincoat",
+    "has a cupboard full of raincoats",
+    "柜子里全是风雨衣",
+    "刚买了一件新风雨衣"
+   ]
+  },
+  {
+   "id": "jacket-down",
+   "form": "puffer",
+   "wearer": "adult",
+   "name": {
+    "en": "Dark green down jacket",
+    "zh": "墨绿色羽绒服"
+   },
+   "line": {
+    "en": "Light to carry, warm to stand still in.",
+    "zh": "拿在手里很轻，站在风里很暖。"
+   },
+   "fits": [
+    "needs a warm jacket for very cold weather",
+    "has a winter jacket that is broken",
+    "需要一件保暖的羽绒服",
+    "羽绒服坏了",
+    "often goes skiing in winter",
+    "冬天常去滑雪",
+    "needs a warm winter coat"
+   ],
+   "against": [
+    "dislikes puffy down jackets",
+    "already has a warm winter jacket",
+    "is allergic to down and feathers",
+    "不喜欢穿羽绒服",
+    "刚买了一件羽绒服",
+    "has just got a new winter jacket",
+    "has a cupboard full of winter jackets",
+    "柜子里全是羽绒服"
+   ]
+  },
+  {
+   "id": "blazer-ink",
+   "form": "blazer",
+   "wearer": "adult",
+   "name": {
+    "en": "Ink-blue blazer",
+    "zh": "墨蓝色西装外套"
+   },
+   "line": {
+    "en": "Clean shoulders, and room to move.",
+    "zh": "肩线干净，也不拘束。"
+   },
+   "fits": [
+    "likes tailored suits and jackets",
+    "needs a suit jacket for an interview or a wedding",
+    "has nothing formal to wear",
+    "喜欢穿西装",
+    "需要一件正式的西装外套",
+    "没有正式的衣服可穿"
+   ],
+   "against": [
+    "dislikes suits and formal clothes",
+    "already has enough suits",
+    "no longer needs to wear a suit",
+    "不喜欢穿西装",
+    "已经有好几套西装了",
+    "has just got a new suit",
+    "has a cupboard full of suits",
+    "柜子里全是西装",
+    "刚买了一套新西装"
+   ]
+  },
+  {
+   "id": "knit-cream",
+   "form": "knit",
+   "wearer": "adult",
+   "name": {
+    "en": "Cream sweater",
+    "zh": "米白色毛衣"
+   },
+   "line": {
+    "en": "A thick knit with a high, soft collar.",
+    "zh": "厚实的针织，柔软的高领。"
+   },
+   "fits": [
+    "loves thick knitted sweaters",
+    "needs a warm sweater",
+    "has a sweater that shrank or has holes",
+    "is always cold",
+    "喜欢穿厚毛衣",
+    "需要一件暖和的毛衣",
+    "毛衣缩水或者破洞了"
+   ],
+   "against": [
+    "dislikes sweaters with a high neck",
+    "already has enough sweaters",
+    "is allergic to wool",
+    "不喜欢穿毛衣",
+    "毛衣已经够多了",
+    "对羊毛过敏",
+    "has just got a new sweater",
+    "has a cupboard full of sweaters",
+    "柜子里全是毛衣",
+    "刚买了一件新毛衣"
+   ]
+  },
+  {
+   "id": "knit-lounge",
+   "form": "lounge",
+   "wearer": "adult",
+   "name": {
+    "en": "Soft grey lounge set",
+    "zh": "浅灰色家居服"
+   },
+   "line": {
+    "en": "Made for the slow half of the day.",
+    "zh": "留给一天里慢下来的那一半。"
+   },
+   "fits": [
+    "enjoys staying at home on the sofa",
+    "likes loose and comfortable clothes",
+    "needs comfortable clothes for home",
+    "喜欢宅在家里",
+    "想要宽松舒服的家居服",
+    "家居服穿旧了"
+   ],
+   "against": [
+    "dislikes lounging about at home",
+    "does not like loose clothes",
+    "already has enough comfortable clothes for home",
+    "不喜欢待在家里",
+    "家居服已经够多了",
+    "has just got new clothes for lounging at home",
+    "has a cupboard full of comfortable clothes for home",
+    "柜子里全是家居服",
+    "刚买了一套新家居服"
+   ]
+  },
+  {
+   "id": "dress-evening",
+   "form": "dress",
+   "wearer": "adult",
+   "name": {
+    "en": "Black evening dress",
+    "zh": "黑色晚装裙"
+   },
+   "line": {
+    "en": "It lets the evening do the talking.",
+    "zh": "安静的黑，把话留给夜晚。"
+   },
+   "fits": [
+    "loves dressing up in evening gowns",
+    "needs a dress for a gala or a formal dinner",
+    "likes going to the opera and the theatre",
+    "喜欢穿晚礼服",
+    "需要一条参加晚宴的礼服裙",
+    "常去听歌剧和看戏"
+   ],
+   "against": [
+    "dislikes wearing dresses",
+    "avoids formal evenings and dressing up",
+    "already has enough evening dresses",
+    "不喜欢穿裙子",
+    "已经有好几条礼服裙了",
+    "finds the opera and the theatre boring",
+    "觉得听歌剧和看戏很无聊",
+    "has just got a new evening dress",
+    "has a cupboard full of evening dresses",
+    "柜子里全是礼服裙",
+    "刚买了一条新礼服裙"
+   ]
+  },
+  {
+   "id": "dress-linen",
+   "form": "dress",
+   "wearer": "adult",
+   "name": {
+    "en": "Sand linen dress",
+    "zh": "沙色亚麻裙"
+   },
+   "line": {
+    "en": "Linen the colour of a dry beach.",
+    "zh": "晒干的沙滩那样的颜色。"
+   },
+   "fits": [
+    "loves light linen dresses in summer",
+    "needs a summer dress",
+    "likes light clothes in hot weather",
+    "喜欢夏天穿亚麻裙子",
+    "想要一条夏天的连衣裙",
+    "夏天的裙子破了"
+   ],
+   "against": [
+    "dislikes wearing dresses",
+    "does not like linen clothes",
+    "already has enough summer dresses",
+    "不喜欢穿裙子",
+    "夏天的裙子已经够多了",
+    "has just got a new summer dress",
+    "has a cupboard full of summer dresses",
+    "柜子里全是夏天的裙子",
+    "刚买了一条新夏天的裙子"
+   ]
+  },
+  {
+   "id": "shirt-white",
+   "form": "shirt",
+   "wearer": "adult",
+   "name": {
+    "en": "White shirt",
+    "zh": "白衬衫"
+   },
+   "line": {
+    "en": "Plain cotton, pressed and ready.",
+    "zh": "素净的棉布，熨好了等你。"
+   },
+   "fits": [
+    "likes wearing crisp white shirts",
+    "needs a white shirt for work",
+    "has a stained white shirt",
+    "喜欢穿白衬衫",
+    "需要一件上班穿的白衬衫",
+    "白衬衫弄脏了"
+   ],
+   "against": [
+    "dislikes wearing shirts",
+    "finds shirts and collars uncomfortable",
+    "already has enough white shirts",
+    "不喜欢穿衬衫",
+    "白衬衫已经够多了",
+    "has just got a new white shirt",
+    "has a cupboard full of white shirts",
+    "柜子里全是白衬衫",
+    "刚买了一件新白衬衫"
+   ]
+  },
+  {
+   "id": "shoes-running",
+   "form": "runner",
+   "wearer": "adult",
+   "name": {
+    "en": "White and amber running shoes",
+    "zh": "白色与琥珀色跑鞋"
+   },
+   "line": {
+    "en": "For the hour before the city wakes.",
+    "zh": "留给城市醒来之前的那一小时。"
+   },
+   "fits": [
+    "loves running and jogging",
+    "is training for a race",
+    "needs new running shoes",
+    "has torn running shoes",
+    "喜欢跑步",
+    "需要一双新跑鞋",
+    "跑鞋磨破了",
+    "had a running shoe ruined",
+    "跑鞋坏了"
+   ],
+   "against": [
+    "hates running and jogging",
+    "has stopped running",
+    "already has new running shoes",
+    "does not want running shoes",
+    "不喜欢跑步",
+    "刚买了一双新跑鞋",
+    "has just got a new pair of running shoes",
+    "has a cupboard full of running shoes",
+    "柜子里全是跑鞋"
+   ]
+  },
+  {
+   "id": "shoes-oxford",
+   "form": "oxford",
+   "wearer": "adult",
+   "name": {
+    "en": "Cognac oxford shoes",
+    "zh": "干邑色牛津鞋"
+   },
+   "line": {
+    "en": "A plain toe and a deep, even shine.",
+    "zh": "素面鞋头，光泽深而匀。"
+   },
+   "fits": [
+    "likes classic leather dress shoes",
+    "needs formal shoes for an occasion",
+    "has formal shoes that are broken",
+    "喜欢经典的皮鞋",
+    "需要一双正式场合穿的皮鞋",
+    "皮鞋坏了"
+   ],
+   "against": [
+    "dislikes formal shoes",
+    "already has enough dress shoes",
+    "does not wear leather",
+    "不喜欢穿皮鞋",
+    "刚买了一双皮鞋",
+    "不要真皮做的东西",
+    "has just got a new pair of dress shoes",
+    "has a cupboard full of dress shoes",
+    "柜子里全是皮鞋"
+   ]
+  },
+  {
+   "id": "boots-walking",
+   "form": "boot",
+   "wearer": "adult",
+   "name": {
+    "en": "Brown walking boots",
+    "zh": "棕色徒步靴"
+   },
+   "line": {
+    "en": "A steady step on wet stone.",
+    "zh": "踩在湿石头上，也一样稳。"
+   },
+   "fits": [
+    "loves hiking in the mountains",
+    "likes long walks in nature",
+    "needs walking boots",
+    "has hiking boots that are worn out",
+    "喜欢徒步登山",
+    "需要一双登山靴",
+    "登山靴穿坏了",
+    "often goes hiking",
+    "went on a long hike",
+    "经常去徒步"
+   ],
+   "against": [
+    "hates hiking and long walks",
+    "has stopped hiking",
+    "already has good hiking boots",
+    "does not wear leather",
+    "不喜欢徒步登山",
+    "刚买了一双登山靴",
+    "不要真皮做的东西",
+    "has just got a new pair of hiking boots",
+    "has a cupboard full of hiking boots",
+    "柜子里全是登山靴"
+   ]
+  },
+  {
+   "id": "slippers-felt",
+   "form": "slipper",
+   "wearer": "adult",
+   "name": {
+    "en": "Grey felt slippers",
+    "zh": "灰色毛毡拖鞋"
+   },
+   "line": {
+    "en": "Thick felt between you and a cold floor.",
+    "zh": "厚厚的毛毡，隔开冰凉的地板。"
+   },
+   "fits": [
+    "has cold feet at home",
+    "needs slippers for the house",
+    "has worn-out slippers",
+    "在家脚冷",
+    "需要一双拖鞋",
+    "拖鞋穿破了"
+   ],
+   "against": [
+    "dislikes wearing slippers",
+    "likes to go barefoot at home",
+    "already has slippers",
+    "不喜欢穿拖鞋",
+    "刚买了一双拖鞋",
+    "has just got a new pair of slippers",
+    "has a cupboard full of slippers",
+    "柜子里全是拖鞋"
+   ]
+  },
+  {
+   "id": "bag-tote",
+   "form": "tote",
+   "wearer": "adult",
+   "name": {
+    "en": "Tan tote",
+    "zh": "浅棕色托特包"
+   },
+   "line": {
+    "en": "Holds a day's worth, and stands on its own.",
+    "zh": "装得下一整天，放下也站得稳。"
+   },
+   "fits": [
+    "likes roomy handbags",
+    "needs a bag for a laptop and shopping",
+    "has a handbag that is broken",
+    "喜欢大容量的手提包",
+    "需要一个能装电脑的手提包",
+    "手提包坏了"
+   ],
+   "against": [
+    "dislikes carrying handbags",
+    "already has too many bags",
+    "does not want anything made of leather",
+    "不喜欢拿手提包",
+    "包已经够多了",
+    "不要真皮做的东西",
+    "has just got a new handbag",
+    "has a cupboard full of handbags",
+    "柜子里全是手提包",
+    "刚买了一个新手提包"
+   ]
+  },
+  {
+   "id": "bag-evening",
+   "form": "clutch",
+   "wearer": "adult",
+   "name": {
+    "en": "Burgundy clutch",
+    "zh": "酒红色手拿包"
+   },
+   "line": {
+    "en": "Room for a key, a card and a letter.",
+    "zh": "放得下一把钥匙、一张卡和一封信。"
+   },
+   "fits": [
+    "likes small elegant evening bags",
+    "needs a clutch for an evening out",
+    "often goes to parties and receptions",
+    "喜欢小巧的晚宴包",
+    "需要一个参加酒会的手包",
+    "经常参加聚会和酒会"
+   ],
+   "against": [
+    "finds clutches and evening bags useless",
+    "already has too many bags",
+    "avoids parties and receptions",
+    "不喜欢小手包",
+    "包已经够多了",
+    "觉得聚会和酒会很无聊",
+    "has just got a new evening bag",
+    "has a cupboard full of evening bags",
+    "柜子里全是晚宴包",
+    "刚买了一个新晚宴包"
+   ]
+  },
+  {
+   "id": "backpack-canvas",
+   "form": "backpack",
+   "wearer": "adult",
+   "name": {
+    "en": "Olive canvas backpack",
+    "zh": "橄榄绿帆布背包"
+   },
+   "line": {
+    "en": "Canvas and two straps, nothing to explain.",
+    "zh": "一块帆布，两条背带，简单明白。"
+   },
+   "fits": [
+    "loves camping and travelling with a backpack",
+    "needs a backpack",
+    "has a backpack that is torn",
+    "喜欢背包旅行和露营",
+    "需要一个双肩包",
+    "双肩包破了"
+   ],
+   "against": [
+    "dislikes carrying a backpack",
+    "already has too many bags",
+    "has stopped hiking and camping",
+    "不喜欢背双肩包",
+    "刚买了一个双肩包",
+    "has just got a new backpack",
+    "has a cupboard full of backpacks",
+    "柜子里全是双肩包"
+   ]
+  },
+  {
+   "id": "strap-camera",
+   "form": "strap",
+   "wearer": "any",
+   "name": {
+    "en": "Cognac camera strap",
+    "zh": "干邑色相机背带"
+   },
+   "line": {
+    "en": "It keeps the camera close and the hands free.",
+    "zh": "相机不离身，双手空出来。"
+   },
+   "fits": [
+    "loves photography and carries a camera",
+    "takes portraits and street photographs",
+    "needs a camera strap",
+    "has a camera strap that broke",
+    "喜欢摄影，常背着相机",
+    "需要一条相机背带",
+    "相机背带断了"
+   ],
+   "against": [
+    "is not interested in photography",
+    "has given up photography and sold the camera",
+    "already has a camera strap",
+    "对摄影没兴趣",
+    "已经有相机背带了",
+    "has just got a new camera strap",
+    "has a cupboard full of camera straps",
+    "柜子里全是相机背带",
+    "刚买了一条新相机背带"
+   ]
+  },
+  {
+   "id": "watch-steel",
+   "form": "watch",
+   "wearer": "adult",
+   "name": {
+    "en": "Steel watch, ivory dial",
+    "zh": "象牙色表盘钢表"
+   },
+   "line": {
+    "en": "Three hands on an ivory dial.",
+    "zh": "象牙色的表盘，三根指针。"
+   },
+   "fits": [
+    "loves mechanical wristwatches",
+    "needs a wristwatch",
+    "has lost or broken a watch",
+    "喜欢机械手表",
+    "需要一块手表",
+    "手表丢了或者坏了"
+   ],
+   "against": [
+    "dislikes wearing a watch",
+    "already has a watch",
+    "gets a rash from metal on the wrist",
+    "不喜欢戴手表",
+    "已经有一块手表了",
+    "has just got a new watch",
+    "has a cupboard full of watches",
+    "柜子里全是手表",
+    "刚买了一块新手表"
+   ]
+  },
+  {
+   "id": "gloves-leather",
+   "form": "gloves",
+   "wearer": "adult",
+   "name": {
+    "en": "Dark brown leather gloves",
+    "zh": "深棕色皮手套"
+   },
+   "line": {
+    "en": "A soft lining and a close fit.",
+    "zh": "内里柔软，贴合手形。"
+   },
+   "fits": [
+    "has freezing hands in winter",
+    "needs a pair of warm gloves",
+    "has lost a glove",
+    "冬天手冷",
+    "需要一副保暖手套",
+    "手套丢了"
+   ],
+   "against": [
+    "dislikes wearing gloves",
+    "already has good gloves",
+    "is allergic to leather",
+    "不喜欢戴手套",
+    "刚买了一副手套",
+    "不要真皮做的东西",
+    "has just got a new pair of gloves",
+    "has a cupboard full of gloves",
+    "柜子里全是手套"
+   ]
+  },
+  {
+   "id": "umbrella-long",
+   "form": "umbrella",
+   "wearer": "adult",
+   "name": {
+    "en": "Navy umbrella",
+    "zh": "藏蓝色长柄伞"
+   },
+   "line": {
+    "en": "A long handle and a wide, quiet roof.",
+    "zh": "长长的伞柄，宽宽的一片安静。"
+   },
+   "fits": [
+    "likes walking in the rain with an umbrella",
+    "needs an umbrella",
+    "has lost or broken an umbrella",
+    "喜欢撑伞在雨里走",
+    "需要一把雨伞",
+    "雨伞丢了或者坏了"
+   ],
+   "against": [
+    "dislikes carrying an umbrella",
+    "already has enough umbrellas",
+    "would rather get wet than use an umbrella",
+    "不喜欢打伞",
+    "刚买了一把雨伞",
+    "has just got a new umbrella",
+    "has a cupboard full of umbrellas",
+    "柜子里全是雨伞"
+   ]
+  },
+  {
+   "id": "raincoat-child",
+   "form": "raincoat-small",
+   "wearer": "child",
+   "name": {
+    "en": "Small yellow raincoat",
+    "zh": "黄色小雨衣"
+   },
+   "line": {
+    "en": "For anyone who sees a puddle as an invitation.",
+    "zh": "献给把水坑当作邀请的人。"
+   },
+   "fits": [
+    "is a small child who loves jumping in puddles",
+    "is a child who needs a raincoat for school",
+    "是个爱踩水坑的小孩",
+    "是个上学需要雨衣的小孩",
+    "是个雨衣太小了的小孩"
+   ],
+   "against": [
+    "is a child who hates raincoats",
+    "is a child who already has a raincoat",
+    "是个讨厌雨衣的小孩",
+    "是个刚买了雨衣的小孩"
+   ]
+  },
+  {
+   "id": "harness-leather",
+   "form": "harness",
+   "wearer": "dog",
+   "name": {
+    "en": "Cognac leather harness",
+    "zh": "干邑色皮胸背带"
+   },
+   "line": {
+    "en": "Broad straps that sit easy on the chest.",
+    "zh": "宽宽的带子，服帖地落在胸前。"
+   },
+   "fits": [
+    "is a dog that loves going for walks",
+    "is a dog that needs a new harness",
+    "is a dog that pulls on the lead",
+    "是一只爱散步的狗",
+    "是一只需要新胸背带的狗",
+    "是一只胸背带太小了的狗",
+    "is a dog that is being fitted for a new harness",
+    "是一只要换新胸背带的狗"
+   ],
+   "against": [
+    "is a dog that already has a harness",
+    "is a dog that hates wearing a harness",
+    "is a dog with skin that reacts to leather",
+    "是一只讨厌胸背带的狗",
+    "是一只刚换了新胸背带的狗"
+   ]
+  }
+ ],
+ "leaning": [
+  {
+   "fits": [
+    "needs a new kettle",
+    "is looking for a good guitar",
+    "would like to have a telescope",
+    "loves old maps",
+    "enjoys pottery",
+    "plays tennis every week",
+    "recently took up chess",
+    "has lost the house keys",
+    "left a book on the train",
+    "had a bicycle stolen",
+    "broke a favourite cup",
+    "has a lamp that stopped working",
+    "has a chair that is falling apart",
+    "often gets thirsty at work"
+   ],
+   "against": [
+    "hates karaoke",
+    "does not like olives",
+    "is not interested in chess",
+    "finds garden gnomes ugly",
+    "thinks a dishwasher is a nuisance",
+    "never uses a blender and does not want one",
+    "refuses to own a television",
+    "is allergic to cats",
+    "gets a headache from strong perfume",
+    "has just bought a new kettle",
+    "was given a new lamp and is happy with it",
+    "already owns three guitars",
+    "has more than enough mugs",
+    "no longer needs a car",
+    "stopped playing tennis years ago",
+    "used to collect stamps but sold them all",
+    "worked in the garden every day until the move",
+    "bought a new sofa last month",
+    "got a new phone as a present",
+    "replaced the old printer with a new one",
+    "got the lost wallet back",
+    "has found the missing earring again",
+    "has a cupboard full of mugs",
+    "finds chess boring"
+   ]
+  },
+  {
+   "fits": [
+    "需要一个新水壶",
+    "想买一把好吉他",
+    "很想要一架望远镜",
+    "喜欢老地图",
+    "热爱做陶艺",
+    "每周都打网球",
+    "最近开始学下棋",
+    "把家里的钥匙弄丢了",
+    "把书落在火车上了",
+    "自行车被偷了",
+    "打碎了心爱的杯子",
+    "台灯坏了",
+    "椅子快散架了",
+    "上班时总是口渴"
+   ],
+   "against": [
+    "讨厌唱卡拉OK",
+    "不喜欢吃橄榄",
+    "对下棋没兴趣",
+    "觉得花园摆件很难看",
+    "嫌洗碗机麻烦",
+    "从不用搅拌机，也不想要",
+    "坚决不买电视",
+    "对猫过敏",
+    "闻到浓香水就头疼",
+    "刚买了新水壶",
+    "收到一盏新台灯，很满意",
+    "已经有三把吉他了",
+    "杯子多得用不完",
+    "不再需要汽车了",
+    "好几年前就不打网球了",
+    "以前集邮，后来全卖掉了",
+    "搬家以前天天打理花园",
+    "上个月买了新沙发",
+    "收到了一部新手机当礼物",
+    "旧打印机已经换成新的了",
+    "丢失的钱包找回来了",
+    "把不见的耳环找到了",
+    "柜子里摆满了杯子",
+    "觉得下棋很无聊"
+   ]
+  }
+ ],
+ "occasion": [
+  "celebrates a birthday",
+  "turns forty this month",
+  "has a birthday on 3 May",
+  "过生日",
+  "这个月满四十岁",
+  "生日是5月3日"
+ ],
+ "anniversary": [
+  "celebrates a wedding anniversary",
+  "庆祝结婚纪念日"
+ ],
+ "ordinary": [
+  "met a friend at the station",
+  "moved into a new flat",
+  "went to a concert last night",
+  "has an exam on 3 May",
+  "is the user's cousin",
+  "works in an office",
+  "和朋友在车站见面",
+  "搬进了新家",
+  "昨晚去听了音乐会",
+  "5月3日有考试",
+  "是用户的表哥",
+  "在公司上班"
+ ],
+ "child": [
+  "is a small child",
+  "is five years old",
+  "goes to kindergarten",
+  "is a pupil at primary school",
+  "是个小孩",
+  "今年五岁",
+  "在上幼儿园",
+  "是小学生"
+ ],
+ "grown": [
+  "is an adult",
+  "is forty years old",
+  "goes to work every day",
+  "is retired",
+  "is a university student",
+  "是成年人",
+  "今年四十岁",
+  "每天上班",
+  "已经退休了",
+  "是大学生"
+ ]
+}

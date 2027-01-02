@@ -75,10 +75,12 @@ import { CELL } from "./real-map.js";
 import { PARTS, partOf, grainTexture } from "./real-twin-parts.js";
 import { createStillShade, QM_STILL_GLSL } from "./real-twin-shade.js";
 import { surveyed, roofsOver, turnOut, windowsOf, dressLow } from "./real-twin-walls.js";
-import { createGrower } from "./real-grow.js";
+import { createGrower, finish, fitBitmap } from "./real-grow.js";
 import { createMeter } from "./real-twin-meter.js";
 import { createWays } from "./real-way.js";
-import { PLACE_WAYS } from "./real-places.js";
+import { createWayFronts } from "./real-way-fronts.js";
+import { createHalls } from "./real-hall.js";
+import { PLACE_WAYS, PLACE_FRONTS, PLACE_HALLS } from "./real-places.js";
 import { LYON_STREETS } from "./real-roads-lyon.js";
 
 const RAD = Math.PI / 180;
@@ -94,6 +96,8 @@ export const SITES = Object.freeze({
     maxPlaza: 85,               // m: the layout radius cap (the open gravel is about 300 by 200 m)
     limits: Object.freeze([-200, -115, 170, 145]),
     ways: PLACE_WAYS["lyon-bellecour"],
+    fronts: PLACE_FRONTS["lyon-bellecour"],
+    halls: PLACE_HALLS["lyon-bellecour"],
     streets: LYON_STREETS,      // where the traffic drives
     // m over the square, for the area map: the rivers lie lower than `water`; lower than `sunk` the
     // ring's ground is let down out of sight, where the photographed blocks bring their own
@@ -863,9 +867,10 @@ export function largeFirst(geometry, scale = [1, 1, 1], least = 0.5) {
 const floorNormal = new THREE.Vector3(), floorMatrix = new THREE.Matrix3();
 // Index a static ground mesh once. Feet and wheels still use its exact triangles.
 const floorCells = new WeakMap();
-function trianglesAt(geometry, p, idx, x, z) {
+function* floorIndex(geometry) {
   let grid = floorCells.get(geometry);
   if (!grid) {
+    const p = geometry.attributes.position, idx = geometry.index.array;
     // Ground meshes have their own units. Bound the grid in both directions.
     if (!geometry.boundingBox) { geometry.computeBoundingBox(); }
     const { min, max } = geometry.boundingBox;
@@ -874,6 +879,11 @@ function trianglesAt(geometry, p, idx, x, z) {
     const row = v => Math.floor((v - min.z) / size);
     const pad = size * 0.0002, cells = new Map();
     for (let i = 0; i < idx.length; i += 3) {
+      if (i % (3 * 2048) === 0) {
+        yield;
+        // A foot may have needed the full index in the meantime.
+        if (floorCells.has(geometry)) { return floorCells.get(geometry); }
+      }
       const a = idx[i], b = idx[i + 1], c = idx[i + 2];
       const ax = p.getX(a), bx = p.getX(b), cx = p.getX(c);
       const az = p.getZ(a), bz = p.getZ(b), cz = p.getZ(c);
@@ -891,12 +901,13 @@ function trianglesAt(geometry, p, idx, x, z) {
     grid = { col, row, cells };
     floorCells.set(geometry, grid);
   }
-  return grid.cells.get(grid.col(x) + 128 * grid.row(z));
+  return grid;
 }
 // The highest triangle supplies its local height and its slope along both world axes.
 export function heightOn(geometry, x, z, slope, world) {
   const p = geometry.attributes.position; const idx = geometry.index.array; let best = null;
-  const triangles = trianglesAt(geometry, p, idx, x, z);
+  const grid = floorCells.get(geometry) || finish(floorIndex(geometry));
+  const triangles = grid.cells.get(grid.col(x) + 128 * grid.row(z));
   if (!triangles) { return null; }
   for (const i of triangles) {
     const ax = p.getX(idx[i]); const bx = p.getX(idx[i + 1]); const cx = p.getX(idx[i + 2]);
@@ -928,7 +939,7 @@ export function heightOn(geometry, x, z, slope, world) {
 // glTF images inside a binary are decoded straight from their bytes: the loader's own way goes
 // through a blob: address the content security policy does not allow
 // (small: a picture's bytes → its texture in blocks, or null where the card reads none)
-function bytesImages(loader, small = null) {
+function bytesImages(loader, small = null, limit = 0) {
   loader.register((parser) => {
     const own = parser.loadImageSource.bind(parser);
     parser.loadImageSource = (index, imageLoader) => {
@@ -940,7 +951,7 @@ function bytesImages(loader, small = null) {
           const tex = small ? await small(view, def.mimeType) : null;
           if (tex) { tex.needsUpdate = true; tex.userData.mimeType = def.mimeType; return tex; }
           const bitmap = await createImageBitmap(new Blob([view], { type: def.mimeType }), { premultiplyAlpha: "none", colorSpaceConversion: "none" });
-          const plain = new THREE.Texture(bitmap); plain.needsUpdate = true; plain.userData.mimeType = def.mimeType; return plain;
+          const plain = new THREE.Texture(limit ? await fitBitmap(bitmap, limit) : bitmap); plain.needsUpdate = true; plain.userData.mimeType = def.mimeType; return plain;
         });
       parser.sourceCache[index] = made;
       return made;
@@ -996,7 +1007,7 @@ const MAP_SHARPER = "#ifdef USE_MAP\n\tdiffuseColor *= texture2D( map, vMapUv, -
    look(post, k) (the light meter, once a frame), hides(point, key) (behind the monument), guard(stage) (keeps the camera out
    of the place; → off), credits(container), removeSun and equirectIrradiance (as exported),
    stats(), dispose() }. */
-export function createTwinPlace({ twin, season, site, renderer = null, keep, bakeHidden = [],
+export function createTwinPlace({ twin, compact = false, season, site, renderer = null, keep, bakeHidden = [],
   arrivals, air = (m) => m, stone = null, toneExposure = 1 }) {
   const S = twin.site;
   const group = new THREE.Group();
@@ -1010,10 +1021,26 @@ export function createTwinPlace({ twin, season, site, renderer = null, keep, bak
     warn("twin:", failed);
     if (local) { twin.onFailure(); }
   }
-  const base = new URL(`../__twin/${S.name}/`, window.location.href); // the pack lives beside the page, outside the versioned modules
+  const base = new URL(`${QMPrefs.places}${S.name}/`, window.location.href); // the pack lives beside the page, outside the versioned modules
   const loaded = { chunks: 0, failed: 0, bytes: 0, triangles: 0, trees: 0, columns: 0, statues: 0, facades: 0, lightmapped: 0, masked: 0, detailed: 0, blocks: 0, keyframes: 0 };
   const shadowCasters = [];
   const stonework = surfaces(), paving = surfaces();
+  // GPU upload and the street survey can finish in either order. Floors and occluders
+  // still answer height and ray queries throughout a visit.
+  let surveyedBuffers = compact ? new Set() : null;
+  function uploaded() {
+    if (surveyedBuffers) { surveyedBuffers.add(this); }
+    else { this.array = null; }
+  }
+  function staticGeometry(g) {
+    if (!compact) { return; }
+    if (!g.boundingSphere) { g.computeBoundingSphere(); }
+    if (!g.boundingBox) { g.computeBoundingBox(); }
+    for (const attribute of Object.values(g.attributes)) {
+      (attribute.isInterleavedBufferAttribute ? attribute.data : attribute).onUpload(uploaded);
+    }
+    g.index?.onUpload(uploaded);
+  }
   const solids = []; // { root, layer }: what the camera's occupancy grid is made from (and the area map's plan)
   const lanes = new Set(); // the meshes of the ground farther out
   let pack = null;
@@ -1038,10 +1065,25 @@ export function createTwinPlace({ twin, season, site, renderer = null, keep, bak
     }
     return null;
   }
-  const way = !local && S.ways?.length
-    ? createWays(S.ways, { limits: S.limits || [-200, -115, 170, 145], boxFloor: floorAtPack }) : null;
-  const packAir = way ? (mat, key) => way.patchMaterial(air(mat, key), key, FRAME) : air;
+  const lift = twin.cable?.line;
+  let cable = null;
+  const paths = lift?.terrace
+    ? [...(S.ways || []).map(w => w.id === lift.access ? { ...w, turning: lift.turning } : w), lift.terrace]
+    : S.ways;
+  const palace = twin.palace?.({ compact, winter: Boolean(season), keep, arrivals, renderer });
+  const way = !local && paths?.length
+    ? createWays(paths, { limits: S.limits || [-200, -115, 170, 145], boxFloor: floorAtPack, access: palace?.access }) : null;
+  const hall = !local && S.halls?.length
+    ? createHalls(S.halls, { wayHeight: way ? (u, v) => way.height(u, v, null, -6) : null }) : null;
+  if (season && (hall || palace)) {
+    season.bare = p => hall?.enclosure(p.x, p.y, p.z) > 0.3 || Boolean(palace?.swept(p.x, p.z));
+  }
+  let packAir = air;
+  if (way) { const prev = packAir; packAir = (mat, key) => way.patchMaterial(prev(mat, key), key, FRAME); }
+  if (hall) { const prev = packAir; packAir = (mat, key) => hall.patchMaterial(prev(mat, key), key, FRAME); }
+  if (palace) { const prev = packAir; packAir = (mat, key) => palace.patch(prev(mat, key), key, FRAME); }
   let wayGroup = null;
+  let wayFronts = null;
 
   const now = () => twin.at ?? twin.edition?.christmasTime(S.zone) ?? Date.now();
   let sunAt = now();
@@ -1131,15 +1173,15 @@ uniform vec3 uQmMist; uniform float uQmMistK; uniform vec3 ${mistAt}; varying ve
   const maskChunk = sunMaskChunk();
   let grain = null; // the near surfaces' grain (a promise of its texture), made once
   const SUN_F = { value: new THREE.Vector3(0, 1, 0) }; // the sun in the frame's axes
-  const still = renderer ? createStillShade({ renderer, work: arrivals.work }) : null; // everything that stands, seen once from the sun (real-twin-shade.js)
+  const still = renderer ? createStillShade({ renderer, work: arrivals.work, sizes: compact ? [1280, 768] : undefined }) : null; // everything that stands, seen once from the sun (real-twin-shade.js)
   const STILL = still ? still.uniforms : {};
   // pictures made small in workers of their own (real-twin-blocks.js): the photographs in blocks, the masks in one channel
   const packer = renderer ? createGrower(Math.max(1, Math.min(4, ((globalThis.navigator && navigator.hardwareConcurrency) || 4) - 3)), () => new Worker(new URL("./real-twin-worker.js", import.meta.url), { type: "module" }), () => import("./real-twin-blocks.js")) : null;
   const blocksOk = packer && renderer.extensions.has("WEBGL_compressed_texture_s3tc") && renderer.extensions.has("WEBGL_compressed_texture_s3tc_srgb");
-  async function inBlocks(view, type) {
+  async function inBlocks(view, type, limit = compact ? 512 : undefined) {
     if (!blocksOk) { return null; }
     try {
-      const p = await packer.run("blocks", view.slice ? view.slice(0) : view, type);
+      const p = await packer.run("blocks", view.slice ? view.slice(0) : view, type, limit);
       loaded.blocks += 1;
       const tex = new THREE.CompressedTexture(p.levels, p.width, p.height, THREE.RGB_S3TC_DXT1_Format, THREE.UnsignedByteType);
       tex.generateMipmaps = false; tex.minFilter = THREE.LinearMipmapLinearFilter; tex.magFilter = THREE.LinearFilter;
@@ -1149,22 +1191,27 @@ uniform vec3 uQmMist; uniform float uQmMistK; uniform vec3 ${mistAt}; varying ve
   async function rgbmTexture(ref) {
     const buffer = await fetchChecked(new URL(ref.file, base).href, ref.sha256);
     const bitmap = await createImageBitmap(new Blob([buffer], { type: "image/webp" }), { premultiplyAlpha: "none", colorSpaceConversion: "none" });
-    const tex = new THREE.Texture(bitmap);
+    const tex = new THREE.Texture(compact ? await fitBitmap(bitmap, 768) : bitmap);
+    if (compact) { tex.onUpdate = () => tex.image.close(); }
     tex.flipY = false; tex.channel = 1; tex.colorSpace = THREE.NoColorSpace; tex.needsUpdate = true;
     return keep(tex);
   }
   // a keyframe's sun shadow mask and tree shadow mask as one texture (their product), red channel
   async function maskTexture(refs) {
     if (refs.length === 1 && packer) {
-      const p = await packer.run("red", await fetchChecked(new URL(refs[0].file, base).href, refs[0].sha256), "image/webp").catch(() => null);
+      const p = await packer.run("red", await fetchChecked(new URL(refs[0].file, base).href, refs[0].sha256), "image/webp", compact ? 768 : undefined).catch(() => null);
       if (p) {
         const tex = new THREE.DataTexture(p.data, p.width, p.height, THREE.RedFormat, THREE.UnsignedByteType);
         tex.minFilter = THREE.LinearFilter; tex.magFilter = THREE.LinearFilter; tex.unpackAlignment = 1;
+        if (compact) { tex.onUpdate = () => { tex.image.data = null; }; }
         tex.channel = 1; tex.colorSpace = THREE.NoColorSpace; tex.needsUpdate = true;
         return keep(tex);
       }
     }
     const bitmaps = await Promise.all(refs.map(async (ref) => createImageBitmap(new Blob([await fetchChecked(new URL(ref.file, base).href, ref.sha256)], { type: "image/webp" }), { premultiplyAlpha: "none", colorSpaceConversion: "none" })));
+    if (compact) {
+      for (const [i, image] of bitmaps.entries()) { bitmaps[i] = await fitBitmap(image, 768); }
+    }
     let tex;
     if (bitmaps.length === 1) {
       tex = new THREE.Texture(bitmaps[0]);
@@ -1178,17 +1225,21 @@ uniform vec3 uQmMist; uniform float uQmMistK; uniform vec3 ${mistAt}; varying ve
         const px = g.getImageData(0, 0, w, h).data;
         for (let i = 0; i < w * h; i++) { out[i] = Math.round((out[i] * px[i * 4]) / 255); }
       }
+      for (const b of bitmaps) { b.close(); }
       tex = new THREE.DataTexture(out, w, h, THREE.RedFormat, THREE.UnsignedByteType);
       tex.minFilter = THREE.LinearFilter; tex.magFilter = THREE.LinearFilter;
     }
+    if (compact) { tex.onUpdate = () => { if (tex.isDataTexture) { tex.image.data = null; } else { tex.image.close(); } }; }
     tex.flipY = false; tex.channel = 1; tex.colorSpace = THREE.NoColorSpace; tex.needsUpdate = true;
     return keep(tex);
   }
   const once = (key, make) => { if (!textures.has(key)) { textures.set(key, make()); } return textures.get(key); };
+  let pavingImage; // Keep the original colours until the area map has read the kerbs.
   async function plainTexture(ref, srgb) {
     const buffer = await fetchChecked(new URL(ref.file, base).href, ref.sha256);
     const bitmap = await createImageBitmap(new Blob([buffer], { type: "image/webp" }), { premultiplyAlpha: "none", colorSpaceConversion: "none" });
-    const tex = new THREE.Texture(bitmap);
+    if (compact) { pavingImage = bitmap; }
+    const tex = new THREE.Texture(compact ? await fitBitmap(bitmap, 512, false, false) : bitmap);
     tex.flipY = false; tex.wrapS = THREE.RepeatWrapping; tex.wrapT = THREE.RepeatWrapping;
     tex.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace; tex.anisotropy = 8; tex.needsUpdate = true;
     return keep(tex);
@@ -1198,12 +1249,14 @@ uniform vec3 uQmMist; uniform float uQmMistK; uniform vec3 ${mistAt}; varying ve
   async function layeredTexture(ref) {
     const buffer = await fetchChecked(new URL(ref.file, base).href, ref.sha256);
     const bitmap = await createImageBitmap(new Blob([buffer], { type: "image/webp" }), { premultiplyAlpha: "none", colorSpaceConversion: "none" });
-    const n = bitmap.width; const count = Math.floor(bitmap.height / n);
+    const n = compact ? Math.min(bitmap.width, 384) : bitmap.width; const count = Math.floor(bitmap.height / bitmap.width);
     const c = typeof OffscreenCanvas === "function" ? new OffscreenCanvas(n, n) : Object.assign(document.createElement("canvas"), { width: n, height: n });
     const g = c.getContext("2d", { willReadFrequently: true });
     const out = new Uint8Array(n * n * 4 * count);
-    for (let i = 0; i < count; i++) { await arrivals.work(() => { g.drawImage(bitmap, 0, i * n, n, n, 0, 0, n, n); out.set(g.getImageData(0, 0, n, n).data, i * n * n * 4); }, 1); }
+    for (let i = 0; i < count; i++) { await arrivals.work(() => { g.drawImage(bitmap, 0, i * bitmap.width, bitmap.width, bitmap.width, 0, 0, n, n); out.set(g.getImageData(0, 0, n, n).data, i * n * n * 4); }, 1); }
+    bitmap.close();
     const tex = new THREE.DataArrayTexture(out, n, n, count);
+    if (compact) { tex.onUpdate = () => { tex.image.data = null; }; }
     tex.format = THREE.RGBAFormat; tex.type = THREE.UnsignedByteType; tex.colorSpace = THREE.NoColorSpace;
     tex.wrapS = THREE.RepeatWrapping; tex.wrapT = THREE.RepeatWrapping; tex.generateMipmaps = true;
     tex.minFilter = THREE.LinearMipmapLinearFilter; tex.magFilter = THREE.LinearFilter; tex.anisotropy = 4; tex.needsUpdate = true;
@@ -1405,7 +1458,11 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
     const buffer = await fetchChecked(url.href, chunk.sha256);
     loaded.bytes += buffer.byteLength;
     if (LIT.has(chunk.role)) { advance(); }
-    const loader = bytesImages(new GLTFLoader(), chunk.role === "statue" || (local && TREADS.has(chunk.role)) ? null : inBlocks); // (the monument's lettering stays whole)
+    // Leave lettering out of BC1. Without hardware blocks budget fewer pixels per atlas.
+    const near = LIT.has(chunk.role);
+    const encode = compact ? (view, type) => inBlocks(view, type, near ? 1024 : 512) : inBlocks;
+    const plain = chunk.role === "statue" || (local && TREADS.has(chunk.role));
+    const loader = bytesImages(new GLTFLoader(), plain ? null : encode, compact ? (near ? 384 : 192) : 0);
     const gltf = await loader.parseAsync(buffer, new URL("./", url).href);
     const root = gltf.scene;
     root.name = chunk.file;
@@ -1432,6 +1489,8 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
         const big = await arrivals.work(() => largeFirst(o.geometry, o.getWorldScale(new THREE.Vector3()).toArray()), 1);
         if (big) { o.onBeforeShadow = () => { o.geometry.setDrawRange(0, big); }; o.onAfterShadow = () => { o.geometry.setDrawRange(0, Infinity); }; }
       }
+      if (role === "facade") { twin.shop?.module.openFront(twin.shop, o); }
+      if (!TREADS.has(role) && !screens.includes(o)) { staticGeometry(o.geometry); }
       keep(o.geometry);
       const idx = o.geometry.index; loaded.triangles += (idx ? idx.count : o.geometry.attributes.position.count) / 3;
       if (o.castShadow) { shadowCasters.push(o); }
@@ -1457,7 +1516,7 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
     if (!floored) { return undefined; }
     if (grid && !local) {
       site.worldToLocal(foot.copy(point));
-      const h = paving.top(foot.x, foot.z, Infinity, slope);
+      const h = paving.top(foot.x, foot.z, palace?.ceiling(foot.x, foot.z), slope);
       if (Number.isFinite(h)) {
         if (slope) {
           foot.set(slope.x, 0, slope.z).applyQuaternion(site.quaternion);
@@ -1576,7 +1635,17 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
     });
   // the near chunks first (what stands round the plaza, on its ground), each drawn once its pictures and
   // shaders are ready, then the rest of the town
-  const chunksOf = (list) => Promise.all(list.map((c) => loadChunk(c).then((root) => ({ c, root })).catch((e) => { loaded.failed += 1; warn("twin: chunk", c.file, e.message); return null; }))).then((all) => all.filter(Boolean));
+  const loadBatch = (list) => Promise.all(list.map((c) => loadChunk(c).then((root) => ({ c, root })).catch((e) => { loaded.failed += 1; warn("twin: chunk", c.file, e.message); return null; }))).then((all) => all.filter(Boolean));
+  // Limit the number of full-size source images being decoded at once.
+  function chunksOf(list) {
+    if (!compact) { return loadBatch(list); }
+    return loadPairs(list);
+  }
+  async function loadPairs(list) {
+    const roots = [];
+    for (let i = 0; i < list.length; i += 2) { roots.push(...await loadBatch(list.slice(i, i + 2))); }
+    return roots;
+  }
   // the square's own things, where the pack has them (a balustrade, lamps, benches: real-twin-things.js), once the place round
   // them stands; lit as the monument is, and casting in the near still map
   let things = null, parking = null;
@@ -1590,11 +1659,12 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
     const { buildThings } = await import("./real-twin-things.js");
     const made = await buildThings({
       THREE, doc, work: arrivals.work, seed: 7,
-      load: async (path) => (await bytesImages(new GLTFLoader(), inBlocks).parseAsync(await checked(path), new URL("./", new URL(path, base)).href)).scene,
+      load: async (path) => (await bytesImages(new GLTFLoader(), inBlocks, compact ? 256 : 0).parseAsync(await checked(path), new URL("./", new URL(path, base)).href)).scene,
       lit: (material, geometry) => litMaterial(material, { role: "thing" }, geometry),
     });
     things = made; made.setHour(hour());
     for (const mesh of made.casts) {
+      staticGeometry(mesh.geometry);
       solids.push({ root: mesh, layer: "fixture" });
       casts.push({ mesh, wide: false });
     }
@@ -1621,6 +1691,7 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
         if (!data.position.length) { continue; }
         const g = keep(new THREE.BufferGeometry()); g.setIndex(data.index);
         for (const [key, size] of [["position", 3], ["normal", 3], ["uv1", 2], ["_at", 4], ["_look", 4], ["_kind", 4]]) { g.setAttribute(key, new THREE.Float32BufferAttribute(data[key.replace("_", "")], size)); }
+        staticGeometry(g);
         const o = new THREE.Mesh(g, await litMaterial(new THREE.MeshStandardMaterial({ name, roughness: 0.5 }), chunk.get(part.mesh), g));
         o.updateMatrix(); o.matrixAutoUpdate = false; made.add(o);
       }
@@ -1638,15 +1709,43 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
     if (way) {
       keep(way.ensureMask().texture);
       wayGroup = way.buildMeshes({ air, keep });
+      if (compact) { wayGroup.traverse(o => { if (o.isMesh) { staticGeometry(o.geometry); } }); }
       way.setHour(hour());
       wayGroup.visible = false;
       group.add(wayGroup);
       wayGroup.updateMatrixWorld(true);
     }
+    palace?.attach(group);
+    if (palace) { bakeHidden.push(palace.root); }
+    if (lift) {
+      cable = twin.cable.build(lift, group, { keep, lamps: LAMP, winter: Boolean(season), compact });
+      bakeHidden.push(cable.root);
+    }
+    if (!local && S.fronts) {
+      const fronts = palace ? { ...S.fronts, rows: S.fronts.rows.filter(([a, b, c, d]) =>
+        palace.distance((a + c) / 2, (b + d) / 2) < 0) } : S.fronts;
+      wayFronts = createWayFronts(fronts, {
+        limits: S.limits || null,
+        air, keep: item => { if (item.isBufferGeometry) { staticGeometry(item); } return keep(item); },
+        work: arrivals.work, bring: arrivals.bring,
+        light: { ...PHOTO, ...STILL, uQmFrame: FRAME, uQmSunF: SUN_F, uQmLamp: LAMP, stillGlsl: QM_STILL_GLSL },
+      });
+      if (wayFronts) {
+        wayFronts.buildNear();
+        wayFronts.setHour(hour());
+        bakeHidden.push(wayFronts.group);
+        wayFronts.group.visible = false;
+        group.add(wayFronts.group);
+        wayFronts.group.updateMatrixWorld(true);
+      }
+    }
+    if (hall) {
+      hall.attach({ group, arrivals, keep, frameUniform: FRAME });
+    }
     const low = await putRight(roots.filter((x) => x.c.role === "facade"), !local);
     relight();
     await arrivals.work(() => castStill(null), 2);
-    await Promise.all([...roots.map((x) => x.root), ...low, ...(wayGroup ? [wayGroup] : [])].map((root) => arrivals.bring(root, 2)));
+    await Promise.all([...roots.map((x) => x.root), ...low, ...(wayGroup ? [wayGroup] : []), ...(wayFronts ? [wayFronts.group] : [])].map((root) => arrivals.bring(root, 2)));
   }).catch(incomplete);
   const ready = near.then(async () => {
     if (failed) { return; }
@@ -1659,6 +1758,10 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
     if (local) { await furnish(); }
     else { await furnish().catch((e) => { warn("twin: things", e.message); }); }
     if (packer) { packer.stop(); } // (a light map or mask wanted later starts it again)
+    if (wayFronts) {
+      await wayFronts.buildRest();
+      if (viewer) { wayFronts.frame(viewer); }
+    }
     await credits;
     if (loaded.failed) { throw new Error("Incomplete place"); }
   }).catch(incomplete);
@@ -1673,7 +1776,7 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
   let relit = null; // light maps on their way, then lit again
   let plants = null; // the grown trees' shapes for the still maps
   // the trees themselves, in the light of the houses (real-twin-trees.js): ctx as the look's own plants take it
-  function grow(ctx) { return createTwinTrees({ ...ctx, air: packAir, light: { uniforms: { ...PHOTO, ...STILL, uQmFrame: FRAME }, sun: sunSite } }); }
+  function grow(ctx) { return createTwinTrees({ ...ctx, compact, staticGeometry, air: packAir, light: { uniforms: { ...PHOTO, ...STILL, uQmFrame: FRAME }, sun: sunSite } }); }
   // the trees stand: they cast in the still maps too
   function planted(list) { plants = list; return castStill(plants); }
   let shadePending = false;
@@ -1718,6 +1821,7 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
     STONE.value = 0.36 + 0.64 * smooth(-4, 7, sun.elevation);
     if (things) { things.setHour(hour()); }
     if (way) { way.setHour(hour()); }
+    if (wayFronts) { wayFronts.setHour(hour()); }
     { const low = 1 - smooth(14, 34, sun.elevation); const k = eveningShare(sun.elevation); FILL.value.setRGB(1 + k * (0.50 + 0.45 * low), 1 + k * (0.46 + 0.26 * low), 1 + k * (0.40 + 0.02 * low)); }
     const lamps = 1 + 1.3 * (1 - eveningShare(sun.elevation)); // after dark the streets and fronts have their lamps besides the sky's glow
     let missing = null;
@@ -1743,14 +1847,66 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
   }
   // the light meter on the frame's last pass (post), once a frame; it opens nothing at night
   let meter = null;
-  function look(post, k) {
+  let lastWalker = null;
+  let fillCredits = null;
+  function noteWalker(wx, wz, onFoot = true) {
+    lastWalker = { x: wx, z: wz, onFoot };
+  }
+  function stepHall(walk, dt, onFoot = true) {
+    if (!hall || !walk) { return; }
+    noteWalker(walk.x, walk.z, onFoot);
+    const parentMat = site.parent ? site.parent.matrixWorld : site.matrixWorld;
+    point.set(walk.x, 0, walk.z).applyMatrix4(parentMat).applyMatrix4(FRAME.value);
+    hall.step(dt, { x: point.x, y: hall?.height(point.x, point.z) ?? 0, z: point.z }, onFoot);
+  }
+  function enclosure(worldPt) {
+    if ((!hall && !palace) || !worldPt || !floored) { return 0; }
+    point.copy(worldPt).applyMatrix4(FRAME.value);
+    return Math.max(hall?.enclosure(point.x, point.y, point.z) || 0, palace?.enclosure(point.x, point.y, point.z) || 0);
+  }
+  function look(post, k, indoors) {
+    if (palace) { palace.target = post.sceneRT; }
+    if (wayFronts && viewer) { wayFronts.frame(viewer); }
     if (!meter) { meter = createMeter({ renderer, post }); }
-    meter.look({ anchor: meterAnchor(lit.card), share: smooth(-6, 0, sun.elevation), k });
+    let anchor = meterAnchor(lit.card), share = indoors ? 0 : smooth(-6, 0, sun.elevation);
+    if (hall && viewer && !indoors) {
+      viewer.getWorldPosition(point);
+      point.applyMatrix4(FRAME.value);
+      ({ anchor, share } = hall.meterTarget(point, anchor, share));
+    }
+    meter.look({ anchor, share, k });
     tick += 1;
     countFrame?.();
   }
   // once a frame
-  function live(dt, reduced) { if (things) { things.update(dt, reduced); } }
+  function live(dt, reduced, extraHide = null) {
+    if (things) { things.update(dt, reduced || compact); }
+    if (cable) {
+      if (viewer) { viewer.getWorldPosition(point).applyMatrix4(FRAME.value); }
+      cable.frame(dt, reduced, point);
+    }
+    if (hall || palace) {
+      let camPack = null;
+      if (viewer) {
+        viewer.getWorldPosition(point);
+        point.applyMatrix4(FRAME.value);
+        camPack = { x: point.x, y: point.y, z: point.z };
+      }
+      let wPack = null;
+      if (lastWalker) {
+        const parentMat = site.parent ? site.parent.matrixWorld : site.matrixWorld;
+        point.set(lastWalker.x, 0, lastWalker.z).applyMatrix4(parentMat).applyMatrix4(FRAME.value);
+        wPack = { x: point.x, y: hall?.height(point.x, point.z) ?? 0, z: point.z };
+      }
+      palace?.live(dt, reduced, camPack, wPack, light(), viewer);
+      hall?.live({
+        dt, walkerPack: wPack, onFoot: lastWalker ? lastWalker.onFoot : true,
+        cameraPack: camPack, light: light(), frameMatrix: FRAME.value,
+        exterior: [...group.children, ...(extraHide || [])],
+        onCredits: () => fillCredits?.(),
+      });
+    }
+  }
   function light() {
     return { azimuth: sun.azimuth, elevation: sun.elevation, night: night(),
       lamp: LAMP.value, ...lit };
@@ -1821,13 +1977,17 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
       }
     }
   }
-  async function buildGrid() {
+  async function buildGrid(estate) {
     const ways = way;
     const [ax, az] = pack && pack.anchor ? [pack.anchor.e, -pack.anchor.n] : [0, 0];
-    const wx0 = ways ? Math.min(ax - 450, ways.box[0] - 110) : ax - 450;
-    const wx1 = ways ? Math.max(ax + 450, ways.box[2] + 60) : ax + 450;
-    const wz0 = ways ? Math.min(az - 450, ways.box[1] - 120) : az - 450;
-    const wz1 = ways ? Math.max(az + 450, ways.box[3] + 60) : az + 450;
+    let wx0 = ways ? Math.min(ax - 450, ways.box[0] - 110) : ax - 450;
+    let wx1 = ways ? Math.max(ax + 450, ways.box[2] + 60) : ax + 450;
+    let wz0 = ways ? Math.min(az - 450, ways.box[1] - 120) : az - 450;
+    let wz1 = ways ? Math.max(az + 450, ways.box[3] + 60) : az + 450;
+    if (hall) {
+      wx0 = Math.min(wx0, hall.box[0] - 40); wx1 = Math.max(wx1, hall.box[2] + 40);
+      wz0 = Math.min(wz0, hall.box[1] - 40); wz1 = Math.max(wz1, hall.box[3] + 40);
+    }
     // Style 2 has small street furniture. Resolve a bench, not a four-metre block.
     const g = local ? makeGrid(-S.radius, S.radius, -S.radius, S.radius, 0.25)
       : makeGrid(wx0, wx1, wz0, wz1, 4);
@@ -1866,10 +2026,10 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
               v.copy(b).applyMatrix4(group.matrix);
               w.copy(c).applyMatrix4(group.matrix);
               if (layer === "floor") {
-                if (!local) { paving.add(u, v, w); }
+                if (!local && !hall?.crosses(a, b, c) && !estate?.crosses(a, b, c)) { paving.add(u, v, w); }
                 // A high riser in the ground mesh has a side as well as a tread.
                 if (Math.max(u.y, v.y, w.y) - Math.min(u.y, v.y, w.y) > STEP &&
-                    steep(u, v, w) && !ways?.crosses(a, b, c)) { stonework.add(u, v, w); }
+                    steep(u, v, w) && !ways?.crosses(a, b, c) && !hall?.crosses(a, b, c) && !estate?.crosses(a, b, c)) { stonework.add(u, v, w); }
               } else {
                 const inBox = !box || (Math.max(u.y, v.y, w.y) > base.min.y &&
                   Math.min(u.y, v.y, w.y) < base.max.y + HEAD + STREET_VIEW &&
@@ -1890,7 +2050,7 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
                     besideWay = Math.max(a.y, b.y, c.y) > wy - 1 && Math.min(a.y, b.y, c.y) < wy + HEAD + STREET_VIEW;
                   }
                 }
-                if ((inBox || besideWay) && !ways?.crosses(a, b, c)) { stonework.add(u, v, w); }
+                if ((inBox || besideWay) && !ways?.crosses(a, b, c) && !hall?.crosses(a, b, c) && !estate?.crosses(a, b, c)) { stonework.add(u, v, w); }
               }
             }
             if (layer === "fixture") { continue; }
@@ -1920,15 +2080,31 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
         way.carveGrid(g, plan);
       }, 0);
     }
+    if (hall) {
+      await arrivals.work(() => {
+        hall.addSurfaces(paving, stonework, group.matrix);
+        hall.carveGrid(g, plan);
+      }, 0);
+    }
+    if (estate) { await arrivals.work(() => estate.survey(paving, stonework, group.matrix, g, plan)); }
     if (plan) {
       const cells = await arrivals.work(() => cityCells(plan, S.levels, box), 0);
       const square = pack.detail && await textures.get(pack.detail.weight.file);
-      if (square) { await arrivals.work(() => markSquare(plan, cells, square.image, pack.detail.box), 0); }
+      if (square) { await arrivals.work(() => markSquare(plan, cells, pavingImage || square.image, pack.detail.box), 0); }
+      pavingImage?.close(); pavingImage = null;
       city = { x0: plan.x0, z0: plan.z0, cell: plan.cell, nx: plan.nx, nz: plan.nz, kinds: cells, limits: box };
     }
     // Water and painted edges still bound the street. Roof heights belong to the camera.
     street = { ...walk, top: null };
+    if (cable) {
+      stonework.mesh(cable.solid, { parent: group.matrix, base: -1 });
+      await arrivals.work(() => cable.pave(paving), 0);
+    }
     season?.plant({ camera: g, plan: city, group, grown, paving, stonework });
+    if (surveyedBuffers) {
+      for (const attribute of surveyedBuffers) { attribute.array = null; }
+      surveyedBuffers = null;
+    }
     guardStats.cells = g.top.reduce((k, v) => k + (v > -Infinity ? 1 : 0), 0);
     return g;
   }
@@ -1944,21 +2120,24 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
     fog.near = (Math.max(12, S.haze.near * 0.62 * ratio) + rise) * scale;
     fog.far = (Math.max(30, S.haze.far * ratio) + rise) * scale;
   }
-  function clear(x, z, radius, boundsOnly = false) {
+  function clear(x, z, radius, boundsOnly = false, vehicle = false) {
     if (!grid) { return false; }
     // The walkers use the world's axes in metres, before the site's yaw.
     // Use the same world-to-pack transform as the ground lightmap.
-    point.set(x, 0, z).applyMatrix4(site.parent.matrixWorld).applyMatrix4(FRAME.value);
+    const parentMat = site.parent ? site.parent.matrixWorld : site.matrixWorld;
+    point.set(x, 0, z).applyMatrix4(parentMat).applyMatrix4(FRAME.value);
+    if (vehicle && (hall?.blocksVehicle(point.x, point.z, radius) || palace?.blocks(point.x, point.z, radius))) { return false; }
     const onSquare = clearGround(street, point.x, point.z, radius);
     const onWay = !onSquare && way ? way.clear(point.x, point.z, radius) : false;
-    if (!onSquare && !onWay) { return false; }
+    const onHall = !onSquare && !onWay && hall ? hall.clear(point.x, point.z, radius, vehicle) : false;
+    if (!onSquare && !onWay && !onHall && !(palace?.distance(point.x, point.z, radius) >= 0)) { return false; }
     if (boundsOnly) { return true; }
     point.applyMatrix4(group.matrix);
-    const y = local ? 0 : paving.top(point.x, point.z);
+    const y = local ? 0 : paving.top(point.x, point.z, palace?.ceiling(point.x,point.z));
     return Number.isFinite(y) && !stonework.hits(point.x, point.z, y, radius) && !stonework.inside(point.x, point.z, y);
   }
   const walkable = local ? Promise.all([ready, trees]).then(async () => {
-    if (!failed) { grid = await buildGrid(); }
+    if (!failed) { grid = await buildGrid(palace); }
   }).catch(incomplete) : null;
   let viewer = null; // the camera, once the place has one to guard
   function guard(stage, streetView) {
@@ -1981,7 +2160,7 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
       camera.lookAt(controls.target);
     };
     if (local) { walkable.then(check); }
-    else { Promise.all([ready, trees]).then(async () => { if (!off.done && !failed) { const g = await buildGrid(); if (!off.done) { grid = g; check(); } } }); }
+    else { Promise.all([ready, trees]).then(async () => { if (!off.done && !failed) { const g = await buildGrid(palace); if (!off.done) { grid = g; check(); } } }); }
     controls.addEventListener("change", check);
     stopGuard = () => { off.done = true; controls.removeEventListener("change", check); };
     return stopGuard;
@@ -2031,7 +2210,7 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
       }
       summary.textContent = say("twin.credits") + (zh ? "：" + S.source.zh : ": " + S.source.en);
       // The summary always carries the site's built-in credit, even if the longer text is unavailable.
-      for (const text of a ? [a.fr, a.en] : loading ? [say("twin.loading")] : []) {
+      for (const text of [...(a ? [a.fr, a.en] : loading ? [say("twin.loading")] : []), ...(hall ? hall.creditsTexts() : [])]) {
         if (!text) { continue; }
         const p = document.createElement("p");
         p.style.margin = "4px 0"; p.style.whiteSpace = "pre-line";
@@ -2041,6 +2220,10 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
       clock();
     };
     let loading = true;
+    fillCredits = () => fill(loading);
+    panel.addEventListener("toggle", () => {
+      if (panel.open && hall) { hall.loadCredits(() => fill(loading)); }
+    });
     fill(loading);
     stopCredit = onLang(() => fill(loading));
     ready.then(() => { loading = false; fill(false); });
@@ -2074,12 +2257,15 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
 
   return {
     stonework,
-    pavement(x, z, grade) {
+    *indexFloors() {
+      for (const o of floors) { yield* floorIndex(o.geometry); }
+    },
+    pavement(x, z, grade, shoe) {
       if (local) {
         if (grade) { grade.x = grade.z = 0; }
         return 0;
       }
-      return paving.top(x, z, Infinity, grade);
+      return paving.top(x, z, palace?.ceiling(x,z,shoe), grade);
     },
     season, air,
     get gridReady() { return Boolean(grid); },
@@ -2087,14 +2273,17 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
     streetLevel(x, z) {
       const height = gridAt(street, "floor", x, z);
       if (Number.isFinite(height)) { return height + group.position.y; }
-      const wy = way?.height(x, z);
+      const wy = way?.height(x, z) ?? hall?.height(x, z);
       return Number.isFinite(wy) ? wy + group.position.y : 0;
     },
     get parking() { return parking; },
     // what the area map draws: the cells and the grown trees, and where their frame lies in the site
-    get ground() { return grid && { grid: city || grid, limits: city?.limits, ways: way, streets: S.streets, grown, x: group.position.x, z: group.position.z, turn: group.rotation.y }; },
+    get ground() { return grid && { grid: city || grid, limits: city?.limits, ways: way, halls: hall, palace, streets: S.streets, grown, x: group.position.x, z: group.position.z, turn: group.rotation.y }; },
+    get cable() { return cable; },
+    palace, halls: hall, noteWalker, stepHall, enclosure,
+    cover: palace ? { sight: (p, ray) => Math.min(palace.sight(p, ray), hall?.sight(p, ray) ?? 1) } : hall,
     refreshTrees,
-    group, streetFog, walkable, clear, get yaw() { return frame.yaw; }, sunSite, light, near, ready, trees, shadowCasters, setTime,
+    compact, group, streetFog, walkable, clear, get yaw() { return frame.yaw; }, sunSite, light, near, ready, trees, shadowCasters, setTime,
     step, baked, aloft, grow, planted, look, live, hides, under, credits, clock, guard, removeSun, equirectIrradiance, createDaySky, DAY_SKY, // the sky's measure and the day's own, for real-env.js
     get pack() { return pack; }, get failed() { return failed; },
     onOpeningProgress(fn) {
@@ -2107,11 +2296,15 @@ ${maskChunk || "#include <lights_fragment_begin>"}`)
       const r3 = (v) => +v.toFixed(3);
       return { ...loaded, failed, azimuth: +sun.azimuth.toFixed(2), elevation: +sun.elevation.toFixed(2), at: new Date(sunAt).toISOString(),
         exposure: { X: r3(lit.X), ev: r3(lit.ev), sun: r3(lit.intensity), sky: r3(lit.sky), card: r3(lit.card), skyRatio: r3(lit.skyRatio) },
-        still: still ? still.stats() : null, anchor: +meterAnchor(lit.card).toFixed(2), blend: blendNote, guard: { ...guardStats, ready: Boolean(grid) } };
+        still: still ? still.stats() : null, fronts: wayFronts ? wayFronts.stats() : null, anchor: +meterAnchor(lit.card).toFixed(2), blend: blendNote, guard: { ...guardStats, ready: Boolean(grid) } };
     },
     dispose() {
       plants = null;
+      fillCredits = null;
+      cable?.dispose();
       if (things) { things.dispose(); }
+      palace?.dispose();
+      if (hall) { hall.dispose(); }
       site.remove(group); if (still) { still.dispose(); } if (packer) { packer.stop(); } if (meter) { meter.dispose(); }
       if (stopGuard) { stopGuard(); }
       if (stopCredit) { stopCredit(); }

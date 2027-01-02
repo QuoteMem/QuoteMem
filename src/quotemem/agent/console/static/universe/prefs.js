@@ -1,6 +1,11 @@
 /* The demo service marks its own documents. Its browser state belongs to this tab. */
 (function () {
   const sample = !!globalThis.document?.documentElement?.hasAttribute?.("data-demo");
+  // The website's trial page: the sample with no service behind it (.github/release/trial.js).
+  const trial = globalThis.QMTrial ?? null;
+  // Only a paired phone uses the service's TLS listener. It looks and asks; changes that need the
+  // computer have no route there (console/phone.py).
+  const phone = !!trial || globalThis.location?.protocol === "https:";
   const prefix = "quotemem.sample.";
   const tabKey = key => sample ? prefix + key : key;
   const tab = Object.freeze({
@@ -15,7 +20,15 @@
     }
   });
   globalThis.QMPrefs = Object.freeze({
-    sample, tab,
+    sample, phone, trial, tab,
+    /* Where a place's files lie, from the page's address. */
+    places: trial?.places ?? "../__twin/",
+    /* The sign-in's page key (api.js): a computer keeps it for one tab, a phone for its 30 days. */
+    pageKey() {
+      const key = "quotemem.console.key";
+      if (!phone) { return tab.getItem(key); }
+      try { return window.localStorage.getItem(key); } catch (error) { return null; }
+    },
     demo: () => import("./sample.js"),
     async openDemo(t, call) {
       // Open on the click, before loading the demo controls or starting the local service.

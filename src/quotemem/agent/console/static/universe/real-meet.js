@@ -19,6 +19,7 @@
      through anybody else (below)
    createGreetings() → greetings: who says hello, in turn, once they stand together (below) */
 
+import { createParty } from "./real-escort.js";
 import { evenStride, gaitOf } from "./real-gait.js";
 import { createWalker } from "./real-walk.js";
 
@@ -294,8 +295,18 @@ export function company(members, { x, z, toward, taken = [], clear = () => true,
    not far from the user, or over to somebody who stands (`mate`: they face each other, and `talks` says
    whose turn it is), a while there, and on. One the user has just come up to waits, and one the user
    speaks to (street.talkTo(body), null: to nobody) stays. A body's `guest`: "coming", "here" (it
-   stands) or "away" (on a stroll). The user's `sweep` ({x, z, w}: as far as there, w to each side) is
-   the ground a car or bicycle takes as it sets off: whoever stands on it steps out of the way.
+   stands), "away" (on a stroll), "with" (it walks with the user: real-escort.js) or "waits".
+   street.accompany(body, at) → whether it can: from now on this one walks with the user too, any number
+   of them. It comes from where it is, or appears at `at` ({x, z, yaw}), or as near to it as there is
+   room; called again for the same one with a new `at`, it goes on from there, as when the user is set
+   down far away. One who has not joined the walk yet does so as soon as it can (body.arrives: where).
+   street.hold(body, at): it goes there (from too far off it is set down there) and waits, still a
+   companion, until accompany is called for it again; without `at` it waits where it is.
+   street.companions() → all of them in the order they were asked, also those who wait (guest "waits").
+   street.part(body): that is all for this one, and it strolls on; street.part(): for everybody, as the
+   end of the walk is.
+   The user's `sweep` ({x, z, w}: as far as there, w to each side) is the ground a car or bicycle takes
+   as it sets off: whoever stands on it steps out of the way.
    street.homeward(body, at): it goes home from where it is (or from `at`);
    the walk is over with street.rebase(dx, dz, walking), which gives every home its new place. */
 const ROOM = 0.64;       // m: a way keeps this far from the middle of whoever stands
@@ -319,6 +330,7 @@ const LOOKS = 4.5;       // m: whoever stands this near the user looks at the us
 const CALLED = 2.4;      // m: one the user comes up to this near waits
 const VISIT = 0.4;       // share of the strolls that lead to somebody
 const TURN_S = 5;        // s: two who talk take turns
+const NEXT_TO = 1.9;     // m: near enough to talk while they wait
 
 // Choose a foothold in camera metres (x to the right, d forward). A
 // difference in x / d keeps faces apart on screen even at different depths.
@@ -370,13 +382,15 @@ export function createStreet({ fixed = [], clear = null } = {}) {
   const bodies = []; const byId = new Map(); let key = ""; let members = [];
   let passers = []; let walls = null; let road = null; let host = null; let aimed = null; let since = 0; // whom the guests come to, and where that was when they last looked
   let clock = 0; let heard = null; let seed = 1; // heard: whom the user speaks to
+  let was = null; // where the user was a step ago
+  const party = createParty(); let asked = []; // asked: who comes along, also those who wait
   const rand = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
   const living = (b) => b.type === "person" || b.type === "pet" || b.type === "user";
   const stays = (b) => b.fixed || (b.type !== "person" && b.type !== "pet");
   const spot = (b) => (b.out ? b.walk : b.home);
   const there = (b) => b.present && b.homed;
   const bound = (b) => b.aside || b.place || b.home; // where it stands, or is going
-  const walks = (b) => b.out && (b.walk.phase === "walk" || b.walk.phase === "stop") && !b.walk.held;
+  const walks = (b) => b.out && !party.has(b) && (b.walk.phase === "walk" || b.walk.phase === "stop") && !b.walk.held;
   const radius = (b, room) => (living(b) ? Math.max(room, b.wide) : b.reach + room * 0.5);
   const go = (b, place) => b.walk.go(place, () => circles(b), walls);
   const offRoad = (x, z) => !road || !road.onRoad(x, z, ROADSIDE);
@@ -385,7 +399,7 @@ export function createStreet({ fixed = [], clear = null } = {}) {
     const b = { home: { x: 0, z: 0 }, homed: false, present: true, yaw: 0, look: () => 0, gait: gaitOf([evenStride(1.1, 1.2)]), reach: 0, ...body, walk: createWalker(), out: false, place: null, rest: 0, hold: 0, shut: 0, tight: null, aside: null,
       wide: 0, drift: null, sweep: null, yields: false, guest: null, trip: null, seat: null, far: 0, lost: 0,
       pause: 0, near: false, fresh: false, mate: null, talks: false,
-      seen: null, cars: null, jam: 0 };
+      seen: null, cars: null, jam: 0, arrives: null, placed: false, post: null, glance: 0 };
     bodies.push(b); byId.set(b.id, b);
     return b;
   }
@@ -407,7 +421,7 @@ export function createStreet({ fixed = [], clear = null } = {}) {
   // where it will be in the next moments, worked out once until it takes its next step
   function ahead(o, k) {
     const t = k * 0.12;
-    if (o.drift) { return { x: o.home.x + o.drift.x * t, z: o.home.z + o.drift.z * t }; }
+    if (o.drift) { const p = spot(o); return { x: p.x + o.drift.x * t, z: p.z + o.drift.z * t }; }
     o.seen ??= []; return (o.seen[k] ??= o.walk.ahead(Math.max(o.walk.v, 0.5) * t));
   }
   // → {pace: 0..1 of its speed, round: somebody who stands is in the way}
@@ -542,14 +556,14 @@ export function createStreet({ fixed = [], clear = null } = {}) {
     }
     for (const b of who) { b.seat = places.get(b.id) || null; b.aim = Boolean(b.seat); }
   }
-  function part(b) { // two who stood together, no longer
+  function unpair(b) { // two who stood together, no longer
     const { mate } = b;
     b.mate = null; b.talks = false;
     if (mate?.mate === b) { mate.mate = null; mate.talks = false; mate.pause = Math.min(mate.pause, 1 + rand() * 3); }
   }
   function stroll(b) {
     const w = b.walk; const pet = b.type === "pet";
-    part(b); b.pause = 2; b.fresh = b.yields = false; // no clear spot: another look then
+    unpair(b); b.pause = 2; b.fresh = b.yields = false; // no clear spot: another look then
     const free = (o) => o !== b && o !== heard && o.type === "person" && o.guest === "here" && !o.mate && !o.walk.moving;
     const others = pet || rand() > VISIT ? [] : bodies.filter((o) => free(o) && dist(o.walk, w) < LEFT_BEHIND);
     const mate = others[Math.floor(rand() * others.length)];
@@ -575,10 +589,11 @@ export function createStreet({ fixed = [], clear = null } = {}) {
     if (!sweep) { return; }
     const on = (p) => offWay(p, home, sweep) < sweep.w;
     for (const b of bodies) {
-      if (!b.guest || !there(b) || b.walk.v > 0.1 || !on(b.walk) || (b.walk.moving && b.shut < 0.5 && !on(bound(b)))) { continue; }
+      if (!b.guest || party.has(b) || !there(b) || b.walk.v > 0.1 || !on(b.walk) || (b.walk.moving && b.shut < 0.5 && !on(bound(b)))) { continue; }
       const p = aside(b, host, sweep, sweep.w + 0.25);
       if (!p) { continue; }
-      part(b);
+      unpair(b);
+      if (waits(b)) { settle(b, { x: p.x, z: p.z, yaw: b.walk.yaw }, reduced); continue; }
       Object.assign(b, { guest: "away", place: { x: p.x, z: p.z }, seat: null, aside: null, trip: null, shut: 0, tight: null, yields: true });
       if (reduced) { b.walk.put(p.x, p.z); b.guest = "here"; } else { go(b, b.place); }
     }
@@ -593,11 +608,11 @@ export function createStreet({ fixed = [], clear = null } = {}) {
       if (near && !b.near) { b.pause = Math.max(b.pause, 4); }
       b.near = near;
       if (b === heard) {
-        part(b); b.pause = 4;
+        unpair(b); b.pause = 4;
         if (b.guest === "away") { stay(b); }
       } else if (b.guest === "away") {
         if (b.aside) { continue; }
-        if (b.walk.lost || b.shut > 5) { part(b); stay(b); b.pause = 1 + rand() * 2; } else if (!b.walk.moving && dist(b.walk, b.place) < 0.02) {
+        if (b.walk.lost || b.shut > 5) { unpair(b); stay(b); b.pause = 1 + rand() * 2; } else if (!b.walk.moving && dist(b.walk, b.place) < 0.02) {
           const { mate } = b;
           b.guest = "here"; b.yields = false; b.pause = b.type === "pet" ? 1 + rand() * 4 : 3 + rand() * 7;
           if (mate?.guest === "here" && !mate.mate && !mate.walk.moving && dist(mate.walk, b.walk) < 2) {
@@ -612,6 +627,101 @@ export function createStreet({ fixed = [], clear = null } = {}) {
     for (const b of bodies) {
       b.talks = Boolean(b.mate?.mate === b) && Math.floor(clock / TURN_S) % 2 === Number(bodies.indexOf(b) < bodies.indexOf(b.mate));
     }
+  }
+  /* those who come along */
+  const waits = (b) => b.guest === "waits";
+  function accompany(b, at = null) {
+    if (!(host && b && b !== host && there(b) && living(b))) { return false; }
+    if (!party.has(b)) {
+      if (!asked.includes(b)) { asked.push(b); }
+      unpair(b);
+      Object.assign(b, { guest: "with", trip: null, seat: null, aside: null, shut: 0, tight: null, arrives: null });
+      party.take(b);
+    }
+    if (at && b.out) { party.put(b, beside(b, at)); b.placed = true; } else if (at) { b.arrives = at; }
+    return true;
+  }
+  function hold(b, at = null) {
+    if (!asked.includes(b) && !accompany(b)) { return false; }
+    const to = at || b.arrives || { x: spot(b).x, z: spot(b).z, yaw: b.walk.yaw };
+    party.drop(b); unpair(b);
+    Object.assign(b, { guest: "waits", pause: 2 + rand() * 6, aside: null, arrives: null, glance: 0 });
+    if (b.out) { settle(b, to); } else { b.arrives = to; }
+    return true;
+  }
+  function settle(b, at, now = false) { // it goes to where it waits, or is there at once
+    if (now || dist(b.walk, at) > LEFT_BEHIND) { startTrip(b, at); b.placed = true; }
+    Object.assign(b, { trip: { ...TRIP }, post: at, place: { ...at } });
+    go(b, b.place);
+  }
+  // The place nearest to `at` where nobody stands yet.
+  function beside(b, at) {
+    const taken = bodies.filter((o) => o !== b && there(o) && dist(spot(o), at) < 5).map(spot);
+    for (const r of [0, 0.85, 1.3, 1.8, 2.4]) {
+      for (let k = 0; k < (r ? 12 : 1); k++) {
+        const a = at.yaw + (k % 2 ? 1 : -1) * Math.ceil(k / 2) * (TAU / 12);
+        const p = { x: at.x + Math.sin(a) * r, z: at.z + Math.cos(a) * r, yaw: at.yaw };
+        if (taken.every((o) => dist(o, p) > 0.8) && (!r || (room(p.x, p.z, 0.36) && offRoad(p.x, p.z) && (!walls || walls.lane(at, p))))) { return p; }
+      }
+    }
+    return at;
+  }
+  function leave(b) {
+    if (!asked.includes(b)) { return; }
+    asked = asked.filter((o) => o !== b);
+    party.drop(b); unpair(b);
+    if (b.out) { // it strolls on
+      stay(b); Object.assign(b, { trip: { ...TRIP }, near: true, fresh: false, pause: 1.5 + rand() * 2 });
+    } else { b.guest = b.arrives = null; } // it had not come yet: it does as the others do
+  }
+  function forsake() { asked = []; party.reset(); }
+  // Those who stand and wait look about, and talk to a neighbour for a while.
+  function linger(dt) {
+    const still = (b) => b.out && there(b) && b.walk.v < 0.05 && b !== heard
+      && (waits(b) ? dist(b.walk, b.place) < 0.1 : !host.drift && party.crowd(b));
+    const idle = asked.filter(still);
+    for (const b of asked) {
+      if (b.mate && !(idle.includes(b) && idle.includes(b.mate))) { unpair(b); }
+    }
+    for (const b of idle) {
+      b.pause -= dt;
+      if (b.pause > 0) { continue; }
+      if (b.mate) { unpair(b); b.pause = 4 + rand() * 8; continue; }
+      const mate = b.type === "person" && idle.find((o) => o !== b && o.type === "person" && !o.mate && dist(o.walk, b.walk) < NEXT_TO);
+      if (mate) {
+        b.mate = mate; mate.mate = b; b.pause = 2 * TURN_S + rand() * 8; mate.pause = b.pause + 2;
+      } else { b.pause = 5 + rand() * 7; b.glance = (rand() - 0.5) * 1.6; }
+    }
+    for (const b of asked) {
+      if (!waits(b) || !b.out || b.walk.phase !== "stand") { continue; }
+      const to = b === heard ? host.home : b.mate?.walk;
+      b.place.yaw = b.walk.goal().yaw = to ? bearing(b.walk, to) : (b.post.yaw ?? b.walk.yaw) + b.glance;
+    }
+  }
+  let seen = []; // everybody but the user, as those who come along see them
+  function leadParty(dt) {
+    const at = host.home;
+    if (was && dist(was, at) > LEFT_BEHIND) { // the user is elsewhere: who was on the way to wait is there
+      for (const b of asked) { if (waits(b) && b.out && b.walk.moving) { settle(b, b.post, true); } }
+    }
+    seen = bodies.filter((o) => o !== host && there(o)).map((o) => {
+      const { x, z } = spot(o); const v = o.out && o.walk.walking ? o.walk.v : 0;
+      return { o, at: { x, z, vx: o.drift?.x ?? Math.sin(o.walk.yaw) * v, vz: o.drift?.z ?? Math.cos(o.walk.yaw) * v } };
+    });
+    const near = (p) => dist(p, at) < 16;
+    const others = seen.filter(({ o, at: p }) => !party.has(o) && near(p)).map((e) => e.at);
+    party.lead(dt, { host, walls, road, others: [...others, ...passers.filter(near), ...fixed.filter(near)] });
+  }
+  function walkAlong(b, dt, reduced) {
+    const near = (p) => dist(p, b.walk) < 9; const others = [];
+    for (const { o, at } of seen) {
+      if (o === b) { continue; }
+      const { x, z } = spot(o); at.x = x; at.z = z;
+      if (near(at)) { others.push(at); }
+    }
+    for (const p of passers) { if (near(p)) { others.push(p); } }
+    for (const f of fixed) { if (near(f)) { others.push(f); } }
+    party.step(b, dt, { host, walls, road, others, talking: b === heard, reduced });
   }
   function visitors(dt, reduced) {
     let sought = false;
@@ -631,7 +741,8 @@ export function createStreet({ fixed = [], clear = null } = {}) {
     let laid = sought ? SET_OFF : 0; // places in one step, the ways to them from the next on
     for (const b of coming) {
       const far = dist(b.walk, at);
-      if (far > LEFT_BEHIND && far > b.far + 4 && offRoad(b.walk.x, b.walk.z)) { stay(b); continue; }
+      // The user has gone on. A way round houses may lead farther off at first too: that one still comes.
+      if (far > LEFT_BEHIND && far > b.far + 4 && far > dist(b.walk, b.called) + 4 && offRoad(b.walk.x, b.walk.z)) { stay(b); continue; }
       if (b.aside) { continue; }
       if (b.aim && laid < SET_OFF) { laid += 1; b.aim = false; b.place = b.seat; go(b, b.place); }
       else if (b.seat && b.place === b.seat && !b.walk.moving && dist(b.walk, b.place) < 0.02) { b.guest = "here"; }
@@ -639,7 +750,7 @@ export function createStreet({ fixed = [], clear = null } = {}) {
     giveWay(reduced);
     if (!reduced) { goAbout(dt); }
     for (const b of bodies) { // whoever has come looks at the user, later only nearby, or at whom it talks to
-      if (!b.guest || b.walk.moving) { continue; }
+      if (!b.guest || b.guest === "with" || waits(b) || b.walk.moving) { continue; }
       const to = b.mate?.mate === b ? b.mate.walk : b.fresh || dist(b.walk, at) < LOOKS ? at : null;
       if (to && dist(b.walk, to) > 0.3) { b.place.yaw = b.walk.goal().yaw = bearing(b.walk, to); }
     }
@@ -692,26 +803,40 @@ export function createStreet({ fixed = [], clear = null } = {}) {
     walls(by, roads = null) { walls = by; road = roads; },
     passing(list) { passers = list; },
     visit(user) {
+      forsake(); was = null;
       key = ""; members = []; host = user; aimed = { x: user.home.x, z: user.home.z }; since = 0;
       heard = null; seed = 1 + Math.abs(Math.round(user.home.x * 100) * 31 + Math.round(user.home.z * 100)) % 99991;
-      for (const b of bodies) { b.place = b.aside = b.guest = b.mate = null; b.talks = false; if (b === user) { b.out = false; } }
+      for (const b of bodies) { b.place = b.aside = b.guest = b.mate = b.arrives = null; b.talks = false; if (b === user) { b.out = false; } }
     },
     invite(b, at = null) {
+      if (party.has(b)) {
+        setOut(b); party.put(b, b.arrives ? beside(b, b.arrives) : at ?? { x: b.walk.x, z: b.walk.z, yaw: b.walk.yaw });
+        b.arrives = null; b.placed = true;
+        return;
+      }
+      if (waits(b)) {
+        const to = b.arrives ?? b.post; b.arrives = null;
+        setOut(b); settle(b, to, Boolean(at));
+        return;
+      }
       startTrip(b, at);
       const { x, z } = b.walk.moving ? b.walk.goal() : b.walk;
-      part(b);
+      unpair(b);
       b.guest = "coming"; b.seat = undefined; b.aim = false; b.pause = 4 + rand() * 6; b.near = b.fresh = true;
-      b.far = dist(b.walk, host.home); b.place = { x, z, yaw: b.walk.yaw };
+      b.far = dist(b.walk, host.home); b.called = { x: host.home.x, z: host.home.z }; b.place = { x, z, yaw: b.walk.yaw };
     },
     halt(b) { if (host && (b.guest === "coming" || b.guest === "away")) { stay(b); } },
     talkTo(b) { heard = b; },
+    companions: () => [...asked], accompany, hold,
+    part(b = null) { for (const o of b ? [b] : [...asked]) { leave(o); } },
     // Reopen at the new homes without any routes or meeting places left over from the previous square
     // position. Whoever is in `walking` goes there from where it is, the others stand there at once.
     rebase(dx, dz, walking = []) {
+      forsake();
       key = ""; members = []; host = heard = null;
       for (const b of bodies) {
         if (b.homed) { b.home.x += dx; b.home.z += dz; }
-        b.place = b.aside = b.guest = b.seat = b.drift = b.sweep = b.mate = null; b.wide = 0; b.talks = false;
+        b.place = b.aside = b.guest = b.seat = b.drift = b.sweep = b.mate = b.arrives = null; b.wide = 0; b.talks = false;
         if (b.out && !walking.includes(b)) {
           b.walk.put(b.home.x, b.home.z); b.out = false; b.trip = null;
         }
@@ -723,8 +848,18 @@ export function createStreet({ fixed = [], clear = null } = {}) {
       walls?.refill();
       for (const b of bodies) { b.seen = null; }
       if (host) { visitors(dt, reduced); }
+      for (const b of asked.filter((o) => !o.present)) { // gone from the moment
+        asked = asked.filter((o) => o !== b);
+        party.drop(b); unpair(b); b.guest = null;
+      }
+      if (host && asked.length) {
+        if (!reduced) { linger(dt); }
+        leadParty(dt);
+      }
+      was = host && { x: host.home.x, z: host.home.z };
       bodies.forEach((b, i) => {
         if (!b.out) { return; }
+        if (host && party.has(b)) { walkAlong(b, dt, reduced); return; }
         if (!b.present) { b.out = false; b.place = null; b.walk.legs.rest(); return; } // gone from the moment: back on its spot
         stepOne(b, i, dt, reduced);
       });

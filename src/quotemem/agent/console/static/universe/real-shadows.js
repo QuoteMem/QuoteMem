@@ -62,7 +62,7 @@ export function createSunShadows(sun, camera, reach) {
 
   const api = {
     on: true,
-    frame({ walking, still, loading, changed }) {
+    frame({ walking, compact, still, loading, changed }) {
       frames += 1;
       camera.matrixWorld.decompose(at, turn, scale);
       const [n, f] = maps;
@@ -73,7 +73,7 @@ export function createSunShadows(sun, camera, reach) {
       if (refit) { lit.copy(sun.position); lens.copy(projection); }
       const shift = (m, i) => m.at.distanceTo(at) / Math.max(1e-6, shadow._cascadeData[i].y);
       plan = cascadePlan({
-        sinceNear: n.since, sinceFar: f.since, walking, still, loading, changed: changed || refit,
+        sinceNear: n.since, sinceFar: f.since, walking, compact, still, loading, changed: changed || refit,
         nearTurn: n.turn.angleTo(turn), farTurn: f.turn.angleTo(turn),
         nearShift: shift(n, 0), farShift: shift(f, 1),
       });

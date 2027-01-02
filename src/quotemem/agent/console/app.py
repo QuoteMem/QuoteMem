@@ -72,6 +72,8 @@ wrote no memory (the Add report's ``item_ref``): the Why of the item, whose quot
 the words a read still shows; an item a forget or an erasure took answers 404 as one that
 does not exist. ``add-review`` and ``add-held`` relay only the review fields of the named
 user, under the usual body limit.
+``shop`` answers the pieces of Parallel City's shop and which of them the user's memories speak
+for (``console.shop``): ids and numbers, no word of a memory, and no Activity event.
 ``overview``, ``clients``, ``activity``, ``users`` and ``tray`` are the
 console's own reads (their delivery's projection hides, with the privacy-data setting off,
 the email addresses and phone numbers in ``users`` labels and in the user ids ``clients``
@@ -130,7 +132,7 @@ from quotemem.adapters.http.models import AFTER_WRITE_SCOPE
 from quotemem.agent import update_view
 from quotemem.agent.chat_folder import PART_BODY
 from quotemem.agent.client import head_revision
-from quotemem.agent.console import list_pages, peer, versioned
+from quotemem.agent.console import list_pages, peer, shop, shop_catalogue, versioned
 from quotemem.agent.console.assist import (
     KEEPALIVE_SECONDS,
     Assistant,
@@ -155,7 +157,8 @@ from quotemem.agent.console.clients import (
     CONSOLE_SCOPE,
     ClientTracker,
 )
-from quotemem.agent.console.phone import PHONE_ROUTES, Phone, PhoneAction
+from quotemem.agent.console.phone import PHONE_PAGES, PHONE_ROUTES, Phone, PhoneAction
+from quotemem.agent.console.shop_check import ShopChecker
 from quotemem.agent.gateway import (
     asked_directly,
     deleted_report,
@@ -190,6 +193,7 @@ if TYPE_CHECKING:
     from quotemem.agent.gateway import AgentGateway
     from quotemem.agent.place_models import PlaceModels
     from quotemem.agent.routing import Conversation
+    from quotemem.api.memory_match import MemoryMatch
 
 STATIC_DIR: Final = Path(__file__).with_name("static")
 """The console page's files in the package."""
@@ -212,7 +216,7 @@ MAX_BODY: Final = 65_536
 MAX_ADD_BODY: Final = 262_144
 MAX_PHOTO_BODY: Final = 6 * 1_048_576
 """A photo upload: a picture of at most 4 MiB and its thumbnail, in base64 (``agent.photos``)."""
-MAX_STATIC_BYTES: Final = 40 * 1_048_576
+MAX_STATIC_BYTES: Final = 48 * 1_048_576
 """The page files include all the Parallel City figures, their textures and the lighter
 models for traffic, even when the browser needs only a few. Beyond this total,
 `static_files` skips the file and writes a ``console_file_skipped`` line."""
@@ -276,6 +280,10 @@ MIME_TYPES: Final[Mapping[str, str]] = {
     ".glb": "model/gltf-binary", ".hdr": "image/vnd.radiance",
 }
 PLACES_API: Final = "places"
+UNIVERSE_PAGE: Final = "/console/universe/"
+_LOOK = re.compile(rb"look=[a-z]{1,16}")
+TWIN_ROOT: Final = "__twin/"
+"""The installed places' files, under `CONSOLE_ROOT`, for a signed-in browser."""
 STOPPING: Final = "stopping"
 SETTINGS_API: Final = "settings"
 """The console route that turns a switch (``AgentGateway.change_setting``)."""
@@ -302,7 +310,7 @@ API_ROUTES: Final[Mapping[str, str]] = {
     "session": "POST", REOPEN_API: "POST", "logout": "POST", "overview": "GET", "clients": "GET",
     "demo": "GET",
     PLACES_API: "GET", FIGURES_API: "POST", "figures/index": "POST", "people": "POST",
-    "activity": "GET", "delete-user": "POST", "tray": "POST", "providers": "GET",
+    "shop": "POST", "activity": "GET", "delete-user": "POST", "tray": "POST", "providers": "GET",
     SETTINGS_API: "POST",
     "report": "GET", "faults": "GET",
     "imports": "GET", "import/preview": "POST", "import/start": "POST", "import/control": "POST",
@@ -462,6 +470,13 @@ def _accepts_gzip(scope: Scope) -> bool:
                      and (whole == b"0" or not nonzero))
             weights[coding] = valid and (whole == b"1" or bool(nonzero))
     return weights.get(b"gzip", weights.get(b"*", False))
+
+
+def _look_switch(scope: Scope) -> bool:
+    """Whether the request is the memory universe page loading itself again for another look
+    (``universe/skin.js``): the one page a phone asks for with a query, which the page reads."""
+    return (scope["method"] == "GET" and scope["path"] == UNIVERSE_PAGE
+            and _LOOK.fullmatch(cast(bytes, scope["query_string"])) is not None)
 
 
 def _header(scope: Scope, name: bytes) -> list[bytes]:
@@ -667,6 +682,9 @@ class ConsoleApp:
             and os.path.splitext(name)[1].lower() in GZIP_SCENE_TYPES}
         self.assistant: Assistant | None = None
         """The memory assistant (`quotemem.agent.console.assist`); None without one."""
+        self._shop_in_flight: asyncio.Task[MemoryMatch | None] | None = None
+        """The shop's one read at a time; it goes on when its visitor stopped waiting."""
+        self._shop_checker = ShopChecker()
 
     # Answers ----------------------------------------------------------------------
     async def _answer(self, send: Send, status: int, document: object, *,
@@ -733,7 +751,8 @@ class ConsoleApp:
         if (phone is None or phone.auth is not auth or scope.get("scheme") != TLS_SCHEME
                 or not client or not phone.admits(client[0])
                 or _header(scope, b"host") != [phone.host.encode()]
-                or not path.startswith("/console/") or scope.get("query_string")
+                or not path.startswith("/console/")
+                or scope.get("query_string") and not _look_switch(scope)
                 or (origins or method == "POST") and origins != [f"https://{phone.host}".encode()]):
             await self._answer(send, 403, None, body=b"")
             return
@@ -768,7 +787,7 @@ class ConsoleApp:
                 await self._answer(send, 401, None, body=b"")
                 return
             entrance(scope).named = True
-            if route not in PHONE_ROUTES:
+            if PHONE_ROUTES.get(route) != method:
                 await self._answer(send, 403, None, body=b"")
                 return
             phone.seen(device)
@@ -783,17 +802,24 @@ class ConsoleApp:
         if device is None:
             if method == "GET" and path == "/console/index.html":
                 await self._pair_page(send)
+            elif method == "GET" and path == UNIVERSE_PAGE:
+                # A bookmark, or a page that reloads after its phone was removed.
+                await self._answer(send, 302, None, body=b"",
+                                   headers=[(b"location", b"/console/")])
             else:
                 await self._answer(send, 401, None, body=b"")
             return
         entrance(scope).named = True
         auth.hold(device, _connection(receive))
-        named = versioned.split(path.removeprefix("/console/"), self.version)
-        if named is None or named[0] not in self.files or (
-                named[0].endswith(".html") and named[0] != "index.html"):
-            await self._answer(send, 403, None, body=b"")
-            return
-        await self._static(scope, send, path, method)
+        name = path.removeprefix("/console/")
+        if not name.startswith(TWIN_ROOT):
+            named = versioned.split(f"{name}index.html" if name.endswith("/") else name,
+                                    self.version)
+            if named is None or named[0] not in self.files or (
+                    named[0].endswith(".html") and named[0] not in PHONE_PAGES):
+                await self._answer(send, 403, None, body=b"")
+                return
+        await self._static(scope, send, path, method, device=device)
 
     async def _as_device(self, auth: PhoneAuth, device: Device, receive: Receive, send: Send,
                          serve: Callable[[Send], Coroutine[object, object, None]]) -> None:
@@ -879,10 +905,12 @@ class ConsoleApp:
     def _data_dir(self) -> Path:
         return Path(str(self.info()["data_dir"])).expanduser()
 
-    async def _twin(self, scope: Scope, send: Send, name: str, method: str) -> None:
+    async def _twin(self, scope: Scope, send: Send, name: str, method: str,
+                    device: Device | None) -> None:
         port = cast(tuple[str, int], scope["server"])[1]
         place, _, path = name.partition("/")
-        if not any(self.auth.signed_in(cookie) for cookie in _cookie_sessions(scope, port)):
+        if device is None and not any(
+                self.auth.signed_in(cookie) for cookie in _cookie_sessions(scope, port)):
             await self._error(send, 404, "not_found", "Not found")
             return
         pack = await asyncio.to_thread(lookup, self._data_dir(), place)
@@ -922,7 +950,8 @@ class ConsoleApp:
                     len(packed) < len(data)) else None
             return self.gzipped[name]
 
-    async def _static(self, scope: Scope, send: Send, path: str, method: str) -> None:
+    async def _static(self, scope: Scope, send: Send, path: str, method: str, *,
+                      device: Device | None = None) -> None:
         if method not in ("GET", "HEAD"):
             await self._error(send, 405, "method_not_allowed", "Method not allowed")
             return
@@ -930,8 +959,8 @@ class ConsoleApp:
             await self._answer(send, 302, None, body=b"", headers=[(b"location", b"/console/")])
             return
         name = path[len(CONSOLE_ROOT) + 1:]
-        if name.startswith("__twin/"):
-            await self._twin(scope, send, name[len("__twin/"):], method)
+        if name.startswith(TWIN_ROOT):
+            await self._twin(scope, send, name[len(TWIN_ROOT):], method, device)
             return
         if f"{name}/index.html" in self.files:
             # A page folder named without its slash: its relative links need the slash.
@@ -1413,8 +1442,16 @@ class ConsoleApp:
         if not isinstance(user, str) or not user:
             await self._error(send, 400, "invalid_request", "user_id is required")
             return
+        try:
+            self.gateway.check_user(user)
+        except QuoteMemError as error:
+            await self._error(send, 400, error.code, in_words(error))
+            return
         if route == "people":
             await self._person(scope, send, user, request)
+            return
+        if route == "shop":
+            await self._shop(scope, send, user, request)
             return
         if route == "history" or route == "provenance":
             item = request.get("item")
@@ -1485,21 +1522,7 @@ class ConsoleApp:
             return
         owner(scope).user_id = question.user_id
         talk = assistant.conversation()
-
-        async def reads(route: str, body: Mapping[str, object]) -> tuple[int, object]:
-            # The model names a value by its placeholder: the read on this computer needs the
-            # value. The console's own reads come back unprojected (`CONSOLE_SCOPE`); what the
-            # assistant reads goes to the model provider, so it passes the one projection
-            # here, under a snapshot taken once the read is complete.
-            status, _headers, raw = await self._proxy(
-                scope, route, cast(dict[str, object], talk.restored(dict(body))))
-            try:
-                document = cast(object, json.loads(raw))
-            except (ValueError, RecursionError):
-                return status, None
-            return status, await asyncio.to_thread(
-                provider_read, document, route, self.gateway.privacy.now().leaving(),
-                question.user_id, talk)
+        reads = self._provider_reads(scope, question.user_id, talk)
 
         call = self.tracker.begin(CONSOLE_CLIENT, None, ASSIST_ROUTE, user_id=question.user_id)
         status = 200
@@ -1617,6 +1640,101 @@ class ConsoleApp:
             return
         await self._answer(send, 200, answer)
 
+    def _provider_reads(self, scope: Scope, user_id: str, talk: Conversation) -> Reads:
+        """Gateway reads projected for the configured model provider (`provider_read`)."""
+        async def reads(route: str, body: Mapping[str, object]) -> tuple[int, object]:
+            status, _headers, raw = await self._proxy(
+                scope, route, cast(dict[str, object], talk.restored(dict(body))))
+            try:
+                document = cast(object, json.loads(raw))
+            except (ValueError, RecursionError):
+                return status, None
+            return status, await asyncio.to_thread(
+                provider_read, document, route, self.gateway.privacy.now().leaving(),
+                user_id, talk)
+
+        return reads
+
+    def _shop_model(self) -> str | None:
+        """The label of the chat model that can look over the picks; None without one."""
+        assistant = self.assistant
+        if assistant is None or assistant.routes is None or not assistant.status()["available"]:
+            return None
+        if self.in_demo and self.demo and not self.demo.routes.chat.api_key:
+            return None
+        return assistant.routes.model_label(assistant.routes.chat.model)
+
+    async def _shop(self, scope: Scope, send: Send, user: str,
+                    request: dict[str, object]) -> None:
+        """The shop's pieces, those the user's memories speak for (``shop.picks``, or checked
+        by the configured chat model when ``check`` is true), for everybody or the one person
+        ``for``, and whom the memories know (``shop.people``).
+
+        Always 200: with nothing to read or ask now, or ``picks`` false, it is an ordinary
+        shop (``ready`` off). A slow provider goes on after the answer, and the next visit
+        finds its vectors. Any failure of the chat check leaves the strict answer, read again
+        when the memories changed meanwhile."""
+        whom = request.get("for")
+        wanted = request.get("picks", True)
+        check = request.get("check", False)
+        if (not set(request) <= {"user_id", "for", "picks", "check"}
+                or not (whom is None or isinstance(whom, str) and whom)
+                or not isinstance(wanted, bool) or not isinstance(check, bool)):
+            await self._error(send, 400, "invalid_request",
+                              "for is an id from the memories, and picks and check true or false")
+            return
+        user = self.gateway.user_of(user)
+        owner(scope).user_id = user
+        store = self.gateway.store
+        model = self._shop_model()
+
+        def read_match() -> MemoryMatch | None:
+            if store is None:
+                raise QuoteMemError("service_unhealthy", "The store is not open")
+            return store.match(user, shop_catalogue.texts())
+
+        def strict(match: MemoryMatch | None) -> dict[str, object]:
+            return {"picks": [], "people": []} if match is None else {
+                "picks": shop.picks(match, whom), "people": shop.people(match)}
+
+        answer: dict[str, object] = {
+            "pieces": shop_catalogue.pieces(), "picks": [], "people": [], "ready": "off",
+            **({"model": model} if model is not None else {}),
+        }
+        async def matched() -> MemoryMatch | None:
+            while (running := self._shop_in_flight) is not None:
+                await asyncio.gather(asyncio.shield(running), return_exceptions=True)
+
+            def clear(done: asyncio.Task[MemoryMatch | None]) -> None:
+                self._shop_in_flight = None
+                if not done.cancelled():
+                    done.exception()
+
+            task = self._shop_in_flight = asyncio.create_task(asyncio.to_thread(read_match))
+            task.add_done_callback(clear)
+            return await asyncio.shield(task)
+
+        if wanted:
+            deadline = asyncio.get_running_loop().time() + shop.WAIT_SECONDS
+            assistant = self.assistant
+            try:
+                async with asyncio.timeout_at(deadline):
+                    match = await matched()
+                    answer |= {**strict(match), "ready": "meaning"}
+                    if check and model is not None and assistant is not None:
+                        outcome, picks = ("checked", []) if match is None else (
+                            await self._shop_checker.check(
+                                assistant, user, match, whom,
+                                lambda talk: self._provider_reads(scope, user, talk),
+                                timeout_s=deadline - asyncio.get_running_loop().time()))
+                        if outcome == "changed":
+                            answer |= strict(await matched())
+                        elif outcome == "checked":
+                            answer |= {"picks": picks, "ready": "checked"}
+            except (QuoteMemError, TimeoutError) as error:
+                service_log.hidden(error)
+        await self._answer(send, 200, answer)
+
     async def _photos(self, scope: Scope, send: Send, route: str, request: dict[str, object],
                       ) -> None:
         """Memory attachments and subject photos (``agent.photos``): the photos of
@@ -1634,6 +1752,11 @@ class ConsoleApp:
                 not isinstance(subject, str) or not subject):
             await self._error(send, 400, "invalid_request",
                               "user_id is required, and subject_id for one photo")
+            return
+        try:
+            self.gateway.check_user(user)
+        except QuoteMemError as error:
+            await self._error(send, 400, error.code, in_words(error))
             return
         user = self.gateway.user_of(user)
         owner(scope).user_id = user
@@ -1684,6 +1807,12 @@ class ConsoleApp:
         elif not isinstance(named, str) or not named:
             await self._error(send, 400, "invalid_request", "user_id is required")
             return
+        if named is not None:
+            try:
+                self.gateway.check_user(named)
+            except QuoteMemError as error:
+                await self._error(send, 400, error.code, in_words(error))
+                return
         user = self.gateway.user_of(named)
         owner(scope).user_id = user
         try:

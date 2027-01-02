@@ -43,7 +43,13 @@ PHONE_ROUTES = {
     "assist/stream": "POST", "assist/status": "GET", "neighbourhood": "POST",
     # A phone may look at place models, never build, change or delete one.
     "place-models": "POST", "place-model/job": "POST", "place-model/glb": "POST",
+    # The memory web: the places this computer holds (the list only: getting, building or
+    # removing one is a POST), the figure chosen for each subject, and the ideas of Lyon's shop.
+    "places": "GET", "figures/index": "POST", "figures": "POST", "shop": "POST",
 }
+"""Each route with its one method. Any other route or method of a phone is refused."""
+PHONE_PAGES = frozenset({"index.html", "assist.html", "universe/index.html"})
+"""The pages a paired phone may open: the memories, the 3D views, and the assistant they frame."""
 
 
 class PhoneAction(StrEnum):

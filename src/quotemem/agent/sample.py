@@ -52,22 +52,17 @@ class DemoEmbedding(LocalModel):
         if files.model != MODEL or model_download(files.source).sha256 != WEIGHTS:
             raise QuoteMemError("binding_mismatch", "Rebuild the sample with this model")
         super().__init__(120, files)
-        self.known = sample_vectors()
+        self.sample = sample_vectors()
         self.ready = False
+
+    def known(self, texts: list[str]) -> list[list[float]] | None:
+        if all(text in self.sample for text in texts):
+            return [self.sample[text] for text in texts]
+        return super().known(texts)
 
     def send(self, request: httpx.Request, remaining: float | None) -> httpx.Response:
         sent = json.loads(request.content)
-        texts = sent["input"]
-        if sent["model"] != MODEL:
-            raise httpx.RemoteProtocolError("Wrong local embedding model")
-        if all(text in self.known for text in texts):
-            return httpx.Response(200, request=request, json={
-                "model": MODEL,
-                "data": [{"index": i, "embedding": self.known[text]}
-                         for i, text in enumerate(texts)],
-                "usage": {"prompt_tokens": len(texts), "total_tokens": len(texts)},
-            })
-        if not self.ready:
+        if sent["model"] == MODEL and not self.ready and self.known(sent["input"]) is None:
             raise httpx.ConnectError("Local search is starting", request=request)
         return super().send(request, remaining)
 

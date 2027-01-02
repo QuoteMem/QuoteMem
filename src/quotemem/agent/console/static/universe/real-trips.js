@@ -8,7 +8,7 @@
 import { boardingSpot, opening } from "./real-boarding.js";
 import { BIKE } from "./real-bikes.js";
 import { CAR } from "./real-cars.js";
-import { directions, wrap } from "./real-life.js";
+import { aheadOf, behindOf, directions, wrap } from "./real-life.js";
 import { passage, route } from "./real-ride.js";
 import { place } from "./real-handover.js";
 import { angleTo } from "./real-walk.js";
@@ -87,7 +87,8 @@ export function createTrips({ life, items, places, local, angle, clear, room, fo
   const pick = list => list[Math.floor(random() * list.length)];
   const cars = () => life.cars.filter(o => o.kind === "car"), usual = cars().length;
   const kerb = places.map(p => ({ ...p, ...laneAt(p, 9) }))
-    .filter(({ lane, s }) => lane && !lane.rank && ![-20, 0, 20].some(d => lane.away?.(s + d)));
+    .filter(({ lane, s }) => lane && !lane.rank && (!lane.open || (s > 9 && s < lane.length - 10)) &&
+      !(lane.open ? [-8, 0, 8] : [-20, 0, 20]).some(d => lane.away?.(s + d)));
 
   // As the user's own way to a door, with the user standing in for the crowd.
   function doorOf(o, who) {
@@ -109,7 +110,7 @@ export function createTrips({ life, items, places, local, angle, clear, room, fo
   // Whether nobody comes along the lane towards `s` too soon to stop in good time. In front of
   // one that stands a door may be opened all the same.
   const quiet = (lane, s, o, door) => lane.cars.every(c => c === o || (door && c.speed < 0.1) ||
-    (wrap(s - c.s, lane.length) > 11 + 1.5 * c.speed && wrap(c.s - s, lane.length) > 8));
+    (behindOf(lane, s, c.s) > 11 + 1.5 * c.speed && aheadOf(lane, s, c.s) > 8));
   // Whether nothing that stands there is in the way of a vehicle.
   function open(o, way) {
     const { x, z, yaw } = o, bike = o.kind === "bike";
@@ -141,7 +142,7 @@ export function createTrips({ life, items, places, local, angle, clear, room, fo
         near.lane.beside(p.x, p.z, spot);
         s = spot.s;
         return spot.off < 0.3;
-      });
+      }, null, { level: supportAt });
       if (!way.length) { return null; }
       walked = way.slice(1);
     }
@@ -199,7 +200,8 @@ export function createTrips({ life, items, places, local, angle, clear, room, fo
     for (const free of [offRoad, vacant]) { // over the road only where they cannot do without
       tries = 0;
       way = directions(who, o, once((x, z, r) => gap(who, { x, z }) + gap(o, { x, z }) < 1.25 * far + 6 &&
-        free(x, z, r)), q => gap(q, o) < 4 && tries++ < 8 && (round = route(o, q, p.spot, vacant)));
+        free(x, z, r)), q => gap(q, o) < 4 && tries++ < 8 && (round = route(o, q, p.spot, vacant)),
+      null, { level: supportAt });
       if (round) { break; }
     }
     if (!round) { stuck.set(o, clock + 20); return false; }
@@ -211,12 +213,17 @@ export function createTrips({ life, items, places, local, angle, clear, room, fo
     trips.push(trip);
     return true;
   }
+  const hasHill = life.lanes.some(l => l.hill), hasOpen = life.lanes.some(l => l.open);
   function choose() {
     if (trips.length >= MOST || (due && stopSomebody())) { return; }
     const people = life.walkers.filter(o => o.far < ROUNDABOUT && !o.motion && !o.trip && !o.way && !o.trail &&
       !o.cross && o !== user.talking && !user.near(o, 2.5));
-    if (random() > people.length * RATE * EVERY || !people.length) { return; }
     const out = cars().length - usual;
+    if (!people.length) {
+      if (hasHill && !due && out > -SPREAD && random() < 4 * RATE * EVERY) { due = true; }
+      return;
+    }
+    if (random() > people.length * RATE * EVERY) { return; }
     if (!due && random() < 0.5 + out / (2 * SPREAD)) { due = true; return; }
     const a = pick(people), b = pick(people), who = a.far < b.far ? a : b;
     const first = random() < 0.5 ? "bike" : "car";
@@ -229,20 +236,32 @@ export function createTrips({ life, items, places, local, angle, clear, room, fo
   }
   const goes = o => o.path && !o.motion && !o.returning && !o.hailed;
   const comesTo = (o, p) => {
-    const d = o.path === p.lane && wrap(p.s - o.s, p.lane.length);
-    return d > AHEAD[0] && d < AHEAD[1];
+    const d = o.path === p.lane ? aheadOf(p.lane, o.s, p.s) : 0;
+    const minAhead = p.lane.open ? 7 : AHEAD[0];
+    return d > minAhead && d < AHEAD[1];
   };
   const isFree = p => !(stuck.get(p) > clock) && !user.near(p, 3.4) &&
     !items.some(o => !o.path && (o.kind === "car" || o.kind === "bike") && gap(o, p) < 3.4) &&
     !trips.some(t => t.out && gap(t.out[0], p) < 3.4);
   // Somebody in the traffic who comes to a free place, as soon as there is one. No lane is left empty.
   function stopSomebody() {
-    const near = cars().filter(o => goes(o) && !o.trip && !o.away && !o.link && o.path.cars.length > 1 &&
-      gap(o, user.at) < ROUNDABOUT);
+    const near = cars().filter(o => goes(o) && !o.trip && !o.away && !o.link &&
+      (o.path.open || o.path.cars.length > 1) && gap(o, user.at) < ROUNDABOUT);
     const free = near.length ? kerb.filter(isFree) : [], from = Math.floor(random() * near.length);
+    let chosen = null;
     for (let i = 0; i < near.length; i++) {
       const o = near[(from + i) % near.length], ahead = free.filter(p => comesTo(o, p));
-      if (ahead.length) { wish = { near: ahead.slice(0, 3), begin: p => pullIn(o, p) }; due = false; return true; }
+      if (!ahead.length) { continue; }
+      if (!hasOpen) { wish = { near: ahead.slice(0, 3), begin: p => pullIn(o, p) }; due = false; return true; }
+      if (!chosen || gap(ahead[0], user.at) < gap(chosen.ahead[0], user.at)) {
+        chosen = { o, ahead };
+        if (gap(ahead[0], user.at) < 32) { break; }
+      }
+    }
+    if (chosen) {
+      wish = { near: chosen.ahead.slice(0, 3), begin: p => pullIn(chosen.o, p) };
+      due = false;
+      return true;
     }
     return false;
   }
@@ -412,13 +431,15 @@ export function createTrips({ life, items, places, local, angle, clear, room, fo
       const { o, lane, join } = trip;
       if (!o.path) { forget(trip); return; } // the user has it
       if (o.kind === "bike") {
-        const d = wrap(trip.turn - o.s, lane.length);
-        if (!goes(o) || clock < trip.until || d < lane.length - 0.7) { return; }
-        Object.assign(trip, { stage: "park", m: lane.length - d, v: o.speed, wait: 0 });
+        const d = aheadOf(lane, o.s, trip.turn);
+        const past = behindOf(lane, o.s, trip.turn);
+        if (!goes(o) || clock < trip.until || past > 0.7) { return; }
+        Object.assign(trip, { stage: "park", m: past, v: o.speed, wait: 0 });
         leaveLane(trip);
         return;
       }
-      const d = wrap(join - o.s, lane.length), there = d < 0.01 || d > lane.length - 0.01;
+      const d = aheadOf(lane, o.s, join), back = behindOf(lane, o.s, join);
+      const there = d < 0.01 || back < 0.01;
       // Somebody stops it, it has turned off, or it could not brake in time: it goes on.
       if (!goes(o) || o.link || o.path !== lane || trip.clock > 25 || (!there && d > AHEAD[1] + 20)) {
         forget(trip);
@@ -430,9 +451,10 @@ export function createTrips({ life, items, places, local, angle, clear, room, fo
         Object.assign(trip, { stage: "park", m: lengthOf(trip.out), v: 0, wait: -0.6 });
       } else if (!lane.hold) {
         // Once whoever follows can still stop short of the room it takes.
-        const zone = max(18, wrap(join - trip.beside, lane.length) + 3.2 * CAR.long);
-        if (d > 9 && d < zone - 1 && lane.cars.every(c => c === o ||
-            wrap(o.s - c.s, lane.length) > zone - d + c.speed * c.speed / 8)) {
+        const zone = max(lane.open ? 10 : 18, aheadOf(lane, trip.beside, join) + (lane.open ? 1.8 : 3.2) * CAR.long);
+        const minD = lane.open ? 5 : 7;
+        if (d > minD && d < zone - 0.8 && (!lane.open || join - zone > 0.2) && lane.cars.every(c => c === o ||
+            behindOf(lane, o.s, c.s) > zone - d + c.speed * c.speed / 8)) {
           lane.hold = { car: o, at: join, from: join - zone };
           trip.clock = 0;
         }

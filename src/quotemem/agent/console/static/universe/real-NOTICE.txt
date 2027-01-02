@@ -45,3 +45,5 @@ SOFTWARE.
 real-prop-*.glb and the images they name, real-tex-*.webp and real-sky*: Poly Haven
 (https://polyhaven.com) models, textures and a sky panorama, released under CC0 1.0 (public
 domain dedication).
+
+Palace of Stars furniture (Poly Haven, CC0) and paintings (public domain): see real-palace-credits.txt.

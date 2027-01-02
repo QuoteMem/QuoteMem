@@ -1,5 +1,6 @@
 import * as THREE from "./three.js";
 import "./real-way.js";
+import "./real-hall.js";
 
 const stipple = "fract(dot(floor(gl_FragCoord.xy), vec2(0.75488, 0.56984)))";
 
@@ -20,7 +21,7 @@ const CORNERS = [[-1, -1], [-1, 1], [0, -1], [0, 1], [1, -1], [1, 1]];
 
 /* The edge of a walk in map metres. The district faces the site's axes.
    A survey can be offset and turned inside it. */
-export function boundary({ bounds, grid, limits, ways = null, x = 0, z = 0, turn = 0 }) {
+export function boundary({ bounds, grid, limits, ways = null, halls = null, palace = null, x = 0, z = 0, turn = 0 }) {
   const rect = bounds || limits || [grid.x0, grid.z0,
     grid.x0 + grid.nx * grid.cell, grid.z0 + grid.nz * grid.cell];
   const [left, top, right, bottom] = rect;
@@ -33,11 +34,18 @@ export function boundary({ bounds, grid, limits, ways = null, x = 0, z = 0, turn
   }
   function distance(a, b, radius = 0, depth = radius) {
     const u = (a - x) * c - (b - z) * s, v = (b - z) * c + (a - x) * s;
-    const d = boxDistance(u, v, radius, depth);
-    return ways ? Math.max(d, ways.distance(u, v, radius, depth)) : d;
+    let d = boxDistance(u, v, radius, depth);
+    if (ways) { d = Math.max(d, ways.distance(u, v, radius, depth)); }
+    if (halls) { d = Math.max(d, halls.distance(u, v, radius, depth)); }
+    if (palace) { d = Math.max(d, palace.distance(u, v, radius, depth)); }
+    return d;
+  }
+  // A road or a path that leads on. Walls and houses stand beside it, and the map does not end there.
+  function leadsOn(a, b) {
+    return Boolean(ways) && ways.distance((a - x) * c - (b - z) * s, (b - z) * c + (a - x) * s, 0) > 0;
   }
   function fits(body, a, b, yaw) {
-    if (!ways) {
+    if (!ways && !halls && !palace) {
       const l = Math.abs(Math.cos(yaw - turn)), w = Math.abs(Math.sin(yaw - turn));
       return distance(a, b, l * body.w + w * body.d, w * body.w + l * body.d) > 0;
     }
@@ -46,7 +54,9 @@ export function boundary({ bounds, grid, limits, ways = null, x = 0, z = 0, turn
     for (let i = 0; i < CORNERS.length; i++) {
       const lx = CORNERS[i][0] * body.w, lz = CORNERS[i][1] * body.d;
       const pu = u + lx * ca + lz * sa, pv = v + lz * ca - lx * sa;
-      if (Math.max(boxDistance(pu, pv, 0, 0), ways.distance(pu, pv, 0, 0)) <= 0) { return false; }
+      if (halls?.blocksVehicle(pu, pv, 0.15) || palace?.blocks(pu, pv, 0.15)) { return false; }
+      const wd = ways ? ways.distance(pu, pv, 0, 0) : -Infinity;
+      if (Math.max(boxDistance(pu, pv, 0, 0), wd, palace?.distance(pu, pv) ?? -Infinity) <= 0) { return false; }
     }
     return true;
   }
@@ -54,17 +64,26 @@ export function boundary({ bounds, grid, limits, ways = null, x = 0, z = 0, turn
     const u = (a - x) * c - (b - z) * s, v = (b - z) * c + (a - x) * s;
     const bu = Math.min(right - r, Math.max(left + r, u));
     const bv = Math.min(bottom - r, Math.max(top + r, v));
-    if (!ways) { return site(bu, bv); }
+    if (!ways && !halls && !palace) { return site(bu, bv); }
     const bd = boxDistance(u, v, r, r);
-    const wn = ways.nearestInside(u, v, r);
-    if (bd >= 0 || wn.margin >= 0) { return site(u, v); }
-    return (u - wn.u) ** 2 + (v - wn.v) ** 2 < (u - bu) ** 2 + (v - bv) ** 2
-      ? site(wn.u, wn.v) : site(bu, bv);
+    const wn = ways ? ways.nearestInside(u, v, r) : { u: bu, v: bv, margin: -Infinity };
+    const hn = halls ? halls.nearestInside(u, v, r) : { u: bu, v: bv, margin: -Infinity };
+    if (palace) {
+      const p = palace.nearestInside(u, v, r);
+      if (p.margin >= 0) { return site(u, v); }
+      if (p.margin > Math.max(bd, wn.margin, hn.margin)) { return site(p.u, p.v); }
+    }
+    if (bd >= 0 || wn.margin >= 0 || hn.margin >= 0) { return site(u, v); }
+    const db = (u - bu) ** 2 + (v - bv) ** 2;
+    const dw = ways ? (u - wn.u) ** 2 + (v - wn.v) ** 2 : Infinity;
+    const dh = halls ? (u - hn.u) ** 2 + (v - hn.v) ** 2 : Infinity;
+    if (dh < dw && dh < db) { return site(hn.u, hn.v); }
+    return dw < db ? site(wn.u, wn.v) : site(bu, bv);
   }
   return {
-    bounds: rect, cut: Boolean(limits), ways,
+    bounds: rect, cut: Boolean(limits), ways, halls,
     edgeIntervals: ways ? ways.edgeIntervals : null,
-    distance, site, fits, inside,
+    distance, site, fits, inside, leadsOn,
   };
 }
 

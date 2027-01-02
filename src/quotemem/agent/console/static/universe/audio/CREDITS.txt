@@ -3,9 +3,11 @@ Sounds of the QuoteMem memory universe
 AI-generated voices and music: the greetings are AI-generated voices and the two music
 loops are AI-generated music. No real person's voice was recorded, cloned or imitated: each
 voice was designed from a written description. The pets' calls and the ambiences are field
-recordings released under CC0 on Freesound (freesound.org), trimmed, mixed and level-matched.
+recordings released under CC0 on Freesound (freesound.org), and the car sounds are CC0
+recordings from OpenGameArt (opengameart.org), trimmed, mixed and level-matched. The car can
+be heard with sound on.
 
-Each greeting and pet call below also ships as AAC (the same name ending in .m4a), the same
+Each greeting, pet call and car clip below also ships as AAC (the same name ending in .m4a), the same
 sound for browsers that cannot play Ogg Opus; it carries the credit and the licence of the .ogg
 file of that name.
 
@@ -501,3 +503,59 @@ Title: a soft piano loop (the realistic look)
 Source: AI-generated music (ACE-Step 1.5, MIT), an instrumental generated from a text description
 Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
 Changes: a loop of 96 s cut from the generated piece, its seam crossfaded, level-matched, Ogg Opus
+
+car-idle.ogg
+Title: racing car engine sound loops
+Author: domasx2
+Source: https://opengameart.org/content/racing-car-engine-sound-loops
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+Changes: low engine range high-passed, harmonically balanced, phase-crossfaded into a 2.1 s seamless loop, level-matched, Ogg Opus
+
+car-mid.ogg
+Title: racing car engine sound loops
+Author: domasx2
+Source: https://opengameart.org/content/racing-car-engine-sound-loops
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+Changes: mid engine range high-passed, harmonically balanced, phase-crossfaded into a 2.1 s seamless loop, level-matched, Ogg Opus
+
+car-high.ogg
+Title: racing car engine sound loops
+Author: domasx2
+Source: https://opengameart.org/content/racing-car-engine-sound-loops
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+Changes: upper engine range high-passed, pitched, harmonically balanced, phase-crossfaded into a 2.0 s seamless loop, level-matched, Ogg Opus
+
+car-start.ogg
+Title: Car engine start 01
+Author: looneybits
+Source: https://opengameart.org/content/car-engine-start-01
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+Changes: three starter cranks and catch cut from the recording, high-passed, faded, level-matched, Ogg Opus
+
+car-off.ogg
+Title: Car Sound Effects Pack (Low Quality)
+Author: GGBotNet
+Source: https://opengameart.org/content/car-sound-effects-pack-low-quality
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+Changes: engine shut-off cut from the recording, high-passed and low-passed against mic noise, faded, level-matched, Ogg Opus
+
+car-door-open.ogg
+Title: Car_door_SFX
+Author: looneybits
+Source: https://opengameart.org/content/cardoorsfx
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+Changes: latch and hinge cut from door_opening.wav, high-passed, faded, level-matched, Ogg Opus
+
+car-door-close.ogg
+Title: Car_door_SFX
+Author: looneybits
+Source: https://opengameart.org/content/cardoorsfx
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+Changes: door close cut from door_closing.wav, high-passed, faded, level-matched, Ogg Opus
+
+car-crash.ogg
+Title: Crash Collision
+Author: qubodup
+Source: https://opengameart.org/content/crash-collision
+Licence: CC0 1.0 Universal, public domain dedication (https://creativecommons.org/publicdomain/zero/1.0/)
+Changes: impact trimmed, peak-limited, high-passed, faded, level-matched, Ogg Opus

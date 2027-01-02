@@ -16,7 +16,9 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import cache
 from importlib.resources import files
-from typing import Final
+from typing import Any, Final
+
+import numpy as np
 
 from quotemem.core.errors import QuoteMemError
 
@@ -44,6 +46,37 @@ class Curve:
     def inverse(self, score: float) -> float:
         """Express a cosine in reference units before mixing it with lexical scores."""
         return _translate(score, self.observed, self.reference)
+
+    def inverse_many(
+        self, scores: np.ndarray[Any, np.dtype[np.float64]],
+    ) -> np.ndarray[Any, np.dtype[np.float64]]:
+        """Vectorized `inverse`, with the same midpoint rank on tied samples."""
+        if not self.observed:
+            return scores
+        source = np.asarray(self.observed, dtype=np.float64)
+        target = np.asarray(self.reference, dtype=np.float64)
+        interior = (scores > -1) & (scores < 1)
+        if not interior.any():
+            return scores
+        result = np.array(scores, dtype=np.float64, copy=True)
+        values = result[interior]
+        left = np.searchsorted(source, values, side="left")
+        right = np.searchsorted(source, values, side="right")
+        if (((left == 0) | (left == len(source))) & (left == right)).any() or (
+                right > len(source)).any():
+            result[interior] = [self.inverse(float(value)) for value in values.tolist()]
+            return result
+        mapped = np.empty_like(values)
+        tied = left != right
+        if tied.any():
+            mapped[tied] = (target[left[tied]] + target[right[tied] - 1]) / 2
+        between = ~tied
+        if between.any():
+            at = left[between]
+            fraction = (values[between] - source[at - 1]) / (source[at] - source[at - 1])
+            mapped[between] = target[at - 1] + fraction * (target[at] - target[at - 1])
+        result[interior] = mapped
+        return result
 
 
 def _translate(value: float, source: tuple[float, ...], target: tuple[float, ...]) -> float:

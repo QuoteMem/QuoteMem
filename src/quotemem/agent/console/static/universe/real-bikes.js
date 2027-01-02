@@ -419,7 +419,8 @@ export function createBikes(parent, camera, city, shade) {
   const priority = a => a.o.riding ? -1 : a.d;
   let bikes = [], count = -1;
   function update(tier) {
-    if (count !== city.items.length) {
+    if (city.hideBikes) { count = -1; bikes.length = 0; }
+    else if (count !== city.items.length) {
       count = city.items.length;
       bikes = city.items.filter(o => o.kind === "bike").map((o, i) => ({ o, i, d: 0 }));
     }

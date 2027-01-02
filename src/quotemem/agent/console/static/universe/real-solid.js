@@ -129,7 +129,7 @@ function chassis(car, x, z, yaw) {
 export function surfaces() {
   const cells = new Map(), pages = [];
   let count = 0;
-  function add(p, q, r) {
+  function add(p, q, r, touched) {
     const i0 = floor(min(p.x, q.x, r.x) / TILE), i1 = floor(max(p.x, q.x, r.x) / TILE);
     const j0 = floor(min(p.z, q.z, r.z) / TILE), j1 = floor(max(p.z, q.z, r.z) / TILE);
     if (count % PAGE === 0) { pages.push(new Float32Array(PAGE * 9)); }
@@ -142,13 +142,14 @@ export function surfaces() {
         const k = x + z * STRIDE;
         let list = cells.get(k);
         if (!list) { list = []; cells.set(k, list); }
+        touched?.add(list);
         list.push(count);
       }
     }
     count++;
   }
   const p = new THREE.Vector3(), q = new THREE.Vector3(), r = new THREE.Vector3();
-  function mesh(root, { parent = new THREE.Matrix4(), copies, base = 0, queue, area } = {}) {
+  function mesh(root, { parent = new THREE.Matrix4(), copies, base = 0, queue, area, removable } = {}) {
     if (root.matrixAutoUpdate) { root.updateMatrix(); }
     const m = new THREE.Matrix4().multiplyMatrices(parent, root.matrix);
     for (const child of root.children) { mesh(child, { parent: m, base, queue, area }); }
@@ -162,6 +163,7 @@ export function surfaces() {
     const read = (v, i) => v.fromBufferAttribute(pos, idx ? idx.getX(i) : i).applyMatrix4(mat);
     const n = copies ? copies.length : root.isInstancedMesh ? root.count : 1;
     const size = 3 * floor((end - start) / 3);
+    const touched = removable ? new Set() : null;
     // One building mesh or one instanced draw can fill several frames on its own.
     function index(from, to) {
       while (from < to) {
@@ -176,11 +178,29 @@ export function surfaces() {
               min(p.y, q.y, r.y) > base + HEAD + STREET_VIEW) { continue; }
           if (area && (min(p.x, q.x, r.x) > area.max.x || max(p.x, q.x, r.x) < area.min.x ||
               min(p.z, q.z, r.z) > area.max.z || max(p.z, q.z, r.z) < area.min.z)) { continue; }
-          add(p, q, r);
+          add(p, q, r, touched);
         }
       }
     }
-    if (!queue) { index(0, size * n); return; }
+    if (!queue) {
+      const first = count;
+      index(0, size * n);
+      if (!touched) { return; }
+      // Keep the triangles. Only their bucket entries leave with the drawing.
+      const end = count, entries = new Map();
+      let shown = true;
+      return visible => {
+        if (shown === visible) { return; }
+        shown = visible;
+        for (const list of touched) {
+          if (visible) { list.push(...entries.get(list)); continue; }
+          const at = list.findIndex(i => i >= first && i < end);
+          let last = at;
+          while (list[last] >= first && list[last] < end) { last++; }
+          entries.set(list, list.splice(at, last - at));
+        }
+      };
+    }
     const batch = 2048 * 3;
     for (let i = 0; i < size * n; i += batch) {
       queue.push(() => index(i, min(i + batch, size * n)));

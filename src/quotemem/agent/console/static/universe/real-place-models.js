@@ -1341,6 +1341,7 @@ export function placeModels(options) {
   return {
     /* The models, jobs and build button of one place, under its row. */
     rowPart(row) {
+      if (QMPrefs.phone) { return null; } // a phone sees the models in the place, and changes none
       const part = element("div", "pmodel-part");
       const own = models.filter((m) => m.place === row.id);
       const pending = jobs.filter((j) => j.place === row.id && j.state !== "done");
@@ -1360,6 +1361,7 @@ export function placeModels(options) {
     },
     /* What applies to every place: why building is off, and photo sets not built yet. */
     footer(current) {
+      if (QMPrefs.phone) { return null; }
       const box = element("div", "pmodel-footer");
       if (failed) { box.append(element("p", "pmodel-note", failed)); }
       else if (loaded && capability && !ready()) {

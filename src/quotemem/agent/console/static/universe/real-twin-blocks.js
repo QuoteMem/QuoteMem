@@ -66,16 +66,20 @@ export function halve(px, width, height) {
 }
 
 // a picture's file as its pixels, as they are stored (no colour conversion)
-async function pixels(bytes, type) {
+async function pixels(bytes, type, limit) {
   const bitmap = await createImageBitmap(new Blob([bytes], { type }), { premultiplyAlpha: "none", colorSpaceConversion: "none" });
-  const { width, height } = bitmap; const g = new OffscreenCanvas(width, height).getContext("2d", { willReadFrequently: true });
-  g.globalCompositeOperation = "copy"; g.drawImage(bitmap, 0, 0); bitmap.close();
+  const scale = limit ? Math.min(1, limit / Math.max(bitmap.width, bitmap.height)) : 1;
+  // BC1 stores complete four-pixel blocks at the base level.
+  const side = n => scale < 1 ? Math.max(4, 4 * Math.round(n * scale / 4)) : n;
+  const width = side(bitmap.width), height = side(bitmap.height);
+  const g = new OffscreenCanvas(width, height).getContext("2d", { willReadFrequently: true });
+  g.globalCompositeOperation = "copy"; g.drawImage(bitmap, 0, 0, width, height); bitmap.close();
   return { data: g.getImageData(0, 0, width, height, { colorSpace: "srgb" }).data, width, height };
 }
 
 export const JOBS = Object.freeze({
-  async blocks(bytes, type) {
-    let level = await pixels(bytes, type); const { width, height } = level; const levels = [];
+  async blocks(bytes, type, limit) {
+    let level = await pixels(bytes, type, limit); const { width, height } = level; const levels = [];
     for (;;) {
       levels.push({ data: encodeBlocks(level.data, level.width, level.height), width: level.width, height: level.height });
       if (level.width === 1 && level.height === 1) { break; }
@@ -83,8 +87,8 @@ export const JOBS = Object.freeze({
     }
     return { width, height, levels };
   },
-  async red(bytes, type) {
-    const { data, width, height } = await pixels(bytes, type); const out = new Uint8Array(width * height);
+  async red(bytes, type, limit) {
+    const { data, width, height } = await pixels(bytes, type, limit); const out = new Uint8Array(width * height);
     for (let i = 0; i < out.length; i++) { out[i] = data[i * 4]; }
     return { width, height, data: out };
   },

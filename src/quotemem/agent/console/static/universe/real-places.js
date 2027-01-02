@@ -1,23 +1,43 @@
 import "./prefs.js";
 /* Parallel City: one place per scene. The service owns the files and download;
    this browser alone keeps the choice, and only this visit can switch on completion. */
+import { handheld } from "./real-budget.js";
 import { places } from "./data.js";
 import { t, onLang, number, getLang } from "./i18n.js";
 import { reloadLook } from "./skin.js";
 import { placeModels } from "./real-place-models.js";
 import { placeFrame, framePack, sharedFrame } from "./place-frame.js";
 import { LYON_WAY } from "./real-way-lyon.js";
+import { LYON_FRONTS } from "./real-fronts-lyon.js";
+import { LYON_HALLS } from "./real-hall-lyon.js";
+import { createWayFronts } from "./real-way-fronts.js";
 
 const LYON = "lyon-bellecour";
 export const PLACE_WAYS = Object.freeze({ [LYON]: Object.freeze([LYON_WAY]) });
+export const PLACE_FRONTS = Object.freeze({ [LYON]: LYON_FRONTS });
+export const PLACE_HALLS = Object.freeze({ [LYON]: LYON_HALLS });
+export const PLACE_PALACES = Object.freeze({
+  [LYON]: async () => {
+    const [{ site }, { palace }] = await Promise.all([import("./real-palace-lyon.js"), import("./real-palace.js")]);
+    return options => palace(site, options);
+  },
+});
+export const PLACE_CABLES = Object.freeze({
+  [LYON]: async () => {
+    const [data, lift] = await Promise.all([import("./real-cable-lyon.js"), import("./real-cable-model.js")]);
+    return { ...data, ...lift };
+  },
+});
+export { createWayFronts };
 const HOME = "waterfront";
 const LYON_CENTER = { lat: 45.7578, lon: 4.8327, radius: 120 }; // the gravel of Place Bellecour
 // The waterfront is not a real place: the city view draws it around latitude 0, longitude 0.
 const WATERFRONT_FRAME = { lat: 0, lon: 0, radius: 60 };
+// A paired phone visits the places its computer holds. Getting, building and removing them is done there.
+const visitor = () => QMPrefs.phone;
+const littleMemory = () => (window.navigator?.deviceMemory || 8) <= 4;
 const BUILT_IN = { id: HOME, built_in: true, state: "ready" };
 const KEY = "quotemem.universe.place";
-const NARROW = "(width < 760px)";
-const lightDevice = () => (window.navigator?.deviceMemory || 8) <= 4;
 const PROVIDERS = { geofabrik: "Geofabrik", vk: "VK Maps", coffee: "Private.coffee" };
 const providerOrder = Object.keys(PROVIDERS);
 const mainlandZones = new Set(["Asia/Shanghai", "Asia/Urumqi", "Asia/Chongqing",
@@ -48,6 +68,15 @@ const EDITIONS = new Map([[LYON, {
     (date.getMonth() === 1 && date.getDate() === 1),
 }]]);
 
+// A shop behind a front of the place. Its doorway: the middle of the sill in the pack's own metres
+// (e, n, y), the way it faces (degrees from the pack's north) and its size. The display windows
+// beside it have the same height; u: metres from the door along the front, to a visitor's right.
+const SHOPS = new Map([[LYON, {
+  name: "Maison Souvenir", load: () => import("./real-shop.js"),
+  door: { e: 7.41, n: 74.34, y: -0.63, yaw: 201.3, width: 2.95, height: 3.03 },
+  windows: [{ u: 3.51, width: 2.67 }, { u: 6.71, width: 2.38 }],
+}]]);
+
 function editionFor(id, date) {
   const edition = EDITIONS.get(id);
   if (!edition) { return; }
@@ -71,7 +100,7 @@ const labelOf = (row) => row.local ? row.site?.names[getLang()] || t("place.unav
 // interpret a saved preference, query string or pack field as its address.
 export async function localPlace(row) {
   if (row.local !== true || !localId.test(row.id) || row.state !== "ready") { throw new Error("place"); }
-  const response = await fetch("../__twin/" + row.id + "/pack.json", {
+  const response = await fetch(QMPrefs.places + row.id + "/pack.json", {
     cache: "no-store", credentials: "same-origin", redirect: "error",
   });
   if (!response.ok) { throw new Error("place"); }
@@ -96,7 +125,7 @@ function keep(key, value) { QMPrefs.setItem(KEY + key, value, true); }
 
 export function supportsPlace(gl) {
   // The ground uses a texture array and 4096 px maps. The lights and shadows share the fragment units.
-  return Boolean(gl && gl.texImage3D && gl.getParameter(gl.MAX_TEXTURE_SIZE) >= 4096
+  return Boolean((globalThis.window?.navigator?.deviceMemory || 8) >= 4 && gl && gl.texImage3D && gl.getParameter(gl.MAX_TEXTURE_SIZE) >= 4096
     && gl.getParameter(gl.MAX_RENDERBUFFER_SIZE) >= 4096 && gl.getParameter(gl.MAX_TEXTURE_IMAGE_UNITS) >= 16);
 }
 
@@ -166,45 +195,61 @@ async function catalogue() {
   return { build, rows: known };
 }
 
+// A phone's browser closes a page that takes too much memory and loads it again by itself. The mark of
+// an opening that never finished then leads to the waterfront instead of the same end once more.
+const opens = {
+  begin() {
+    const unfinished = QMPrefs.tab.getItem(KEY + ".opening");
+    if (unfinished) { opens.end(); return false; }
+    QMPrefs.tab.setItem(KEY + ".opening", "1");
+    window.addEventListener("pagehide", opens.end, { once: true });
+    return true;
+  },
+  end() { QMPrefs.tab.removeItem(KEY + ".opening"); },
+};
+
 export async function choosePlace(today = new Date()) {
   const choice = {};
   if (typeof window === "undefined") { return choice; }
   const query = new URLSearchParams(window.location.search);
-  if (query.get("twin") === LYON) {
-    if (window.matchMedia?.(NARROW).matches) { return choice; }
-    const at = Date.parse(query.get("twinAt"));
-    const edition = editionFor(LYON, Number.isFinite(at) ? new Date(at) : today);
-    return { search: window.location.search, override: true, edition };
-  }
-  try {
-    choice.notice = QMPrefs.tab.getItem(KEY + ".notice");
-    choice.focus = QMPrefs.tab.getItem(KEY + ".focus") === "1";
-    QMPrefs.tab.removeItem(KEY + ".focus");
-    QMPrefs.tab.removeItem(KEY + ".notice");
-  } catch (error) { /* optional */ }
+  const override = query.get("twin") === LYON;
   const id = read("");
-  if (id && id !== LYON && id !== HOME || !id && lightDevice()) { return choice; }
-  // Keep the desktop preference through a narrow visit or a graphics failure.
-  if (window.matchMedia?.(NARROW).matches) { return choice; }
+  if (!override) {
+    try {
+      choice.notice = QMPrefs.tab.getItem(KEY + ".notice");
+      choice.focus = QMPrefs.tab.getItem(KEY + ".focus") === "1";
+      QMPrefs.tab.removeItem(KEY + ".focus");
+      QMPrefs.tab.removeItem(KEY + ".notice");
+    } catch (error) { /* optional */ }
+    if (id && id !== LYON && id !== HOME || !id && littleMemory()) { return choice; }
+  }
+  // Keep the preference through a graphics failure, even on a direct visit.
   try {
     const gl = document.createElement("canvas").getContext("webgl2");
     const supported = supportsPlace(gl);
     gl?.getExtension("WEBGL_lose_context")?.loseContext();
     if (!supported) { return choice; }
   } catch (error) { return choice; }
+  if (override) {
+    const at = Date.parse(query.get("twinAt"));
+    const edition = editionFor(LYON, Number.isFinite(at) ? new Date(at) : today);
+    return { search: window.location.search, override: true, edition, shop: SHOPS.get(LYON) };
+  }
   try {
     Object.assign(choice, await catalogue());
     const home = choice.rows.find((row) => row.id === HOME);
     if (home?.state === "ready") {
       choice.waterfrontProps = home.built_in ? "shipped" :
-        new URL("../__twin/" + HOME + "/props/", window.location.href).href;
+        new URL(QMPrefs.places + HOME + "/props/", window.location.href).href;
     }
     if (id === HOME) { return choice; }
     const saved = choice.rows.find((row) => row.id === LYON);
     if (!id && !saved?.built_in) { return choice; }
     if (saved?.state === "ready") {
+      if (handheld() && !opens.begin()) { choice.notice = "heavy"; return choice; }
       const light = read(".light");
       choice.edition = editionFor(saved.id, today);
+      choice.shop = SHOPS.get(saved.id);
       choice.light = Object.hasOwn(LIGHT, light) ? light : choice.edition ? "dusk" : "morning";
       const params = new URLSearchParams({ twin: saved.id });
       const at = (choice.edition?.light || LIGHT)[choice.light];
@@ -444,7 +489,7 @@ function openingLine(container, id, light = false, site = null) {
 // Before graph, catalogue and scene construction, give the viewer a way back.
 export function beginOpening() {
   const id = read("");
-  if ((id ? id !== LYON : lightDevice()) || window.matchMedia(NARROW).matches ||
+  if ((id ? id !== LYON : littleMemory()) ||
       new URLSearchParams(window.location.search).has("twin")) { return false; }
   const view = document.getElementById("view-web");
   const bar = element("div", "u-controls place-early");
@@ -467,6 +512,31 @@ export function beginOpening() {
   return true;
 }
 
+// Static uploads may no longer have CPU copies. Reopen the same address with a fresh renderer.
+export function watchGraphics(stage) {
+  const canvas = stage.renderer.domElement;
+  let dialog;
+  function lost(event) {
+    event.preventDefault();
+    stage.stop();
+    if (dialog) { return; }
+    dialog = element("dialog", "place-dialog");
+    dialog.setAttribute("role", "alertdialog");
+    dialog.setAttribute("aria-label", t("place.lost"));
+    dialog.addEventListener("cancel", e => e.preventDefault());
+    const reopen = button("reopen", t("place.reopen"), () => window.location.reload());
+    reopen.classList.add("place-primary");
+    dialog.append(element("p", "", t("place.lost")), reopen);
+    (document.fullscreenElement || document.body).append(dialog);
+    dialog.showModal();
+  }
+  canvas.addEventListener("webglcontextlost", lost);
+  return () => {
+    canvas.removeEventListener("webglcontextlost", lost);
+    dialog?.remove();
+  };
+}
+
 export function placeMenu(controls, gl, twin, current = HOME, choice, firstPicture, visit, fallback, unavailable) {
   const view = document.getElementById("view-web");
   opening?.retire();
@@ -485,7 +555,7 @@ export function placeMenu(controls, gl, twin, current = HOME, choice, firstPictu
     stopProgress = twin.onOpeningProgress((part) => { line.meter.value = part; });
     firstPicture.then(finishOpening, finishOpening);
     if (!choice.site) {
-      twin.ready.then(() => { if (!disposed && twin.failed) { fallback(current); } });
+      twin.ready.then(() => { opens.end(); if (!disposed && twin.failed) { fallback(current); } });
     }
   }
   function endLight() {
@@ -498,9 +568,8 @@ export function placeMenu(controls, gl, twin, current = HOME, choice, firstPictu
     if (!stopProgress && !lightLine) { lightLine = openingLine(view, current, true, choice.site); }
     lightTimer = setTimeout(waitForLight, 100);
   }
-  const narrow = window.matchMedia(NARROW);
   const supported = supportsPlace(gl);
-  const available = () => !narrow.matches && supported && !choice.override;
+  const available = () => supported && !choice.override;
   const root = element("div", "place");
   const lightScheme = window.matchMedia("(prefers-color-scheme: light)");
   function theme() {
@@ -556,7 +625,7 @@ export function placeMenu(controls, gl, twin, current = HOME, choice, firstPictu
   let revision = 0, signature = "";
   let wanted = null, retry = null, notice = choice.notice, last = "";
   let build = choice.build, draft = null, issue = "", statusKey = "", notify = false;
-  const running = () => build?.state === "running";
+  const running = () => !visitor() && build?.state === "running";
   const resultRow = () => rows.find((row) => row.local && row.id === build?.place && row.state === "ready");
   function openForm(alternative, values = draft) {
     statusKey = "";
@@ -840,7 +909,7 @@ export function placeMenu(controls, gl, twin, current = HOME, choice, firstPictu
     const name = labelOf(row);
     box.setAttribute("role", "group");
     box.setAttribute("aria-label", name);
-    if (ready || (!row.local && row.state === "absent")) {
+    if (ready || (!visitor() && !row.local && row.state === "absent")) {
       const pick = button(row.id, row.local ? "" : name, () => ready ? select(row.id) : ask(row, false));
       if (row.local) { pick.append(element("bdi", "", name)); }
       pick.className = "place-pick";
@@ -854,7 +923,7 @@ export function placeMenu(controls, gl, twin, current = HOME, choice, firstPictu
       }
       box.append(pick);
     } else { box.append(element("strong", "", name)); }
-    if ((ready || row.local || row.update) && !row.built_in) {
+    if (!visitor() && (ready || row.local || row.update) && !row.built_in) {
       const label = t("place.remove") + (ready || row.local ? " · " + size(row.installed_bytes) : "");
       const remove = button("remove-" + row.id, label, () => ask(row, true));
       remove.setAttribute("aria-label", t("place.remove") + " · " + name);
@@ -871,9 +940,11 @@ export function placeMenu(controls, gl, twin, current = HOME, choice, firstPictu
       if (part) { box.append(part); }
     }
     if (active(row)) {
-      const cancel = button("cancel-" + row.id, t("place.cancel"), act("cancel", row));
-      cancel.disabled = busy;
-      box.append(cancel);
+      if (!visitor()) {
+        const cancel = button("cancel-" + row.id, t("place.cancel"), act("cancel", row));
+        cancel.disabled = busy;
+        box.append(cancel);
+      }
       const meter = element("progress");
       meter.dataset.id = row.id;
       meter.max = 100;
@@ -886,8 +957,9 @@ export function placeMenu(controls, gl, twin, current = HOME, choice, firstPictu
     } else if (row.built_in && !ready) {
       box.append(element("span", "place-detail", t("place.reinstall")));
     } else if (row.state === "failed") {
-      box.append(button("retry-" + row.id, t("place.retry"), act("install", row)), element("span", "place-detail", problem(row)));
-      if (row.error === "network") { box.append(element("code", "place-detail", "quotemem place install " + row.id + " --file <zip>")); }
+      if (!visitor()) { box.append(button("retry-" + row.id, t("place.retry"), act("install", row))); }
+      box.append(element("span", "place-detail", problem(row)));
+      if (!visitor() && row.error === "network") { box.append(element("code", "place-detail", "quotemem place install " + row.id + " --file <zip>")); }
     }
     return box;
   }
@@ -924,7 +996,7 @@ export function placeMenu(controls, gl, twin, current = HOME, choice, firstPictu
     menu.setAttribute("aria-label", t("place.label"));
     const pending = rows.find(active);
     const failed = rows.find((row) => !row.local && row.state === "failed");
-    const result = available() ? buildLine() : "";
+    const result = available() && !visitor() ? buildLine() : "";
     if (dialog.open && dialog.classList.contains("square-status")) { showBuild(result); }
     let line = notice ? t("place." + notice) : "";
     if (failed && notice !== "fallback") { line = problem(failed); }
@@ -962,9 +1034,10 @@ export function placeMenu(controls, gl, twin, current = HOME, choice, firstPictu
     menu.replaceChildren();
     if (!available()) {
       if (!choice.override) { menu.append(rowPanel(BUILT_IN)); }
-      menu.append(element("p", "", t(choice.override ? "place.address" : narrow.matches ? "place.narrow" : "place.graphics")));
+      menu.append(element("p", "", t(choice.override ? "place.address" : "place.graphics")));
       if (!choice.override) { const footer = models.footer(current); if (footer) { menu.append(footer); } }
     } else {
+      if (handheld()) { menu.append(element("p", "place-power", t("place.power"))); }
       for (const row of rows) {
         menu.append(rowPanel(row));
         const edition = row.id === current && twin && editionRow(current, choice, busy);
@@ -974,7 +1047,7 @@ export function placeMenu(controls, gl, twin, current = HOME, choice, firstPictu
       const footer = models.footer(current);
       if (footer) { menu.append(footer); }
       if (twin) { menu.append(lighting()); }
-      if (loaded && !retry) {
+      if (loaded && !retry && !visitor()) {
         const hint = element("div", "place-row place-build");
         if (result) {
           if (running() && !issue) { updateMeter(hint, build); }
@@ -1024,13 +1097,6 @@ export function placeMenu(controls, gl, twin, current = HOME, choice, firstPictu
   function outside(event) {
     if (!menu.hidden && !dialog.open && !root.contains(event.target)) { setOpen(false); }
   }
-  function resize() {
-    if (dialog.open) { dialog.close(); }
-    if (narrow.matches && twin) { waterfront("narrow"); return; }
-    if (!narrow.matches && notice === "narrow") { notice = null; }
-    update();
-    refresh();
-  }
   root.addEventListener("keydown", (event) => {
     if (dialog.open) {
       event.stopPropagation();
@@ -1060,7 +1126,6 @@ export function placeMenu(controls, gl, twin, current = HOME, choice, firstPictu
   document.addEventListener("visibilitychange", visible);
   document.addEventListener("pointerdown", outside);
   document.addEventListener("focusin", outside);
-  narrow.addEventListener("change", resize);
   const off = onLang(render);
   render();
   return {
@@ -1090,7 +1155,6 @@ export function placeMenu(controls, gl, twin, current = HOME, choice, firstPictu
       document.removeEventListener("visibilitychange", visible);
       document.removeEventListener("pointerdown", outside);
       document.removeEventListener("focusin", outside);
-      narrow.removeEventListener("change", resize);
       window.removeEventListener("storage", theme);
       lightScheme.removeEventListener("change", theme);
     },

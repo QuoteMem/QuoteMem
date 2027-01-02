@@ -71,7 +71,7 @@ from quotemem.agent.console.assist_tools import (
 from quotemem.agent.console.clients import CONSOLE_CLIENT
 from quotemem.agent.cut_values import clip
 from quotemem.agent.routing import CONVERSATION_EXTENSION, Conversation
-from quotemem.agent.settings import CANONICAL_CHAT_BASE_URL, ROUTED_KEYS
+from quotemem.agent.settings import ROUTED_KEYS
 from quotemem.agent.spend import REFUSAL_CODE
 from quotemem.agent.users import MAX_USER_ID_CHARS
 from quotemem.core import service_log
@@ -84,6 +84,7 @@ from quotemem.core.time_zone import valid_utc_offset
 from quotemem.ingestion.extraction_admission import only_questions
 from quotemem.ingestion.relearn import asserts
 from quotemem.providers.adapters import JsonTransport, ProviderError, observe_provider
+from quotemem.providers.config import CANONICAL_CHAT_BASE_URL
 from quotemem.providers.egress_guard import texts_of
 
 if TYPE_CHECKING:
@@ -568,13 +569,17 @@ class Assistant:
                 record["detail"] = detail[:400]
         return record
 
-    async def _mark(self, session: Session) -> str | None:
-        status, document = await session.reads("/memory/graph/mark", {
-            "schema_version": 1, "user_id": session.user_id})
+    async def mark(self, reads: Reads, user_id: str) -> str | None:
+        """The user's current forget mark."""
+        status, document = await reads("/memory/graph/mark", {
+            "schema_version": 1, "user_id": user_id})
         if status != 200 or not isinstance(document, dict):
             raise AssistFailure("service_unhealthy", "The memory service is not ready", 503)
         mark = cast(dict[str, object], document).get("mark")
         return mark if isinstance(mark, str) else None
+
+    async def _mark(self, session: Session) -> str | None:
+        return await self.mark(session.reads, session.user_id)
 
     async def _unchanged(self, session: Session, mark: str | None) -> None:
         """Fail the question when a forget landed since it started."""
@@ -583,8 +588,24 @@ class Assistant:
             raise AssistFailure("memories_changed",
                                 "Memories changed while answering; ask again", 409)
 
+    def complete(self, messages: list[dict[str, object]], talk: Conversation, *,
+                 response_format: dict[str, object] | None = None,
+                 max_tokens: int = MAX_OUTPUT_TOKENS,
+                 timeout_ms: int = CHAT_TIMEOUT_MS) -> str:
+        """One tool-free chat reply's text through the routed client and the egress guard."""
+        reply = self._send(messages, True, talk, tools=False,
+                           response_format=response_format, max_tokens=max_tokens,
+                           timeout_ms=timeout_ms)
+        content = _message(reply).get("content")
+        if not isinstance(content, str):
+            raise AssistFailure("assistant_provider_failed", "The provider's reply had no text")
+        return content
+
     def _send(self, messages: list[dict[str, object]], final: bool,
-              talk: Conversation) -> dict[str, Any]:
+              talk: Conversation, *, tools: bool = True,
+              response_format: dict[str, object] | None = None,
+              max_tokens: int = MAX_OUTPUT_TOKENS,
+              timeout_ms: int = CHAT_TIMEOUT_MS) -> dict[str, Any]:
         """One chat call through the routed client and the egress guard; one send.
 
         The route reads the messages as words and writes every value left in them as its
@@ -594,15 +615,16 @@ class Assistant:
         assert client is not None and routes is not None
         payload: dict[str, Any] = {
             "model": routes.chat.model, "messages": messages, "stream": False,
-            "max_tokens": MAX_OUTPUT_TOKENS, "thinking": {"type": "disabled"},
-            "tools": TOOLS, "tool_choice": "none" if final else "auto",
+            "max_tokens": max_tokens, "thinking": {"type": "disabled"},
+            **({"tools": TOOLS, "tool_choice": "none" if final else "auto"} if tools else {}),
+            **({"response_format": response_format} if response_format is not None else {}),
         }
         chat = routes.chat
         try:
             with observe_provider("assistant", "assistant", chat.model) as observation:
                 reply = JsonTransport(client, CANONICAL_CHAT_BASE_URL,
                                       ROUTED_KEYS["OPENAI_API_KEY"]).post(
-                    "/chat/completions", payload, CHAT_TIMEOUT_MS, _ONE_SEND,
+                    "/chat/completions", payload, timeout_ms, _ONE_SEND,
                     observation=observation,
                     request_extensions={CONVERSATION_EXTENSION: talk})
                 observation.response(reply, generation=True)

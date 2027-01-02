@@ -4,6 +4,112 @@ All notable changes to QuoteMem are listed here. Dates are UTC.
 
 ## Unreleased
 
+## 0.8.3 - 2027-01-02
+
+**A boutique that knows your memories, the basilica of Fourvière, and Parallel
+City on your phone.**
+
+### Added
+
+- In Free walk, Lyon has a fashion shop on Place Bellecour, Maison Souvenir.
+  Go in and look at 24 invented pieces. Where your memories speak for one,
+  its card says for whom and shows the memory. Nothing has a price and
+  nothing can be ordered.
+- The shop's assistant comes up to you with an idea, shows you the piece and
+  tells you which memory it comes from. If you are just looking, say so.
+- The shop finds presents too. The assistant lays the table for one person,
+  and birthdays within 30 days come first.
+- Bring friends and pets. Talk to somebody and choose Come along, or call
+  them at the shop's door. Four are inside at a time, the others wait outside.
+- Try pieces on, or let a friend do it, and look in the mirror. What you do not
+  put back you keep on when you go out.
+- When a chat model is configured, it looks over the shop's ideas before you
+  see them, with a few memories. It can only take ideas away. Without one,
+  everything stays on your computer. Use my memories, at the counter, turns
+  both off.
+- Driving in Parallel City can be heard. With sound on, the car has an engine
+  that follows speed and gears, a starter, doors, tyres, wind and brakes, and
+  a thud when it hits something. Bicycles and the nearest cars are heard too.
+  The Effects slider sets how loud. The recordings are CC0.
+- In Lyon, traffic now drives in the narrow one-way streets too, each in its
+  real direction, and up the hill road to the basilica of Fourvière and back.
+  Cars that meet a blocked street choose another one or back out of it.
+- You can go into the basilica of Fourvière. Its doors open as you come near.
+  Inside are the nave, the mosaics, the stained glass and the high altar,
+  built from its published plan and freely licensed photographs. Walk about,
+  go up the steps to the altar and the white statue of Mary and the Child,
+  walk round behind it, or sit down on a pew or in a choir stall. Cars and
+  bicycles stay outside.
+- A cable car takes you from Place Bellecour to the basilica on the hill, over
+  the river and the old town. Press F on the platform to get in and look
+  around on the way; press F again to arrive at once. Its line and both
+  stations are on the map. Lyon has no such line; it is made for this city.
+- The Palace of Stars stands beside the hill road in Lyon. Behind it is a
+  French garden with lawns, a fountain and flowers in every colour. Inside,
+  rococo rooms on two floors, in pastel silk and gold, belong to a lady with
+  time for music, letters and tea. Curtains open and close by themselves, or
+  when you press F, and when they are closed small warm stars twinkle in the
+  dark room. The palace is made for this city.
+- Look up in the palace: a great dome rises over the salon, with a gallery
+  around it, and every other room has a painted vault. The murals are made
+  from real works of the Middle Ages and the Renaissance that are free to use.
+- Upstairs is a fitting room with 24 embroidered medieval gowns, each with a
+  headdress. Walk up to one and press F to wear it, or stand on the round
+  stage before the mirrors and try one after the other. The view turns to show
+  the whole gown. You keep it on outside until you bring it back.
+- The harpsichord in the salon plays. Press F to sit down, then use the
+  keyboard, the mouse or your fingers, or let it play one of three pieces.
+- A low two-tone hypercar stands near where you start. It pulls harder, holds
+  the road better and reaches 150 km/h with Shift. A few more drive in the
+  traffic, and the car that comes when you call is one too.
+- The view from behind turns smoothly in every direction, also beside walls,
+  in doorways and in corners, and you can look up. A wall behind you only
+  brings the camera closer. Before, it pushed the view up over your head.
+  A flick of the thumb on a phone runs on a little.
+- Free walk on a phone now plays like a phone game held sideways. The left
+  thumb walks, or drives, reverses and steers, from wherever you put it down.
+  The right thumb looks around. Large buttons at the lower right jump, crouch,
+  brake and go faster, and one tap keeps the speed up. The page fills the
+  screen where the browser allows it. You can also play upright.
+- A phone paired with your computer can open the 3D views, the Transit map and
+  Parallel City from its list of memories. Changes to places, photos, people
+  and settings stay on the computer.
+
+### Changed
+
+- Houses beside the hill road in Lyon are sharp from close by. Their windows,
+  doors, shutters and balconies are drawn where the photograph shows them, and
+  take over from it as you come nearer.
+- Lyon opens on phones and tablets, whatever the width of their screen, with
+  about a quarter of the graphics memory it takes on a computer. If a phone
+  closes the page while the city is opening, the next visit shows the
+  waterfront instead of trying again and again.
+- Hold Shift to drive up to 100 km/h in Parallel City (before: 54). At high
+  speed the car turns wider, so slow down before a bend.
+
+### Fixed
+
+- The first start of Free walk in a mapped place no longer stops the picture
+  for about a second. You can walk at once; the traffic joins within seconds.
+- Cars in Parallel City no longer block each other for minutes at a one-way
+  turn or a merge, and a car knocked against a wall drives off again. Boxed in
+  between two stopped cars, yours can now push its way along them.
+- The engine no longer clicks when it idles. Doors can be heard from the first
+  time, a bump sounds once, and passing bicycles are heard.
+- The first drive up the hill road no longer stops the picture for a moment.
+- A car knocked off its lane in Parallel City finds a clear way back around
+  walls, parked cars and other cars, instead of standing there.
+- The doors of the basilica of Fourvière swing away from you and no longer
+  hold you in the entrance. Beside a pillar the picture rises above your head.
+- Benches and parked cars no longer appear where you already walk, and leaving
+  Free walk in its first second no longer leaves them in the Memory web.
+- The map finds a way again as soon as a door or a street opens.
+- A car that ran against the side of a road in Parallel City could stay
+  caught there for good, in reverse as well. It now always gets away again.
+- Local search no longer fills the disk over time. When the computer shut down
+  while QuoteMem ran, 35 to 70 MB of the search program stayed behind in its
+  model folder each time. The next start now removes what was left.
+
 ## 0.8.2 - 2026-12-31
 
 **Company that walks about, tracks in the snow, and keys as in other games.**

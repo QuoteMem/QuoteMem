@@ -113,6 +113,7 @@ body.skin-real[data-view="web"] :is(.caption-hint, .picks-label, .pick-clear) { 
 .place-detail { width: 100%; margin: 0 6px; overflow-wrap: anywhere; }
 .place progress { width: calc(100% - 12px); margin: 0 6px; height: 6px; accent-color: var(--amber-text); }
 .place-panel p { margin: 8px 12px; }
+.place-panel .place-power { font-size: 12px; }
 .place-loading { line-height: 39px; }
 .place select { background: var(--panel-solid); }
 .place-dialog { padding: 22px; width: min(390px, 100vw - 32px); font: 14px/1.6 var(--font); }
@@ -260,8 +261,12 @@ body.has-assist .place { right: 0; bottom: calc(100% + 6px); }
   .place { right: 0; bottom: 64px; }
   /* above the look switch and beside the assistant's button */
   :is(.place-panel, .place-line) { bottom: calc(100% + 54px); right: 62px; }
-  .place-panel { width: min(310px, 100vw - 82px); }
+  .place .place-panel { width: min(350px, 100vw - 82px); }
   .place-line { max-width: min(310px, 100vw - 82px); }
+}
+@media (max-width: 760px) {
+  .place-build a { white-space: normal; overflow-wrap: anywhere; }
+  .place-buttons { flex-wrap: wrap; }
 }
 /* Keep the attribution on the exposed side of the web when a card or assistant covers the right. */
 .place-credit {
@@ -312,7 +317,11 @@ body.has-assist .place { right: 0; bottom: calc(100% + 6px); }
   .stage:has(.roam-surface:not([hidden])) .qm-twin-credits { left: auto; right: 124px; top: 64px; bottom: auto; }
 }
 @media (max-height: 450px) {
-  .place-panel { position: fixed; right: 76px; bottom: 10px; max-height: calc(100dvh - 20px); width: min(338px, 100vw - 86px); }
+  .place-panel {
+    position: fixed; right: 76px; bottom: calc(var(--bar-h) + 10px);
+    max-height: calc(100dvh - var(--top-h) - var(--bar-h) - 20px);
+    width: min(338px, 100vw - 86px);
+  }
 }
 /* Parallel City: the user's 3D models of the place (real-models.js). A model's label takes the keyboard
    focus and shows only then; a model that did not load keeps a small plain label at its point. */
@@ -352,6 +361,7 @@ body.has-assist .place { right: 0; bottom: calc(100% + 6px); }
 }
 .roam-toggle:hover { border-color: white; }
 .roam-toggle:disabled { opacity: .65; cursor: wait; }
+.stage:has(.is-seated) .qm-twin-credits { top: auto; bottom: 8px; right: 8px; }
 .roam-surface { position: absolute; inset: 0; z-index: 5; cursor: grab; touch-action: none; user-select: none; transition: opacity .35s; }
 /* the map and the hints come and go with the walk */
 .roam-surface[hidden] { display: block !important; opacity: 0; visibility: hidden; pointer-events: none; transition: opacity .35s, visibility 0s .35s; }
@@ -372,6 +382,13 @@ body.has-assist .place { right: 0; bottom: calc(100% + 6px); }
   position: absolute; display: grid; place-items: center; top: calc(50% - 17px); left: 11px;
   width: 34px; height: 34px; border-radius: 50%; color: #18202a; background: #ffda8d; font: bold 22px/1 system-ui;
 }
+.roam-mate { grid-column: 1 / -1; color: #ffda8d; font-size: 12px; line-height: 1.4; }
+.roam-mate::before { content: ""; display: inline-block; width: 7px; height: 7px; margin-right: 6px; border-radius: 50%; background: #ffda8d; }
+/* A line more: what stands below moves down. */
+.roam-surface:not(.is-touch):has(.roam-mate:not([hidden])) .roam-status { margin-top: 19px; }
+.stage:has(.place-credit) .roam-surface .roam-status { margin-top: 0; }
+.roam-card .roam-along { margin-left: 8px; color: #ffda8d; background: #ffffff1f; }
+.roam-card button[hidden] + .roam-along { margin-left: 0; }
 .roam-guide select { padding: 2px 0; margin-left: -3px; margin-right: 8px; max-width: 180px; text-overflow: ellipsis; color: inherit; background: transparent; border: 0; font: inherit; cursor: pointer; }
 .roam-guide option { color: #111e29; background: white; }
 .roam-guide small { color: #ffda8d; font: inherit; font-variant-numeric: tabular-nums; }
@@ -389,6 +406,42 @@ body.has-assist .place { right: 0; bottom: calc(100% + 6px); }
 .roam-card strong { color: #ffda8d; }
 .roam-card p { font-size: 15px; max-height: min(22vh, 190px); overflow: auto; white-space: pre-wrap; margin: 8px 0; }
 .roam-card button { border: 0; background: #ffda8d; color: #142332; font: inherit; font-weight: 600; padding: 5px 12px; }
+/* what somebody comes up to say: nobody asked for it, so a thumb goes through it */
+.is-said { max-height: max(104px, 100dvh - 268px); overflow: auto; }
+.is-touch .is-said { pointer-events: none; }
+@media (max-height: 500px) {
+  .is-said { padding: 8px 14px; }
+  .is-said p { font-size: 13px; margin: 2px 0; }
+  .is-said small { margin: 0; }
+}
+.is-touch .is-said small { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; margin: 0; }
+/* what a shop's piece or its assistant says */
+.is-leaf { max-height: min(52vh, 420px, 100dvh - 250px); overflow: auto; }
+.is-leaf p { max-height: none; margin: 4px 0 8px; }
+.is-leaf section { border-top: 1px solid #ffffff2e; padding-top: 10px; margin-top: 10px; }
+.is-leaf > strong { display: block; margin-bottom: 8px; }
+.is-leaf em { color: #ffda8d; font-style: normal; font-weight: 650; }
+.roam-card small { display: block; color: #c8d0d8; margin-bottom: 10px; }
+.is-leaf ul { margin: 0 0 12px; padding: 0; list-style: none; }
+.is-leaf section div { display: flex; gap: 8px; flex-wrap: wrap; }
+.is-leaf .is-quiet { background: #ffffff1f; color: inherit; }
+.leaf-list { display: flex; flex-direction: column; align-items: stretch; gap: 4px; margin: 8px 0 12px; max-height: min(24vh, 230px); overflow: auto; }
+.leaf-list > * { flex: none; }
+.roam-card .leaf-row { display: flex; align-items: center; gap: 10px; min-height: 36px; padding: 6px 12px; border-radius: 10px; background: #ffffff14; color: inherit; text-align: left; font-weight: 500; }
+.leaf-row small { flex: 1; margin: 0 !important; text-align: right; }
+.leaf-row::before { content: ""; flex: none; box-sizing: border-box; width: 16px; height: 16px; border: 2px solid #c8d0d8; border-radius: 50%; }
+.leaf-row.is-tick::before { border-radius: 4px; }
+.leaf-row[aria-checked="true"]::before { border-color: #ffda8d; background: #ffda8d; box-shadow: inset 0 0 0 2px #142332; }
+.leaf-row[aria-checked="true"] { background: #ffda8d2e; }
+.is-leaf li { margin: 4px 0; }
+.is-leaf > button { margin: 0 8px 8px 0; }
+.is-leaf section + :is(p, button) { margin-top: 12px; }
+.is-leaf .roam-switch { background: none; color: inherit; padding: 4px 0; display: flex;
+  align-items: center; gap: 10px; }
+.is-leaf .roam-switch::after { content: ""; width: 30px; height: 18px; border-radius: 99px;
+  background: radial-gradient(circle at 9px 50%, white 6px, transparent 7px), #58626d; }
+.is-leaf .roam-switch[aria-checked="true"]::after {
+  background: radial-gradient(circle at 21px 50%, #132031 6px, transparent 7px), #f0c879; }
 /* The area map (real-map.js) under the switch, and the same card larger. The canvas keeps the
    size it is growing to and stays in the middle of the card. The script reads --top for the room
    under it, since `top` itself may still be moving. */
@@ -858,4 +911,208 @@ body.has-assist.has-card .recall-dock { top: var(--dock-top); left: 16px; transf
   .recall-panel[open] { overflow-y: auto; overscroll-behavior: contain; }
   .recall-list { min-height: 175px; }
   .recall-names { max-height: 54px; }
+}
+
+/* On short screens keep the place menu in the viewport, above the view controls. */
+@media (pointer: coarse) and (orientation: landscape) and (max-height: 599px) {
+  .view:has(.roam-toggle) .web-tele { display: none; }
+  .view:has(.roam-toggle):not(.is-roaming) .place {
+    position: fixed; bottom: calc(var(--bar-h) + 10px); left: max(10px, env(safe-area-inset-left)); right: auto;
+  }
+  .view:has(.roam-toggle) .u-controls { max-width: none; right: max(10px, env(safe-area-inset-right)); }
+  .view:has(.roam-toggle) .place-panel {
+    position: fixed; right: max(12px, env(safe-area-inset-right)); bottom: calc(var(--bar-h) + 6px);
+    max-height: calc(100dvh - var(--bar-h) - var(--top-h) - 12px); z-index: 20;
+  }
+  .view:has(.roam-toggle) :is(.place-toggle, .place-pick, .place select) { min-height: 44px; }
+  @media (max-width: 840px) {
+    .view:has(.roam-toggle) .place-toggle span { flex: none; }
+    .view:has(.roam-toggle) .u-controls { max-width: 240px; }
+    .view:has(.roam-toggle) .place-toggle { max-width: 35vw; overflow: hidden; }
+  }
+  .view:not(.is-roaming) .roam-toggle { right: max(10px, env(safe-area-inset-right)); }
+  .view:has(.roam-toggle) .fps-readout { display: none; }
+}
+
+/* Leave the stage's measuring box untransformed. Its renderer and lens
+   see the long side as width even on a portrait-locked screen. */
+html:has(.is-handheld) { overscroll-behavior: none; }
+body:has(.view.is-handheld) { grid-template-rows: 1fr; padding: 0; height: 100dvh; overflow: hidden; }
+body:has(.is-handheld) :is(.topbar, .timebar, .u-fab, .fps-readout) { display: none; }
+.is-handheld { touch-action: none; -webkit-touch-callout: none; user-select: none; }
+.is-handheld .roam-surface {
+  inset: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  container-type: size;
+}
+.view.is-turned { width: 100dvh; height: 100dvw; }
+.is-turned > :is(.stage-canvas, .roam-surface) {
+  inset: 0 auto auto 100dvw; transform-origin: 0 0; transform: rotate(90deg);
+}
+.is-turned > .roam-surface {
+  top: env(safe-area-inset-top); left: calc(100dvw - env(safe-area-inset-right));
+  width: calc(100% - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+  height: calc(100% - env(safe-area-inset-left) - env(safe-area-inset-right));
+}
+.is-handheld .roam-surface.is-touch {
+  --glass: rgb(10 22 32 / 72%); --rim: 1px solid #ffffff70;
+  --pad: 120px; --edge: 24px; --foot: 24px;
+}
+.is-handheld .roam-tools {
+  position: absolute; top: 10px; right: 10px; display: flex; align-items: center; gap: 5px;
+}
+.is-handheld .roam-tools > :is(button, .recall-dock) {
+  position: static; transform: none; margin: 0; padding: 0 9px; width: auto; height: 44px;
+  min-height: 44px; min-width: 44px; font: 600 12px/1.15 var(--font); border-radius: 18px; cursor: pointer;
+  border: var(--rim); color: var(--paper); background: var(--glass); box-shadow: 0 2px 8px #0002;
+}
+.is-handheld .roam-surface:has(.roam-full:not([hidden])) { --full: 50px; } /* one button more */
+.is-handheld .roam-tools .roam-toggle { gap: 5px; }
+.is-handheld .roam-tools .roam-toggle::after { width: 8px; height: 8px; background: #ffda8d; }
+.is-handheld .roam-tools .recall-dock { padding: 0; }
+.is-handheld .roam-tools .recall-launch { font-size: 0; gap: 0; width: 44px; justify-content: center; }
+.is-handheld .roam-tools .roam-eyes[aria-pressed="true"] { background: #ffda8d; color: #142332; }
+.is-handheld .is-touch .roam-guide {
+  left: 100px; top: 10px; width: clamp(140px, 100cqw - 488px - var(--full, 0px), 218px); min-width: 0;
+  padding: 0 10px 7px 43px; background: var(--glass); font: 600 12px/1.25 var(--font);
+}
+.is-handheld .roam-guide b { width: 28px; height: 28px; left: 8px; top: 9px; }
+.is-handheld .roam-guide select { margin: 0; max-width: none; }
+.is-handheld .roam-guide small { white-space: nowrap; }
+.is-handheld .roam-instruction { font-size: 11px; font-weight: 500; }
+/* On the cable car the sign only says where it goes. */
+.roam-surface .roam-guide:has(select[hidden]) { width: auto; min-width: 0; padding: 7px 14px; }
+.roam-guide:has(select[hidden]) .roam-instruction { margin-top: 0; }
+.stage .is-handheld .is-touch .roam-status {
+  top: 98px; left: 10px; transform: none; background: var(--glass); pointer-events: none;
+}
+.is-handheld .is-touch .roam-map {
+  --top: 10px; left: 10px; right: auto; width: 80px; height: 80px; border-radius: 19px;
+}
+.is-handheld .is-touch .roam-map.is-large {
+  top: 50%; left: 50%; transform: translate(-50%, -50%); z-index: 12;
+}
+.is-handheld .is-touch:has(.roam-map.is-large) > :not(.roam-map) { visibility: hidden; }
+.is-handheld .is-touch .roam-stick {
+  opacity: .6; background: #0b192c66; border: 2px solid #fff9;
+  box-shadow: inset 0 0 0 8px #0b192c44, 0 2px 10px #0003;
+}
+.is-handheld .is-touch .roam-stick.is-held { opacity: 1; pointer-events: none; }
+.is-handheld .is-touch .roam-stick span { width: 38px; height: 38px; }
+/* What the stick does shows on its rim: four ways at the wheel, and the lock above it on foot. */
+.is-handheld .is-driving .roam-stick::before {
+  content: ""; position: absolute; inset: 9px; background: #fffc; pointer-events: none;
+  mask: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><path fill='none' stroke='black' stroke-width='5' stroke-linecap='round' stroke-linejoin='round' d='M41 12l9-8 9 8M41 88l9 8 9-8M12 41l-8 9 8 9M88 41l8 9-8 9'/></svg>") center / contain no-repeat;
+}
+.is-handheld .is-touch:not(.is-driving) .roam-stick:is(.is-held, .is-locked)::after {
+  content: ""; position: absolute; left: 50%; bottom: calc(100% + 6px); width: 34px; height: 34px; margin-left: -17px;
+  background: #fffc; pointer-events: none;
+  mask: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round' d='M8 11V8a4 4 0 0 1 8 0v3M6 11h12v9H6z'/></svg>") center / contain no-repeat;
+}
+.is-handheld .is-touch:not(.is-driving) .roam-stick.is-locked::after { background: #ffda8d; }
+.is-handheld .is-touch .roam-stick.is-locked { opacity: 1; }
+.view.is-handheld .roam-surface.is-touch .roam-box:not([hidden]) { display: contents; }
+.is-handheld .is-touch :is(.roam-action, .roam-jump, .roam-crouch, .roam-brake, .roam-fast) {
+  position: absolute; right: var(--edge); bottom: var(--foot); width: 70px; height: 70px;
+  padding: 3px; border-radius: 50%; border: var(--rim); box-shadow: 0 2px 10px #0003;
+  background: var(--glass); color: var(--paper); font: 600 12px/1.15 var(--font);
+}
+.is-handheld .is-touch:not(.is-driving) .roam-action, .is-handheld .is-touch .roam-fast {
+  height: 88px; width: 88px; font-size: 14px; border-color: #ffdc95;
+  box-shadow: inset 0 0 0 4px #ffda8d24, 0 2px 10px #0003;
+}
+.is-handheld .is-touch .roam-action:disabled { opacity: .68; }
+.is-handheld .is-touch .roam-jump, .is-handheld .is-touch.is-driving .roam-action { bottom: calc(var(--foot) + 98px); right: calc(var(--edge) + 16px); }
+.is-handheld .is-touch :is(.roam-crouch, .roam-brake) { right: calc(var(--edge) + 98px); bottom: calc(var(--foot) + 8px); }
+.is-handheld .is-touch button:is(.is-held, [aria-pressed="true"]:is(.roam-crouch, .roam-fast)):not(.roam-stick) {
+  color: #142332; background: #ffda8d;
+}
+.is-handheld .roam-surface.is-touch > span {
+  bottom: 60px; width: fit-content; padding: 6px 12px; left: 155px; right: 189px; max-width: calc(100% - 354px); font-size: 12px;
+}
+.is-handheld .roam-surface.is-touch > span:empty,
+.is-handheld .roam-surface:has(.roam-card:not([hidden])) > span { display: none; }
+.is-handheld .is-touch .roam-card, .is-handheld .is-touch .recall-note {
+  position: absolute; top: 76px; right: 12px; left: auto; transform: none;
+  width: min(300px, 46%); max-height: calc(100% - 204px); padding: 12px 16px; margin: 0;
+  overflow-y: auto; touch-action: none; user-select: none; -webkit-user-select: none;
+}
+.is-handheld .is-touch .recall-note { display: block; min-height: 56px; }
+@container (orientation: landscape) {
+  .is-handheld .is-touch .recall-note, .is-handheld .is-driving .roam-card { right: 124px; }
+}
+.is-handheld .is-touch .roam-card p { max-height: none; overflow: visible; font-size: 14px; }
+.is-handheld .is-touch .roam-card button { min-height: 56px; }
+.stage .view.is-handheld .roam-surface.is-touch .qm-twin-credits {
+  top: auto; bottom: 4px; left: 50%; right: auto; transform: translateX(-50%); background: var(--glass);
+  max-width: calc(100% - 390px); max-height: 65%; font: 500 11px/1.45 var(--font); padding: 0 10px;
+}
+.is-handheld .qm-twin-credits summary { line-height: 44px; }
+/* Folded, the source is one quiet line between the thumbs. */
+.stage .view.is-handheld .roam-surface.is-touch .qm-twin-credits:not([open]) {
+  bottom: -8px; background: none; border-color: transparent; box-shadow: none; backdrop-filter: none;
+  font-size: 10px; text-shadow: 0 1px 2px #000c, 0 0 6px #0008;
+}
+.is-handheld .qm-twin-credits[open] summary { white-space: normal !important; line-height: 1.6; min-height: 44px; }
+.stage .view.is-handheld .roam-surface .place-credit { top: 99px; left: 100px; max-width: 36%; }
+
+/* A place's own card keeps the user where they stand: it may have the left side to itself. */
+.is-handheld .is-touch .roam-card.is-leaf { text-align: left; }
+.is-handheld .is-touch .is-leaf .leaf-list { max-height: none; overflow: visible; }
+.is-handheld .is-touch .is-leaf button { min-height: 48px; }
+.is-handheld .is-touch .roam-mate { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+@container (orientation: landscape) {
+  .is-handheld .is-touch .roam-card.is-leaf {
+    top: 10px; left: 10px; right: auto; width: min(400px, 46cqw); max-height: calc(100% - 36px);
+  }
+  .is-handheld .is-touch .roam-card.is-said {
+    top: 96px; left: 10px; right: auto; width: min(290px, 34cqw); max-height: calc(100% - 218px); padding: 10px 14px;
+  }
+  .is-handheld .is-touch .roam-card.is-right { top: 76px; left: auto; right: 114px; width: min(260px, 31cqw); }
+  .is-handheld .is-touch .is-said p { font-size: 13px; margin: 4px 0; }
+  .is-handheld .is-touch:has(.is-leaf:not([hidden])) > :is(.roam-map, .roam-guide, .roam-status, .roam-stick) { visibility: hidden; }
+}
+
+@container (width < 715px) {
+  .is-handheld .roam-tools > :is(button, .roam-toggle) { padding: 0 6px; font-size: 11px; max-width: 67px; }
+  .is-handheld .roam-tools { gap: 4px; }
+  .is-handheld .roam-tools .roam-toggle::after { display: none; }
+  .is-handheld .roam-tools .roam-toggle { justify-content: center; }
+  .is-handheld .is-touch .roam-guide { width: clamp(136px, 100cqw - 474px - var(--full, 0px), 180px); }
+}
+@container (width < 590px) and (orientation: portrait) {
+  .is-handheld .roam-tools { top: 101px; }
+  .is-handheld .is-touch .roam-guide { width: min(240px, 100cqw - 110px); }
+  .stage .is-handheld .is-touch .roam-status { top: 154px; }
+  .is-handheld .roam-surface.is-touch > span { bottom: 258px; left: 10px; right: 10px; max-width: 90%; }
+  .stage .view.is-handheld .roam-surface.is-touch .qm-twin-credits { bottom: 202px; max-width: 86%; }
+  .is-handheld .is-touch .roam-card, .is-handheld .is-touch .recall-note {
+    top: 192px; width: calc(100% - 24px); max-height: calc(100% - 444px);
+  }
+  .is-handheld .is-touch .roam-card.is-leaf { top: auto; bottom: 152px; max-height: 46%; }
+  .is-handheld .is-touch .roam-card.is-said { top: auto; bottom: 206px; max-height: 30%; }
+  .is-handheld .is-touch .roam-stick { left: 10px; }
+  .is-handheld .roam-surface.is-touch { --edge: 10px; }
+}
+
+.is-handheld :is(.roam-action, .roam-brake, .roam-fast, .roam-jump, .roam-crouch)::before {
+  content: ""; display: block; width: 23px; height: 23px; margin: 0 auto 3px;
+  background: currentColor; mask: var(--glyph) center / contain no-repeat;
+}
+.is-handheld .roam-action {
+  --glyph: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path fill='none' stroke='black' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round' d='M7 11V6a1.5 1.5 0 0 1 3 0v5-7a1.5 1.5 0 0 1 3 0v7-6a1.5 1.5 0 0 1 3 0v6-3a1.5 1.5 0 0 1 3 0v6a7 7 0 0 1-12 5l-4-5c-1-2 1-3 2-2l2 2v-3'/></svg>");
+}
+.is-handheld .roam-jump {
+  --glyph: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path fill='none' stroke='black' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round' d='M10 5a2 2 0 1 0 4 0 2 2 0 1 0-4 0M3 5l6 5h6l6-5m-9 5-1 5-5 6m5-6 6-1 1 5'/></svg>");
+}
+.is-handheld .roam-crouch {
+  --glyph: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path fill='none' stroke='black' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round' d='M14 5a2 2 0 1 0 4 0 2 2 0 1 0-4 0M20 12h-5l-3-4-6 6 9 1-3 6h5M6 14l-2 5h4'/></svg>");
+}
+.is-handheld .is-driving .roam-action {
+  --glyph: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path fill='none' stroke='black' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round' d='M13 4H5v16h8M10 12h11m-4-4 4 4-4 4'/></svg>");
+}
+.is-handheld .roam-fast {
+  --glyph: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path fill='none' stroke='black' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round' d='M3 18a10 10 0 1 1 18 0M12 15l6-7M10 15a2 2 0 1 0 4 0 2 2 0 1 0-4 0'/></svg>");
+}
+.is-handheld .roam-brake {
+  --glyph: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path fill='none' stroke='black' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round' d='M4 5Q-1 12 4 19M20 5Q25 12 20 19M5 12a7 7 0 1 0 14 0 7 7 0 1 0-14 0M12 8v5m0 3v.2'/></svg>");
 }

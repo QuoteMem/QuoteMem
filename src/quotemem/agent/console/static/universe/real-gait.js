@@ -24,7 +24,7 @@ const TAU = Math.PI * 2;
 const SLOW = 0.78;        // the slowest pace of a walk: below it the stride shortens instead
 const LIVELY = 1.07;      // a recording plays this much faster than it was made before the next one mixes in
 const EASE = 4;           // 1/s: how fast the shares follow the speed
-const QUICK = 2.6;        // cycles a second at most
+const QUICK = 2.6;        // cycles a second at most (gait.quick: a pet's short legs)
 const SHIFT = 0.95;       // the pace of the feet of a pet that turns on the spot (a person's: real-feet.js)
 const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
 
@@ -113,7 +113,7 @@ export function createLegs() {
     let cycles = 0;
     if (metres > 0 && legs.weight > 0) {
       const length = legs.shares.reduce((sum, k, i) => sum + k * gait.strides[i].length, 0);
-      const most = QUICK * dt; const goal = covers(gait, 0) + metres;
+      const most = (gait.quick ?? QUICK) * dt; const goal = covers(gait, 0) + metres;
       cycles = Math.min(most, metres / length);
       // a recording does not go evenly: each time nearer to the metres really gone
       for (let i = 0; i < 5; i++) { cycles = clamp(cycles + (goal - covers(gait, cycles)) / length, 0, most); }

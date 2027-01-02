@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import struct
+from collections.abc import Sequence
 from functools import cache
 from pathlib import Path
 from typing import Final
@@ -39,12 +40,14 @@ def header(texts: list[str], payload: bytes) -> bytes:
     }, sort_keys=True).encode() + b"\n"
 
 
-def decode(raw: bytes, texts: list[str]) -> bytes:
+def decode(raw: bytes, texts: Sequence[str], *,
+           payload_bytes: int | None = None, label: str = "sample") -> bytes:
     """Refuse stale inputs, a mismatched model or a damaged bundle before using any row."""
-    length = len(texts) * VECTOR.size + SCORES.size
-    body = raw[-length:]
-    if len(body) != length or raw[:-length] != header(texts, body):
-        raise QuoteMemError("binding_mismatch", "Invalid sample vectors. Reinstall QuoteMem.")
+    items = list(texts)
+    length = len(items) * VECTOR.size + SCORES.size if payload_bytes is None else payload_bytes
+    body = raw[-length:] if length else b""
+    if len(body) != length or raw[:len(raw) - length] != header(items, body):
+        raise QuoteMemError("binding_mismatch", f"Invalid {label} vectors. Reinstall QuoteMem.")
     return body
 
 

@@ -74,6 +74,9 @@ export const JOBS = Object.freeze({
   // a real place's street trees, fetched only there: one tree at its two levels, the twigs' picture
   crown: async (kind, seed) => (await import("./real-twin-crown.js")).growCrown(kind, seed),
   twigs: async (seed) => (await import("./real-twin-crown.js")).twigAtlas(seed),
+  // the shop's goods and stands and the pictures of their cloths, fetched only with a shop
+  goods: async (form, tier) => (await import("./real-shop-pieces.js")).shape(form, tier),
+  cloths: async (size) => (await import("./real-shop-pieces.js")).cloths(size),
   town: (opts) => townKit(opts),
   cars: () => carKit(),
   waves: (...args) => waterWaves(...args),

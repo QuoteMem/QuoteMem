@@ -52,7 +52,7 @@ import { HOME_FRAME, SUN_DIR } from "./home.js";
 /* The comic skin's shaders for the fabric and the wakes, fetched only when that skin is on. */
 const { COMIC_U, FABRIC_FRAG, WEB_WAKE_FRAG, WEB_DUST_FRAG } = COMIC ? await import("./comic.js") : {};
 /* The real skin (real.js): the web drawn as a place, fetched only when that skin is on. */
-const { createRealWorld, createRoam, createEgg, createTierChooser, canvasRatio, createPlaces } = REAL_LOOK ? await import("./real.js") : {};
+const { createRealWorld, createRoam, createEgg, placeQuality, createPlaces } = REAL_LOOK ? await import("./real.js") : {};
 /* The Cloud Isles skin draws this view as a low-poly diorama of floating islands (isles.js),
    fetched only then. */
 const ISL = ISLES ? await import("./isles.js") : null;
@@ -1341,7 +1341,8 @@ export function create(container, state, opts = {}) {
     firstFrameReady: REAL ? () => !world.resuming || world.env.twin?.failed || world.env.city?.failed || !E[userK]?.present : null,
     idleReady: REAL ? () => townReady && world.loaded() : null,
     quality: state.options.quality, debug: state.options.debug, grain: state.options.grain,
-    reducedMotion: state.reducedMotion, maxDistance: 240, exposure: REAL ? 0.7 : 1.0, bloomStrength: REAL ? 0.2 : 0.68, real: REAL, isles: ISLES, tiers: REAL ? createTierChooser() : null, canvasRatio: REAL ? canvasRatio : null,
+    reducedMotion: state.reducedMotion, maxDistance: 240, exposure: REAL ? 0.7 : 1.0, bloomStrength: REAL ? 0.2 : 0.68, real: REAL, isles: ISLES,
+    ...(REAL ? placeQuality(opts.choice) : {}),
   });
   const BLOOM = REAL ? 0.2 : 0.68;
   stage.bloom.threshold = REAL ? 0.92 : 0.72;
@@ -1781,6 +1782,7 @@ export function create(container, state, opts = {}) {
     recall: (id) => matchingMemories(data, id ? [id] : [], -Infinity, state.moment.at)
       .filter(m => !state.recall || state.recall.ids.has(m.id)),
     user: state.photoUser, // whose place models (the user the page shows)
+    shopping: state.shopping, // what a place's shop may read (real-shop.js)
     subject: (id) => ({ name: data.displayName(id), hue: entityHues(data).css.get(id) }), // a card's chips: names and identity hues
     rehover: () => { const h = hoverHit; if (h && h.card && h.card.rep && h.card.rep.m.id !== h.id) { setHover({ ...h, id: h.card.rep.m.id, point: h.card.world.clone() }); } },
   }) : null;
@@ -4017,7 +4019,7 @@ export function create(container, state, opts = {}) {
         clearWant = sel.id;
       }
     }),
-    state.on("entity", () => { labelsDirty = true; if (big) { admitForced(); lookDirty = true; } }),
+    state.on("entity", () => { roam?.exit(); labelsDirty = true; if (big) { admitForced(); lookDirty = true; } }),
     state.on("wmode", (m) => { roam?.exit(); setMode(m); }),
     state.on("picks", () => { admitForced(); lookDirty = true; labelsDirty = true; selDirty = true; }),
     state.on("greet", (g) => { // the Cloud Isles skin: a greeting figure turns toward the viewer and waves (sound.js)

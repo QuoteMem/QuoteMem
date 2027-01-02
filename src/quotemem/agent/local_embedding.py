@@ -27,6 +27,8 @@ import httpx
 from pydantic import BaseModel, Field, FiniteFloat, TypeAdapter, ValidationError
 
 from quotemem.agent.model_cache import (
+    LOCAL_MODEL,
+    MODEL_ENV,
     OTHER_SERVER,
     LocalFiles,
     context_size,
@@ -241,6 +243,21 @@ class LocalModel:
         self._token = ""
         self._context = 0
 
+    def known(self, texts: list[str]) -> list[list[float]] | None:
+        """The release's own vectors, when it has every text for this very model."""
+        if self.files.model != LOCAL_MODEL or self.files.server is not None:
+            return None
+        if self.files.weights is not None:
+            try:
+                checked = LocalFiles.from_environment({MODEL_ENV: str(self.files.weights)})
+            except QuoteMemError:
+                return None
+            if checked.model != LOCAL_MODEL:
+                return None
+        from quotemem.agent.console.shop_catalogue import ready_vectors
+
+        return ready_vectors(texts)
+
     def close(self) -> None:
         """Stop and reap the process before returning."""
         with self._lock:
@@ -327,6 +344,12 @@ class LocalModel:
         sent = json.loads(request.content)
         if sent.get("model") != self.files.model:
             raise httpx.RemoteProtocolError("Wrong local embedding model")
+        if (vectors := self.known(sent["input"])) is not None:
+            count = len(vectors)
+            return httpx.Response(200, request=request, json={
+                "model": self.files.model,
+                "data": [{"index": i, "embedding": row} for i, row in enumerate(vectors)],
+                "usage": {"prompt_tokens": count, "total_tokens": count}})
         try:
             port, token = self.prepare()
         except QuoteMemError as error:

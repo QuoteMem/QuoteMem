@@ -2,7 +2,8 @@
    grid finds candidates. Only the actual walking grid can admit a car.
    A place whose streets are known gets the network of its roads (real-roads.js),
    any other one lanes that go round on its longest straight stretches. */
-import { curve, network, roadway } from "./real-roads.js";
+import { finish } from "./real-grow.js";
+import { curve, networkSteps, pairHillGates, roadwaySteps, wayBays, wayLaneSteps } from "./real-roads.js";
 
 const CELL = 2;
 const BEND = 4.6;
@@ -17,6 +18,10 @@ export function kerbSlots(length, random, park) {
 }
 
 export function survey(plan, home, clear, lane) {
+  return finish(surveySteps(plan, home, clear, lane));
+}
+
+export function* surveySteps(plan, home, clear, lane) {
   const { grid: g, turn } = plan;
   const [x0, z0, x1, z1] = plan.limits ||
     [g.x0, g.z0, g.x0 + g.cell * g.nx, g.z0 + g.cell * g.nz];
@@ -28,9 +33,11 @@ export function survey(plan, home, clear, lane) {
   const open = new Uint8Array(w * h), road = new Uint8Array(w * h);
   const depth = new Uint8Array(w * h);
   // The colours of a photograph do not tell a street from a walk under trees.
-  const streets = plan.streets && roadway(plan.streets, x0, z0, CELL, w, h);
+  const streets = plan.streets && (yield* roadwaySteps(plan.streets, x0, z0, CELL, w, h));
+  yield;
   let start = -1, best = Infinity;
   for (let k = w + 1; k < open.length - w; k++) {
+    if (k % 128 === 0) { yield; }
     if (k % w === 0 || k % w === w - 1) { continue; }
     const [x, z] = centre(k);
     const index = Math.floor((z - g.z0) / g.cell) * g.nx + Math.floor((x - g.x0) / g.cell);
@@ -46,6 +53,7 @@ export function survey(plan, home, clear, lane) {
   const queue = [];
   if (start >= 0) { queue.push(start); open[start] = 2; }
   for (let i = 0; i < queue.length; i++) {
+    if (i % 128 === 0) { yield; }
     const k = queue[i];
     const [x, z] = centre(k);
     for (const n of [k - w, k - 1, k + w, k + 1]) {
@@ -64,6 +72,7 @@ export function survey(plan, home, clear, lane) {
       depth[k] = Math.min(depth[k], depth[k + 1] + 1, depth[k + w] + 1);
     }
   }
+  yield;
   distanceToEdge(k => open[k] === 2);
   const marked = queue.reduce((n, k) => n + (depth[k] >= 3 && road[k] ? 1 : 0), 0) > 20;
   if (!marked) {
@@ -89,7 +98,8 @@ export function survey(plan, home, clear, lane) {
   const extent = Math.hypot(x1 - x0, z1 - z0) / 2;
   for (let i = 0; i < 24; i++) {
     const dx = Math.cos(Math.PI * i / 24), dz = Math.sin(Math.PI * i / 24);
-    for (let v = -extent; v <= extent; v += 2.5) {
+    for (let v = -extent, row = 0; v <= extent; v += 2.5, row++) {
+      if (row % 32 === 0) { yield; }
       const x = (x1 + x0) / 2 - dz * v, z = (z1 + z0) / 2 + dx * v;
       let length = 0;
       for (let u = -extent; u <= extent + STEP; u += STEP) {
@@ -107,6 +117,11 @@ export function survey(plan, home, clear, lane) {
   // two lanes free on a shared surface without a painted kerb.
   const paving = new Uint8Array(w * h);
   for (const k of queue) { paving[k] = !marked || !road[k] || depth[k] === 1 ? 1 : 0; }
+  const inBox = (x, z) => {
+    const u = (x - plan.x) * c - (z - plan.z) * s;
+    const v = (x - plan.x) * s + (z - plan.z) * c;
+    return u >= x0 && u < x1 && v >= z0 && v < z1;
+  };
   const pavement = (x, z) => {
     const u = (x - plan.x) * c - (z - plan.z) * s;
     const v = (x - plan.x) * s + (z - plan.z) * c;
@@ -114,23 +129,40 @@ export function survey(plan, home, clear, lane) {
   };
   const routes = [], kerbs = [], crossings = [], used = new Uint8Array(w * h);
   let bays = null, mouths = [];
-  const net = streets && network({ box: [x0, z0, x1, z1], streets: plan.streets,
+  const net = streets && (yield* networkSteps({ box: [x0, z0, x1, z1], streets: plan.streets,
     clear(x, z, r) { const p = point(x, z); return clear(p.x, p.z, r); },
-    seen: (x, z) => Boolean(plan.ways) && plan.ways.distance(x, z) > -BESIDE });
-  if (net && net.lanes.length) { join(net); }
+    seen: (x, z) => Boolean(plan.ways) && plan.ways.distance(x, z) > -BESIDE }));
+  if (net && net.lanes.length) { yield* join(net); }
   // The lanes of the network, the crossings over all of them, and the places to park beside them.
-  function join(net) {
-    for (const { points, rank, away } of net.lanes) {
-      routes.push(curve({ rank, away, points: points.map(([x, z]) => { const p = point(x, z); return [p.x, p.z]; }) }));
+  function* join(net) {
+    for (const { points, rank, away, open } of net.lanes) {
+      yield;
+      routes.push(curve({ rank, away, open, points: points.map(([x, z]) => { const p = point(x, z); return [p.x, p.z]; }) }));
       for (const [x, z] of points) {
         for (const [u, v] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) {
           if (x + u > x0 && x + u < x1 && z + v > z0 && z + v < z1) { paving[key(x + u, z + v)] = 0; }
         }
       }
     }
+    if (plan.ways) {
+      const hills = yield* wayLaneSteps(plan.ways, [x0, z0, x1, z1], net.lanes, (x, z, r) => {
+        const p = point(x, z);
+        return clear(p.x, p.z, r);
+      });
+      for (let i = 0; i < hills.length; i++) {
+        yield;
+        const h = hills[i];
+        routes.push(curve({ ...h, points: h.points.map(([x, z]) => { const p = point(x, z); return [p.x, p.z]; }) }));
+      }
+      for (let i = routes.length - hills.length; i + 1 < routes.length; i += 2) {
+        yield;
+        pairHillGates(routes[i], routes[i + 1]);
+      }
+    }
     for (const path of routes) {
-      if (path.rank) { continue; }
+      if (path.rank || path.hill) { continue; }
       for (let m = 9; m < path.length - 9; m += 6) {
+        if ((m - 9) % 48 === 0) { yield; }
         const p = path.at(m), rx = Math.sin(p.yaw), rz = Math.cos(p.yaw);
         if (path.away(m) || Math.cos(path.at(m - 7).yaw - path.at(m + 7).yaw) < 0.96) { continue; }
         const ends = [[1, 9], [-1, 30]].map(([side, most]) => {
@@ -152,9 +184,13 @@ export function survey(plan, home, clear, lane) {
       return Math.hypot(ax + k * dx - p.x, az + k * dz - p.z) < 4;
     };
     bays = net.bays.map(({ x, z, yaw }) => ({ ...point(x, z), yaw: yaw + turn })).filter(p => !crossings.some(c => over(p, c)));
+    if (plan.ways) {
+      const hillRoutes = routes.filter(r => r.hill);
+      bays.push(...wayBays(plan.ways, [x0, z0, x1, z1], hillRoutes, clear, point, turn));
+    }
     mouths = net.mouths.map(({ x, z, nx, nz, half }) => ({ x, z, nx, nz, half }));
   }
-  function fit({ x, z, dx, dz, length }) {
+  function* fit({ x, z, dx, dz, length }) {
     const at = (u, v) => point(x + dx * u - dz * v, z + dz * u + dx * v);
     const index = u => key(x + dx * u, z + dz * u);
     let from = 0, to = length;
@@ -173,8 +209,8 @@ export function survey(plan, home, clear, lane) {
       }
       return true;
     }
-    while (to - from >= 21 && !bend(from, -1)) { from += STEP; }
-    while (to - from >= 21 && !bend(to, 1)) { to -= STEP; }
+    while (to - from >= 21 && !bend(from, -1)) { yield; from += STEP; }
+    while (to - from >= 21 && !bend(to, 1)) { yield; to -= STEP; }
     if (to - from < 21) { return; }
     const a = at(from, 0), b = at(to, 0);
     const path = lane([[a.x, a.z], [b.x, b.z]], BEND);
@@ -210,7 +246,10 @@ export function survey(plan, home, clear, lane) {
       kerbs.push({ length: to - from, yaw, at: u => at(from + u, side * (BEND + 2.85)) });
     }
   }
-  candidates.sort((a, b) => b.length - a.length).forEach(fit);
+  yield;
+  candidates.sort((a, b) => b.length - a.length);
+  for (const candidate of candidates) { yield; yield* fit(candidate); }
+  yield;
   const ground = queue.filter(k => paving[k]).map(k => point(...centre(k)));
-  return { routes, kerbs, crossings, ground, area: CELL ** 2, pavement, bays, mouths };
+  return { routes, kerbs, crossings, ground, area: CELL ** 2, pavement, inBox, bays, mouths };
 }

@@ -272,7 +272,8 @@ export function along(way, s) {
      (standing on its way, to let another pass), legs (real-gait.js). ahead(m): where it is `m` metres on (on(m): without its heading).
      comes(o, r, end): whether it still comes within r of o on its way, or on the straight line to `end`
      while it has none.
-   walker.put(x, z): set down there, standing. */
+   walker.put(x, z): set down there, standing. walker.coast(): one that somebody else moved stops from
+     its speed, straight ahead. */
 export function createWalker({ x = 0, z = 0, yaw = 0 } = {}) {
   const w = { x, z, yaw, spin: 0, v: 0, legs: createLegs(), moving: false, walking: false, held: false, lost: false, phase: "stand" };
   let goal = { x, z, yaw: null }; let circles = () => []; let walls = null; let way = null; let s = 0; let stale = false; let brake = WALK.brake;
@@ -310,6 +311,13 @@ export function createWalker({ x = 0, z = 0, yaw = 0 } = {}) {
   w.on = (m) => (way ? spot(way, Math.min(way.length, s + m)) : w);
   w.comes = (o, r, end) => (way ? part(way, s, way.length) : [w, end]).some((p, i, list) => gapTo(o, list[i - 1] || p, p) < r);
   w.put = (px, pz) => { w.x = px; w.z = pz; w.v = 0; w.legs.rest(); w.moving = false; w.walking = false; w.held = false; w.lost = false; w.phase = "stand"; way = null; stale = false; goal = { x: px, z: pz, yaw: goal.yaw }; };
+  w.coast = () => {
+    if (w.v < 0.05) { w.v = 0; way = null; w.phase = "stand"; return; }
+    brake = 6;
+    const m = (w.v * w.v) / (2 * brake);
+    way = measure([{ x: w.x, z: w.z }, { x: w.x + Math.sin(w.yaw) * m, z: w.z + Math.cos(w.yaw) * m }]);
+    s = 0; w.phase = "stop"; w.moving = true;
+  };
   w.goal = () => goal;
   w.way = () => way;
   w.left = () => (way ? way.length - s : 0);
@@ -354,9 +362,9 @@ export function createWalker({ x = 0, z = 0, yaw = 0 } = {}) {
   return w;
 }
 
-/* The user's own walk ----
-   free.step(dt, gait, {across, forward (-1..1 on the screen), view, run, coffee}, clear): one step the way the
-     keys push. `view`: the camera's yaw, from the user to the eye. clear(x, z): room for a body there.
+/* The user's own walk (and that of who comes along, real-escort.js) ----
+   free.step(dt, gait, {across, forward (-1..1 on the screen), view, run, coffee, pace}, clear): one step the way
+     the keys push, at `pace` m/s if it is given. `view`: the camera's yaw, from the user to the eye. clear(x, z): room for a body there.
      The body turns to where it is pushed and walks the way it faces: the faster, the wider it turns. Its
      speed comes and goes evenly: it brakes before what stands there, and goes along a wall or round a post.
    free.look: the way it turns to while nobody pushes (null: it stays as it is)
@@ -427,8 +435,8 @@ export function createFreeWalk(x, z, yaw) {
       const left = angleTo(walk.yaw + reverse, heading);
       const most = Math.min(7 - 5 * posture.prone, LEAN / Math.max(0.1, walk.v)) * dt;
       const pace = posture.active ? posture.speed
-        : run ? PACE.run : coffee ? PACE.coffee : PACE.walk;
-      top = pace * Math.max(0, Math.cos(left)) * Math.cos(angleTo(heading, to));
+        : push.pace ?? (run ? PACE.run : coffee ? PACE.coffee : PACE.walk);
+      top = pace * Math.min(1, Math.hypot(across, forward)) * Math.max(0, Math.cos(left)) * Math.cos(angleTo(heading, to));
       const yaw = walk.yaw + clamp(left, -most, most);
       // never toward what it could not stop before any more: it slows down first
       if (room(yaw + reverse, stop, clear) >= stop ||

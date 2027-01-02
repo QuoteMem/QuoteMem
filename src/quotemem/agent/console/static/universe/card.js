@@ -342,12 +342,14 @@ function memoryCard(panel, state, m, onClose) {
   // Back to the console's memory table, with this memory's detail open (same tab: the sign-in stays;
   // framed over the console, the console closes the frame and opens it, data.js toConsole).
   const actions = el("div", "card-actions");
-  actions.appendChild(linkButton(t("card.open_table"), () => openMemory(m), "btn ghost", "table"));
-  // Ask the assistant about this memory, here: its panel opens beside the view (assist.js).
-  actions.appendChild(linkButton(t("card.ask"), () => {
-    openAssistant({ memoryId: m.id, label: m.statement, saidMs: m.told_at_ms, title: t("card.ask") });
-  }, "btn card-ask", "ask"));
-  panel.appendChild(actions);
+  if (!QMPrefs.trial) { // no table and no assistant behind the trial page
+    actions.appendChild(linkButton(t("card.open_table"), () => openMemory(m), "btn ghost", "table"));
+    // Ask the assistant about this memory, here: its panel opens beside the view (assist.js).
+    actions.appendChild(linkButton(t("card.ask"), () => {
+      openAssistant({ memoryId: m.id, label: m.statement, saidMs: m.told_at_ms, title: t("card.ask") });
+    }, "btn card-ask", "ask"));
+    panel.appendChild(actions);
+  }
 
   // Dates as of now: last confirmed and last changed never look past the scrubbed time.
   const events = memoryEvents(m);
@@ -573,11 +575,13 @@ function entityCard(panel, state, e, onClose) {
   actions.appendChild(linkButton(t("card.open_trace"), () => { state.setEntity(e.id); state.setView("universe"); }, "btn", "trace"));
   actions.appendChild(linkButton(t("card.show_web"), () => { state.setEntity(e.id); state.setView("web"); }, "btn ghost", "web"));
   // On phones the sheet takes the floating button's place. Use its current subject selection.
-  actions.appendChild(linkButton(t("card.ask"), () => openAssistant({ title: t("card.ask") }),
-    "btn card-ask subject-ask", "ask"));
+  if (!QMPrefs.trial) {
+    actions.appendChild(linkButton(t("card.ask"), () => openAssistant({ title: t("card.ask") }),
+      "btn card-ask subject-ask", "ask"));
+  }
   panel.appendChild(actions);
 
-  if (f.decisions) {
+  if (f.decisions && !QMPrefs.phone) {
     personActions(panel, data, e, state.figures.user, el, linkButton);
   }
   const figure = (e.id === "user" || f.mine.length) && figuresOf(state, e) ? figureRow(panel, state, e) : null;
@@ -674,6 +678,7 @@ export { typeColor };
    them moves; each is filled only by its own photo. */
 const FRAMES = 6;
 async function photoStrip(panel, state) {
+  if (QMPrefs.phone) { return; } // photos have no route there
   const { photoUser, selection } = state;
   const memory = selection.kind === "memory";
   const strip = el("section", "card-section card-photos");

@@ -124,6 +124,7 @@ from quotemem.core.query import ReturnedMemoryV1, ScopeV1
 from quotemem.core.readability import Readability, WorldIndex
 from quotemem.core.recall import ListedMemory
 from quotemem.core.recall_agent import Status
+from quotemem.core.recall_corpora import MemoryDocument
 from quotemem.core.recall_snapshot import EntityRowV1, RecallSnapshot
 from quotemem.core.request_json import parsed
 from quotemem.core.semantic import (
@@ -504,6 +505,7 @@ class _Told:
     source_removed: bool
     undated: bool
     shared_time: GraphTimeV1 | None = None
+    shared_offset: int | None = None
 
 
 def _share_event_dates(root: RecallSnapshot, entries: Sequence[_Told]) -> None:
@@ -564,6 +566,7 @@ def _share_event_dates(root: RecallSnapshot, entries: Sequence[_Told]) -> None:
         if window is not None and window.start is not None:
             entry.shared_time = GraphTimeV1(valid_from_ms=window.start,
                                             granularity=window.granularity)
+            entry.shared_offset = None if source is None else source.utc_offset_minutes
 
 
 def _end_instant(memory: ListedMemory, read: Readability, corpus: WorldIndex, *, now: int,
@@ -699,6 +702,70 @@ def _told(
     return found
 
 
+@dataclass(frozen=True, slots=True)
+class ShownMemory:
+    """One listed memory by the graph's own rules, without its text.
+
+    Attributes:
+        document: The memory as the read pin holds it.
+        subjects: Entity ids in the graph's order: whom it is about, then the others.
+        kind: A lasting state or a dated event.
+        time: Its own or shared event date, as the graph sends it.
+        own: Whether the user's own message states it, rather than somebody the user quotes.
+        utc_offset_minutes: The sender's UTC offset under which ``time`` was anchored.
+    """
+
+    document: MemoryDocument
+    subjects: tuple[str, ...]
+    kind: Literal["state", "event"]
+    time: GraphTimeV1 | None
+    own: bool
+    utc_offset_minutes: int | None = None
+
+
+def shown_memories(
+    root: RecallSnapshot, listed: tuple[ListedMemory, ...], scope: ScopeV1, *, now: int,
+    speakers: Callable[[tuple[ListedMemory, ...]], dict[tuple[str, int, int], str | None]],
+) -> tuple[list[ShownMemory], dict[str, GraphEntityV1]]:
+    """Current vectorized memories in the graph's window, with subjects, dates and entities
+    derived over the full listing as `graph_document` derives them."""
+    told = _told(root, listed, scope, now=now, speakers=speakers)
+    _share_event_dates(root, told)
+    told.sort(key=lambda entry: (entry.told_at_ms, entry.memory.document.memory_id))
+    names = entity_names(_namings(told))
+    kept = told[-MAX_GRAPH_MEMORIES:]
+    kept_names = names if len(kept) == len(told) else entity_names(_namings(kept))
+    shown: list[ShownMemory] = []
+    about: dict[str, list[_Told]] = {USER: []}
+    for entry in kept:
+        document = entry.memory.document
+        subjects = shown_subjects(entry.statement, document.snapshot, names) or (USER,)
+        for subject in subjects:
+            about.setdefault(subject, []).append(entry)
+        if entry.memory.status == "current" and document.vector is not None:
+            time, offset = _time_offset(entry)
+            shown.append(ShownMemory(
+                document, subjects, entry.kind, time,
+                any(quote.role == USER and not quote.speaker for quote in entry.quotes), offset))
+    return shown, {entity: _entity(root, entity, scope, kept_names.get(entity, []), about, [])
+                   for entity in about}
+
+
+def _time_offset(entry: _Told) -> tuple[GraphTimeV1 | None, int | None]:
+    """A memory's own or shared event date, with the UTC offset it was anchored in."""
+    snapshot = entry.memory.document.snapshot
+    if (snapshot.valid_from is None or entry.undated
+            or snapshot.time_granularity == "unanchored"):
+        return entry.shared_time, (None if entry.shared_time is None else entry.shared_offset)
+    return (GraphTimeV1(valid_from_ms=snapshot.valid_from, granularity=snapshot.time_granularity),
+            snapshot.anchored_from.utc_offset_minutes)
+
+
+def _time(entry: _Told) -> GraphTimeV1 | None:
+    """A memory's own date, or the one it shares with the event its time words point at."""
+    return _time_offset(entry)[0]
+
+
 def _memory(
     entry: _Told, by_id: Mapping[str, _Told], successors: Mapping[str, Sequence[str]],
     replacers: Mapping[str, tuple[str, ...]], read: Readability, corpus: WorldIndex, *,
@@ -725,10 +792,7 @@ def _memory(
         memory_id=memory_id, statement=entry.statement, status=status, kind=entry.kind,
         created_at_ms=row.created_at, updated_at_ms=row.updated_at,
         told_at_ms=entry.told_at_ms, told_basis=entry.told_basis, quotes=entry.quotes,
-        time=(GraphTimeV1(valid_from_ms=snapshot.valid_from, granularity=snapshot.time_granularity)
-              if snapshot.valid_from is not None and not entry.undated
-              and snapshot.time_granularity != "unanchored"
-              else entry.shared_time),
+        time=_time(entry),
         entity_id=subjects[0], about_entity_ids=list(subjects[1:]),
         supersedes=sorted(link.target_key for link in targets),
         superseded_by=newest, relation=targets[0].relation if targets else None,
@@ -961,12 +1025,12 @@ class MemoryGraph:
         cache = self._publisher.recall_corpora(root)
         replacers: dict[str, tuple[str, ...]] = {}
         listed = hiding.listing(root, scope, now=now, cache=cache, replacers=replacers)
+        all_speakers = quote_speakers(
+            self._writer, root, scope, [memory.document.snapshot for memory in listed], now=now)
         return graph_document(
             root, listed, replacers, request, now=now, mark=mark,
             pending_forget=bool(hiding.held),
             forgotten=forgotten_memories(self._writer, scope),
             corpus=cache.memory(scope.scope_id),
-            speakers=lambda chunk: quote_speakers(
-                self._writer, root, scope, [memory.document.snapshot for memory in chunk],
-                now=now),
+            speakers=lambda _chunk: all_speakers,
         )

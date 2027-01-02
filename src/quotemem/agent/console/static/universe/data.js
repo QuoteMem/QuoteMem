@@ -10,7 +10,6 @@ import "./prefs.js";
    cached by figure-choice.js. The user id goes in a request body, never in a URL. */
 
 const API = "../api/";
-const KEY_STORE = "quotemem.console.key"; // the console's page key (sessionStorage, per tab)
 const VIEW_USER = "quotemem.console.view_user"; // the user the console tab shows (sessionStorage)
 const SAVED_USER = "quotemem.console.user"; // the viewer's saved choice of user (localStorage)
 
@@ -240,7 +239,7 @@ export function onSessionOver(fn) { sessionOver = fn; }
 
 async function call(method, route, body, signal) {
   const headers = { Accept: "application/json" };
-  const key = QMPrefs.tab.getItem(KEY_STORE);
+  const key = QMPrefs.pageKey();
   if (key) { headers["x-quotemem-console"] = key; }
   const init = { method, credentials: "same-origin", cache: "no-store", headers, signal };
   if (route === "places") { init.redirect = "error"; }
@@ -249,7 +248,9 @@ async function call(method, route, body, signal) {
     init.body = JSON.stringify(body);
   }
   let res;
-  try { res = await fetch(API + route, init); } catch (err) { throw new LoadError("data", 0); }
+  try {
+    res = await (QMPrefs.trial ? QMPrefs.trial.answer(route, body) : fetch(API + route, init));
+  } catch (err) { throw new LoadError("data", 0); }
   if (!res.ok) {
     // Read a refusal's body to its end: one left unread stays open until the read's signal
     // fires (readNeighbourhood's timeout), which cancels it as a second, aborted request.
@@ -432,6 +433,14 @@ export async function readMark(user) { return (await readForgets(user))?.mark; }
 export async function readNeighbourhood(user, memoryId) {
   const res = await read("neighbourhood", { user_id: user, memory_id: memoryId }, 8000);
   return res.json();
+}
+
+/* What a shop in Parallel City may recommend (real-shop.js): ids of memories only. `for`: for this
+   one person alone; `picks` false: the pieces' names alone; `check`: reviewed indoors. */
+export async function readShop(user, { picks = true, for: whom, check = false } = {}) {
+  return (await read("shop", { user_id: user, ...(picks ? {} : { picks }),
+    ...(whom ? { for: whom } : {}), ...(check ? { check: true } : {}) },
+    check ? 25000 : 8000)).json();
 }
 
 /* Parallel City's place models: the list for one place, and one model's GLB. The bytes stay in this

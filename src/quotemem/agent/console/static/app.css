@@ -1911,8 +1911,7 @@ mark.src-quote.is-focus { box-shadow: 0 0 0 2px var(--qm-highlight); font-weight
 .phone-info p { margin: 0; }
 .phone-link { font-size: 13px; }
 .phone-link code { user-select: all; }
-.phone #mem-views, .phone a[href^="universe/"], .phone a[href="#settings"] { display: none !important; }
-html.phone { --qm-topbar-h: 56px; }
+.phone a[href="#settings"] { display: none !important; }
 
 /* Memory drawer → the neighbourhood picture (views-memories.js nbPicture) */
 .nb-graph { display: block; width: 100%; height: auto; max-height: 300px; overflow: visible; }

@@ -4,6 +4,7 @@ import { BIKE } from "./real-bikes.js";
 import { motion } from "./real-bodies.js";
 
 const { abs, min, max, atan, sin, cos, tan } = Math;
+export const BACK_BIKE = -2; // push back at walking pace, distinct from braking (-1)
 const HALF = BIKE.base / 2;
 const MASS = { mass: 92 };
 const toward = (a, b, d) => a + max(-d, min(d, b - a));
@@ -32,8 +33,9 @@ export function pedal(b, dt, steer, throttle, fast, still, obstacle, ground, sho
   while (left > 1e-9) {
     const h = min(1 / 90, left);
     left -= h;
-    const target = throttle > 0 ? (fast ? 25 : 15) / 3.6 : 0;
-    const accel = throttle > 0 ? 2.6 - 6 * b.pitch : throttle < 0 ? 6.8 : 2.1;
+    const back = throttle === BACK_BIKE && b.speed <= 0;
+    const target = throttle > 0 ? (fast ? 25 : 15) / 3.6 : back ? -1.1 : 0;
+    const accel = back ? 1.5 : throttle > 0 ? 2.6 - 6 * b.pitch : throttle < 0 ? 6.8 : 2.1;
     b.speed = toward(b.speed, target, h * max(0.8, accel));
     // Limit lateral acceleration with speed, keeping tight turns at walking pace.
     const lock = min(0.61, atan(5.8 * BIKE.base / (b.speed * b.speed + 0.01)));
@@ -41,7 +43,7 @@ export function pedal(b, dt, steer, throttle, fast, still, obstacle, ground, sho
     // With a foot down, swing the front clear of a dead end about the rear tyre.
     const pivot = !b.speed && !throttle && steer && abs(b.steer) > 0.32;
     const turn = pivot ? b.steer * 2 : b.speed * tan(b.steer) / BIKE.base;
-    const lean = b.speed < 0.9 ? 0.12 * b.side * (1 - b.speed / 0.9)
+    const lean = abs(b.speed) < 0.9 ? 0.12 * b.side * (1 - abs(b.speed) / 0.9)
       : atan(turn * b.speed / 9.81);
     b.lean = toward(b.lean, still ? 0 : lean, h * 2.6);
     if (!b.speed && !pivot) { continue; }
@@ -55,7 +57,7 @@ export function pedal(b, dt, steer, throttle, fast, still, obstacle, ground, sho
     const step = front - b.y - HALF * tan(b.pitch);
     if (hit || front == null || rear == null || abs(step) > 0.16 ||
         abs(front - rear) > 0.32 || abs(rear - b.y + HALF * tan(b.pitch)) > 0.16) {
-      if (b.speed && hit?.material?.recovery) {
+      if (b.speed > 0 && hit?.material?.recovery) {
         const u = motion(b.y, nx * b.speed, nz * b.speed);
         shove({ x: b.x, z: b.z, material: MASS, driven: true, motion: u }, hit,
           nx, nz, still);

@@ -13,11 +13,19 @@
    createBakePace() → {due(now), done(now, took)}: how many light probes a frame bakes while the place loads.
    createTierChooser() → {sample(dt, tier), reset()}: the automatic tier, from the frame intervals. */
 
+// A phone or a tablet, however it is held and however large the window is: its main pointer is a finger.
+// A laptop whose screen can also be touched has a mouse or a touchpad first, and keeps a computer's budget.
+export const handheld = () => typeof window !== "undefined" && Boolean(window.matchMedia?.("(pointer: coarse)").matches);
+
 export const SNOW = Object.freeze({ high: 48000, medium: 17000, low: 6000 });
 export const PIXELS = Object.freeze({ high: [4.5e6, 4.5e6], medium: [2.3e6, 2.5e6], low: [1.8e6, 1.8e6] });
 
-// the canvas itself: as fine as the screen (twice the CSS pixels at most), but no more than a 4K screen's
-// pixels, which the last pass and the browser's own compositing both pay for every frame
+// Leave room for the depth and colour targets, including while rotating.
+export function cityRatio(width, height, dpr) {
+  return Math.min(dpr || 1, 1.25, Math.sqrt(600000 / (Math.max(1, width) * Math.max(1, height))));
+}
+
+// The desktop canvas follows the display up to two pixels per CSS pixel and 4K.
 const CANVAS = 3840 * 2160;
 export function canvasRatio(width, height, dpr) {
   return Math.min(Math.max(1, dpr || 1), 2, Math.max(1, Math.sqrt(CANVAS / (Math.max(1, width) * Math.max(1, height)))));
@@ -37,7 +45,7 @@ export function sceneScale(width, height, ratio, tier, moving = false) {
 export const COVER = Object.freeze({ widen: 1.12, turn: 0.05, shift: 0.05 });
 export function cascadePlan({
   sinceNear, sinceFar, nearTurn = 0, nearShift = 0, farTurn = 0, farShift = 0,
-  walking = false, still = false, loading = false, changed = false,
+  walking = false, compact = false, still = false, loading = false, changed = false,
 }) {
   if (changed || !Number.isFinite(sinceNear) || !Number.isFinite(sinceFar)) {
     return { near: true, far: true };
@@ -45,7 +53,9 @@ export function cascadePlan({
   const lost = (turn, shift) => turn > COVER.turn || shift > COVER.shift;
   const far = lost(farTurn, farShift) || (loading && sinceFar >= 8);
   const idle = (loading || !still) && sinceNear >= (far ? 4 : 3);
-  return { near: walking || lost(nearTurn, nearShift) || idle, far };
+  // Reuse a moving shadow for one frame while the camera stays inside the map.
+  const moving = walking && (!compact || sinceNear >= 2);
+  return { near: moving || lost(nearTurn, nearShift) || idle, far };
 }
 
 /* The automatic tier, for a page whose scene costs the GPU about what its pixels do. It judges short
@@ -57,8 +67,11 @@ export function cascadePlan({
    to change to, or null. */
 export const TIER_ORDER = Object.freeze(["high", "medium", "low"]);
 const WINDOW_S = 0.7; const SLOW = 1 / 40; const TRY_SLOW = { high: 1 / 50, medium: 1 / 42 }; const FAST = 1 / 55; const TRY_AFTER = 3; const TRY_MAX = 240;
-export function createTierChooser() {
-  let frames = []; let sum = 0; let rest = 0.5; let slow = 0; let calm = 0; let wait = TRY_AFTER; let trial = 0; let up = Infinity; // s since it last went up
+export function createTierChooser(compact = false) {
+  // Street detail is fixed at load. Shed pixels quickly and retry medium only after sustained headroom.
+  const windowTime = compact ? 0.32 : WINDOW_S;
+  const tryAfter = compact ? 15 : TRY_AFTER;
+  let frames = []; let sum = 0; let rest = 0.5; let slow = 0; let calm = 0; let wait = tryAfter; let trial = 0; let up = Infinity; // s since it last went up
   const down = (tier) => { trial = 0; if (up < 60) { wait = Math.min(TRY_MAX, wait * 4); } up = Infinity; return change(tier); };
   const change = (tier) => { frames = []; sum = 0; rest = 0.4; slow = 0; calm = 0; return tier; };
   return {
@@ -66,21 +79,21 @@ export function createTierChooser() {
       if (!(dt > 0)) { return null; }
       if (rest > 0) { rest -= Math.min(dt, 0.1); return null; } // the first frames after a change build its targets
       frames.push(dt); sum += dt; up += dt;
-      if (sum < WINDOW_S || frames.length < 6) { return null; }
+      if (sum < windowTime || frames.length < 6) { return null; }
       const sorted = [...frames].sort((a, b) => a - b); const kept = sorted.slice(0, Math.max(1, Math.ceil(sorted.length * 0.9)));
       const mean = kept.reduce((a, b) => a + b, 0) / kept.length; const paced = [1 / 20, 1 / 15].some((p) => Math.abs(mean - p) < 0.0015) && kept[kept.length - 1] - kept[0] < 0.004;
       const spent = sum;
       frames = []; sum = 0;
-      if (paced) { slow = 0; calm = 0; return null; }
+      if (paced && !compact) { slow = 0; calm = 0; return null; }
       const i = TIER_ORDER.indexOf(tier);
       if (mean > (trial > 0 ? TRY_SLOW[tier] || SLOW : SLOW)) {
         calm = 0; slow += 1;
-        return (trial > 0 || slow >= 2) && i < 2 ? down(TIER_ORDER[i + 1]) : null;
+        return (compact || trial > 0 || slow >= 2) && i < 2 ? down(TIER_ORDER[i + 1]) : null;
       }
       slow = 0;
       if (trial > 0) { trial -= 1; }
       calm = mean < FAST ? calm + spent : 0;
-      if (calm >= wait && i > 0) { trial = 4; up = 0; return change(TIER_ORDER[i - 1]); }
+      if (calm >= wait && i > (compact ? 1 : 0)) { trial = 4; up = 0; return change(TIER_ORDER[i - 1]); }
       return null;
     },
     reset() { change(null); },

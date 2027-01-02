@@ -202,7 +202,7 @@ function geometryOf(part) {
 }
 const tris = (g) => g.index.count / 3;
 
-export function createTwinTrees({ renderer, camera, parent, quality = "high", keep = (x) => x,
+export function createTwinTrees({ renderer, camera, parent, compact = false, staticGeometry, quality = "high", keep = (x) => x,
   culler, grower, arrivals, light, air = (m) => m, seed = 7, onTree, walkEye }) {
   const Q = NEAR[quality] ? quality : "high"; const many = (kind) => (VARIANTS[Q] || {})[kind] || 1;
   const group = new THREE.Group(); group.name = "vegetation"; group.visible = false; parent.add(group); // until everything here is ready
@@ -218,12 +218,26 @@ export function createTwinTrees({ renderer, camera, parent, quality = "high", ke
   let twigs = null; let tilt = null; const barks = {};
   async function pictures() {
     const a = await twigsMade;
-    const of = (levels, srgb) => { const t = own(new THREE.DataTexture(levels[0].data, a.width, a.height, THREE.RGBAFormat)); t.mipmaps = levels; t.generateMipmaps = false; t.minFilter = THREE.LinearMipmapLinearFilter; t.magFilter = THREE.LinearFilter; t.anisotropy = 4; t.flipY = false; if (srgb) { t.colorSpace = THREE.SRGBColorSpace; } t.needsUpdate = true; return t; };
+    const of = (levels, srgb) => {
+      if (compact) { levels.splice(0, 1); }
+      const { data, width, height } = levels[0];
+      const t = own(new THREE.DataTexture(data, width, height, THREE.RGBAFormat));
+      t.mipmaps = levels; t.generateMipmaps = false;
+      t.minFilter = THREE.LinearMipmapLinearFilter; t.magFilter = THREE.LinearFilter;
+      t.anisotropy = 4; t.flipY = false;
+      if (srgb) { t.colorSpace = THREE.SRGBColorSpace; }
+      if (compact) { t.onUpdate = () => { levels.length = 0; t.image.data = null; }; }
+      t.needsUpdate = true;
+      return t;
+    };
     twigs = of(a.levels, true); tilt = of(a.normal, false);
     for (const [i, name] of BARKS.entries()) {
       const b = await barksMade[i];
       const mk = (data, srgb) => { const t = own(new THREE.DataTexture(data, b.size, b.size, THREE.RGBAFormat)); t.wrapS = t.wrapT = THREE.RepeatWrapping; t.generateMipmaps = true; t.minFilter = THREE.LinearMipmapLinearFilter; t.magFilter = THREE.LinearFilter; t.anisotropy = 4; t.flipY = false; if (srgb) { t.colorSpace = THREE.SRGBColorSpace; } t.needsUpdate = true; return t; };
       barks[name] = { map: mk(b.color, true), tilt: mk(b.normal, false) };
+      if (compact) {
+        for (const t of Object.values(barks[name])) { t.onUpdate = () => { t.image.data = null; }; }
+      }
     }
   }
   // a template's own material (its crown's place); all share one program. bake: for the far pictures
@@ -273,9 +287,12 @@ export function createTwinTrees({ renderer, camera, parent, quality = "high", ke
       trees.push(tr); tp.instances.push(tr);
       onTree?.(t, tr, tp.height * tall);
     }
+    // Each template now owns its buffers. The completed jobs also hold unused variants.
+    if (compact) { grown.clear(); barksMade.length = 0; }
     const instanced = (geometry, mat) => { const m = new THREE.InstancedMesh(geometry, mat, 1); m.instanceMatrix.setUsage(THREE.DynamicDrawUsage); m.matrixAutoUpdate = false; m.count = 0; group.add(m); return m; };
     for (const tp of templates) {
       tp.meshes = tp.lods.map((lod, l) => {
+        if (compact) { staticGeometry(lod.bark); staticGeometry(lod.leaves); }
         const bark = instanced(lod.bark, tp.bark); const leaves = instanced(lod.leaves, tp.leaf); const n = tp.instances.length;
         for (const m of [bark, leaves]) { m.instanceMatrix = new THREE.InstancedBufferAttribute(new Float32Array(n * 16), 16); m.instanceMatrix.setUsage(THREE.DynamicDrawUsage); m.renderOrder = l - 2; } // (their shade is the still maps': there it has gaps and a soft edge, and the cascades near the camera stay cheap)
         return { bark: culler.watch(bark), leaves: culler.watch(leaves) };
@@ -301,7 +318,7 @@ export function createTwinTrees({ renderer, camera, parent, quality = "high", ke
      sun of strength one and once by such a sky; a tree in each task */
   let baking = null; let pictured = null; const farRT = [null, null];
   async function takePictures() {
-    const cell = CELL[Q]; const cols = VIEWS * 2; const rows = Math.ceil(templates.length / 2) * ROWS.length; const work = arrivals.work;
+    const cell = compact ? 64 : CELL[Q]; const cols = VIEWS * 2; const rows = Math.ceil(templates.length / 2) * ROWS.length; const work = arrivals.work;
     if (!templates.length) { return; }
     for (const i of [0, 1]) { if (!farRT[i]) { farRT[i] = own(new THREE.WebGLRenderTarget(cols * cell, rows * cell, { depthBuffer: false, generateMipmaps: false, minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter })); } }
     const big = new THREE.WebGLRenderTarget(cell * 2, cell * 2, { depthBuffer: true, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter });

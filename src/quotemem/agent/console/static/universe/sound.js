@@ -67,6 +67,8 @@ import {
   DEFAULT_LEVEL, KINDS, createGreeter, greetFile, greetLang, levelGain, lineFor, loadLevels,
   hintOf, petFile, petKind, saveLevel, voiceFor,
 } from "./sound-voices.js";
+import { createDrive, createDriveState, driveFiles } from "./sound-drive.js";
+export { createDriveState, driveFiles };
 
 const KEY_ON = "quotemem.universe.sound";
 export { DEFAULT_LEVEL };
@@ -82,7 +84,9 @@ export const LOOK_FILES = Object.freeze({
   isles: Object.freeze({ music: "music-isles.ogg", ambience: "amb-isles.ogg" }),
   real: Object.freeze({ music: "music-real.ogg", ambience: "amb-real.ogg" }),
 });
-export const AUDIO_DIR = "./audio/";
+/* Beside this module, whatever page loads it: the page that tries the city out keeps its files in
+   a folder of their own. */
+export const AUDIO_DIR = new URL("./audio/", import.meta.url).href;
 /* The state event a greeting emits: payload {id, kind} (kind "person" or "pet"). A look whose
    figures turn and wave listens to it; it fires whether or not the sound is on. */
 export const GREET_EVENT = "greet";
@@ -181,15 +185,17 @@ function makeImpulse(ctx, seconds, rt, rand) {
   let energy = 0;
   for (let ch = 0; ch < 2; ch++) {
     const d = buf.getChannelData(ch);
-    let lp = 0;
+    const slide = Math.pow(1200 / 7000, 1 / len), decay = Math.pow(10, -3 / (sr * rt));
+    let lp = 0, fc = 7000, envelope = 1;
     for (let i = 0; i < len; i++) {
       const t = i / sr;
-      const fc = 7000 * Math.pow(1200 / 7000, t / seconds);
       const k = 1 - Math.exp((-2 * Math.PI * fc) / sr);
       lp += k * (rand() * 2 - 1 - lp);
       const swell = t < 0.09 ? Math.sin((t / 0.09) * Math.PI * 0.5) : 1;
       const tail = t > seconds - 0.3 ? (seconds - t) / 0.3 : 1;
-      const v = lp * Math.pow(10, (-3 * t) / rt) * swell * tail;
+      const v = lp * envelope * swell * tail;
+      fc *= slide;
+      envelope *= decay;
       d[i] = v;
       energy += v * v;
     }
@@ -309,7 +315,8 @@ export function createEngine(ctx, opts = {}) {
   pre.delayTime.value = 0.035;
   const conv = ctx.createConvolver();
   conv.normalize = false;
-  conv.buffer = filed ? makeImpulse(ctx, 2.6, 2.3, rand) : makeImpulse(ctx, 5.5, 5.2, rand);
+  conv.buffer = opts.impulse?.sampleRate === ctx.sampleRate ? opts.impulse :
+    filed ? makeImpulse(ctx, 2.6, 2.3, rand) : makeImpulse(ctx, 5.5, 5.2, rand);
   verbIn.connect(verbHp); verbHp.connect(pre); pre.connect(conv); conv.connect(gain(filed ? 0.4 : 0.55, mix));
 
   /* The three levels: the synthesised bed (dry and its reverb sends), the cues, the recorded path */
@@ -317,8 +324,13 @@ export function createEngine(ctx, opts = {}) {
   const bedVerb = gain(levelGain(levels.music), verbIn);
   const fx = gain(levelGain(levels.effects), mix);
   const fxVerb = gain(levelGain(levels.effects), verbIn);
+  const driveBus = gain(levelGain(levels.effects), post);
   const fileBed = gain(levelGain(levels.music), post);
   const voiceOut = gain(levelGain(levels.voices) * FILE.voice, post);
+  const drive = createDrive(ctx, driveBus, {
+    seed: (opts.seed === undefined ? 1 : opts.seed) ^ 0x5f3759df,
+    loadClip: opts.loadClip,
+  });
 
   /* Drone (comic: a minor third up and softer) */
   const tr = comic ? COMIC_TR : 0;
@@ -373,7 +385,7 @@ export function createEngine(ctx, opts = {}) {
   // 19 s of noise, read by two sources at different, slowly drifting rates: neither stream comes
   // back to the same sound at a fixed period (an 11 s loop at rate 1 measures as a sample-exact
   // repeat, r = 0.94 at 11 s; tools: the 3-minute repetition check)
-  const noise = makeNoise(ctx, 19, rand);
+  let noise = !layers.wind && look === "real" ? null : makeNoise(ctx, 19, rand);
   const windBus = gain(layers.wind ? MIX.wind : 0);
   const windLp = ctx.createBiquadFilter(); // dark: the wind never hisses
   windLp.type = "lowpass"; windLp.frequency.value = 1800; windLp.Q.value = 0.5;
@@ -523,7 +535,7 @@ export function createEngine(ctx, opts = {}) {
     const slot = noteSlot(at);
     if (slot < 0) { return false; }
     const src = ctx.createBufferSource();
-    src.buffer = noise;
+    src.buffer = noise ||= makeNoise(ctx, 19, rand);
     const bp = ctx.createBiquadFilter(); // two band-passes in a row: a narrow, dark band (no hiss)
     bp.type = "bandpass"; bp.Q.value = 1.2;
     blockRate(bp.frequency);
@@ -818,7 +830,7 @@ export function createEngine(ctx, opts = {}) {
     const g = levelGain(levels[kind]);
     const to = (node, value) => node.gain.setTargetAtTime(value, t, 0.06);
     if (kind === "music") { to(bed, g); to(bedVerb, g); to(fileBed, g); }
-    if (kind === "effects") { to(fx, g); to(fxVerb, g); }
+    if (kind === "effects") { to(fx, g); to(fxVerb, g); to(driveBus, g); }
     if (kind === "voices") { to(voiceOut, g * FILE.voice); }
   }
 
@@ -835,16 +847,19 @@ export function createEngine(ctx, opts = {}) {
       nextBell = at + 6 + rand() * 8;
       nextColor = at + 10 + rand() * 10;
     },
-    scheduleUntil,
+    scheduleUntil(until) { scheduleUntil(until); drive.tick(ctx.currentTime); },
     fadeTo,
     setLevel,
     levels() { return { ...levels }; },
     cue,
     voice,
+    drive,
+    effects(play) { play(ctx, driveBus); },
     setMusic(buffer) { const ok = loopIn("music", buffer, FILE.music, 4); if (ok) { musicOn = true; } return ok; },
     setAmbience(buffer) { return loopIn("ambience", buffer, FILE.ambience, 3); },
     voices,
     dispose() {
+      drive.dispose();
       for (const s of sources) { try { s.stop(); } catch (e) { /* not started */ } }
       for (const name of Object.keys(loops)) { try { loops[name].src.stop(); } catch (e) { /* not started */ } }
       fade.disconnect();
@@ -861,15 +876,50 @@ export function cue(kind, opts) {
   if (live) { live.cue(kind, opts); }
 }
 
+/* Per-frame vehicle report from the city walk (zero allocation); silent unless sound is on and unobstructed. */
+export function driveFrame(report) {
+  if (live) { live.drive(report); }
+}
+
+// While the player is taking a seat, prepare the two short reverberation tails.
+// The audio device and the recorded beds still wait for a sound gesture.
+let prepared;
+export function prepareEffects(ready) {
+  if (!live?.canPrepare() || typeof requestIdleCallback !== "function" || typeof AudioBuffer !== "function") return;
+  const sampleRate = FILE_RATE;
+  const heap = { sampleRate, createBuffer: (numberOfChannels, length) => new AudioBuffer({numberOfChannels, length, sampleRate}) };
+  let next = requestIdleCallback(() => {
+    if (!live?.canPrepare()) return;
+    ready();
+    next = requestIdleCallback(() => {
+      if (live?.canPrepare()) prepared = makeImpulse(heap, 2.6, 2.3, seeded(Date.now()));
+    });
+  });
+  return () => { cancelIdleCallback(next); prepared = null; };
+}
+
+export function playEffects(play, firstChoice = false) { live?.effects(play, firstChoice); }
+
+/* Silence vehicle sounds immediately when the walk pauses, ends, or is covered. */
+export function driveQuiet() {
+  if (live) { live.driveQuiet(); }
+}
+
 /* wireSound(state, button, t, look): the top bar's speaker button (and its panel of three
    volume sliders), M, the state's cues (select, picks with greetings and pets, both views' 2D/3D
    modes, memories flaring in while time plays) and the tab's visibility. `look` defaults to the
    page's skin. Returns {toggle()}. */
 export function wireSound(state, button, t, look = SKIN) {
+  const fixedLook = arguments.length >= 4;
+  const activeLook = () => (fixedLook ? look : SKIN);
   const AC = window.AudioContext || window.webkitAudioContext;
   const store = QMPrefs;
-  let on = false;
-  try { on = Boolean(store) && store.getItem(KEY_ON) === "1"; } catch (e) { /* storage may be blocked */ }
+  let on = false, chosen = false;
+  try {
+    const pref = store?.getItem(KEY_ON);
+    on = pref === "1";
+    chosen = pref != null;
+  } catch (e) { /* storage may be blocked */ }
   const levels = loadLevels(store);
   let ctx = null;
   let engine = null;
@@ -881,7 +931,7 @@ export function wireSound(state, button, t, look = SKIN) {
   // tone or the procedural bed played instead); releases: contexts closed after a minute off
   const stats = { jsMs: 0, calls: 0, cues: 0, greetings: 0, pets: 0, fetches: 0, fallbacks: 0, releases: 0, lastClip: null };
   if (state.options && state.options.debug) {
-    window.__qmu_sound = { stats, voices: () => (engine ? engine.voices() : 0), on: () => on, running: () => running, context: () => (ctx ? ctx.state : "none"), rate: () => (ctx ? ctx.sampleRate : 0), look: () => look, levels: () => ({ ...levels }), format: () => format, clips: () => clips.size };
+    window.__qmu_sound = { stats, voices: () => (engine ? engine.voices() : 0), driveNodes: () => (engine ? engine.drive.nodes() : { user: 0, others: 0, slots: 0 }), on: () => on, running: () => running, context: () => (ctx ? ctx.state : "none"), rate: () => (ctx ? ctx.sampleRate : 0), look: () => activeLook(), levels: () => ({ ...levels }), format: () => format, clips: () => clips.size };
   }
 
   /* The panel: built here (CSP: createElement only), shown on hover, focus or a long press. */
@@ -1056,7 +1106,9 @@ export function wireSound(state, button, t, look = SKIN) {
     if (!ctx) {
       try { ctx = new AC({ latencyHint: "balanced", sampleRate: sampleRateFor(look) }); } catch (e) { ctx = null; }
       if (!ctx) { try { ctx = new AC({ latencyHint: "balanced" }); } catch (e) { ctx = null; return; } } // an engine without the option
-      engine = createEngine(ctx, { seed: (Date.now() ^ (Math.random() * 4294967296)) >>> 0, look, levels });
+      engine = createEngine(ctx, { seed: (Date.now() ^ (Math.random() * 4294967296)) >>> 0,
+        loadClip: (name) => clip(name, false), impulse: prepared, look, levels });
+      prepared = null;
       engine.start(ctx.currentTime + 0.05);
       probeFormat(); // the format is known before the first click (no network: a 163-byte probe)
       loadBeds();
@@ -1071,6 +1123,7 @@ export function wireSound(state, button, t, look = SKIN) {
   }
   function quiet(seconds) { // fade out, then suspend the context (no CPU while silent)
     if (!ctx || !running) { return; }
+    engine.drive.quiet();
     engine.fadeTo(0, seconds);
     window.clearTimeout(suspendTimer);
     suspendTimer = window.setTimeout(() => {
@@ -1087,6 +1140,7 @@ export function wireSound(state, button, t, look = SKIN) {
   }
   function setOn(next, gesture) {
     if (!AC) { return; }
+    chosen = true;
     on = next;
     try { if (store) { store.setItem(KEY_ON, on ? "1" : "0"); } } catch (e) { /* storage may be blocked */ }
     if (on && gesture) { startAudio(); } else if (!on) { unlisten(); quiet(FADE_S); }
@@ -1252,12 +1306,36 @@ export function wireSound(state, button, t, look = SKIN) {
     timed(flare);
   });
   state.on("play", () => { prevT = state.time; });
+  state.on("view", (v) => { if (engine && v !== "web") { engine.drive.quiet(); } });
+
+  function dialogCovers() {
+    return Boolean(document.querySelector && document.querySelector('dialog[open], [role="dialog"]:not(dialog, [hidden])'));
+  }
 
   live = {
+    canPrepare: () => look === "real" && !ctx && !chosen,
+    effects(play, firstChoice) {
+      // Playing an instrument is itself a sound gesture. A remembered mute always wins.
+      if (firstChoice && !chosen) { setOn(true, true); }
+      if (engine && audible() && state.view === "web" && activeLook() === "real" && !dialogCovers()) {
+        engine.effects(play);
+      }
+    },
     cue(kind, opts) {
       if (kind === "hover" || kind === "sweep") { play(kind, opts); }
       // a person or pet under the pointer: its next clip is fetched now, so a click plays at once
       if (kind === "hover" && opts && opts.entity && opts.id) { ahead(opts.id); }
+    },
+    drive(report) {
+      if (!engine || !audible() || state.view !== "web" || activeLook() !== "real" || dialogCovers()) {
+        if (engine) { engine.drive.quiet(); }
+        return;
+      }
+      engine.drive.frame(report);
+      if (report?.soundscape) { engine.effects(report.soundscape); }
+    },
+    driveQuiet() {
+      if (engine) { engine.drive.quiet(); }
     },
     toggle,
   };

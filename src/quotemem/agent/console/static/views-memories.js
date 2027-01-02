@@ -275,13 +275,13 @@
     var user = sub.entity_id === "user";
     if (!user) { loadHues(QM.state.user); }
     var tie = sub.tie ? labelOf("tie.", sub.tie) : null;
-    var chip = el("a.subj-chip" + (user ? ".is-user" : ""), { href: QM.phone ? null : webHref(sub.entity_id), "data-entity": sub.entity_id,
+    var chip = el("a.subj-chip" + (user ? ".is-user" : ""), { href: webHref(sub.entity_id), "data-entity": sub.entity_id,
       on: { keydown: function (e) { e.stopPropagation(); } } },
       el("span.subj-mark", { "aria-hidden": "true" }, icon(TYPE_ICON[user ? "user" : sub.entity_type] || "dot", "subj-icon")),
       el("span.subj-name", { text: subjectName(sub) }),
       user ? null : el("span.subj-type" + (wide ? "" : ".sr-only"), { text: type }),
       tie && !wide && tie !== type ? el("span.sr-only", { text: tie }) : null);
-    if (!QM.phone) QM.tip(chip, user ? null : tie ? t("fields.tie", { tie: tie }) : type, t("fields.open_web"));
+    QM.tip(chip, user ? null : tie ? t("fields.tie", { tie: tie }) : type, t("fields.open_web"));
     paintChip(chip);
     return chip;
   }
@@ -758,7 +758,7 @@
   ];
   function buildSwitch() {
     var nav = document.getElementById("mem-views");
-    if (!nav || QM.phone) { return; }
+    if (!nav) { return; }
     QM.clear(nav);
     VIEW_LINKS.forEach(function (link) {
       var name = link[0];
@@ -2063,8 +2063,8 @@
     }
     var knownSource = Object.prototype.hasOwnProperty.call(memory, "source");
     if (knownSource) { showSource(memory.source); }
-    /* The drawer's links: the memory universe over this page (not on a phone, which has no
-       universe), then each other section's control (QM.memoryDrawerHooks): each hook gets the
+    /* The drawer's links: the memory universe over this page (not on a phone, which opens the
+       universe as a page of its own), then each other section's control (QM.memoryDrawerHooks): each hook gets the
        memory and returns a node or null. */
     var universeHere = QM.phone ? null : el("button.link-btn.drawer-universe", { type: "button", "aria-haspopup": "dialog",
       on: { click: function () { openUniverseHere(memoryId, universeHere, entry); } } },

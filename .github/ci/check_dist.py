@@ -29,7 +29,7 @@ from pathlib import Path, PurePosixPath
 from typing import BinaryIO
 
 MAP = "quotemem/agent/places/preset.zip"
-LIMIT = 90_000_000
+LIMIT = 95_000_000  # PyPI takes 100 MB in one file: room for what a later step still adds
 
 HEAVENBASE_LICENCE = "quotemem/_vendor/heavenbase-0.1.2.3.dist-info/licenses/LICENSE"
 REQUIRED_SDIST = ("PKG-INFO", "pyproject.toml", "README.md", "LICENSE", "NOTICE",
@@ -90,7 +90,7 @@ def _waterfront(names: set[str], errors: list[str]) -> None:
 
 def check_sdist(sdist: Path, tracked: set[str], errors: list[str]) -> None:
     if sdist.stat().st_size > LIMIT:
-        errors.append("sdist exceeds 90 MB")
+        errors.append("sdist exceeds 95 MB")
     with tarfile.open(sdist, "r:gz") as archive:
         members = [member for member in archive.getmembers() if member.isfile()]
         tops = {PurePosixPath(member.name).parts[0] for member in archive.getmembers()}
@@ -128,7 +128,7 @@ def check_sdist(sdist: Path, tracked: set[str], errors: list[str]) -> None:
 
 def check_wheel(wheel: Path, errors: list[str]) -> None:
     if wheel.stat().st_size > LIMIT:
-        errors.append("wheel exceeds 90 MB")
+        errors.append("wheel exceeds 95 MB")
     with zipfile.ZipFile(wheel) as archive:
         names = [name for name in archive.namelist() if not name.endswith("/")]
         _waterfront(set(names), errors)

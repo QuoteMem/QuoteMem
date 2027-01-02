@@ -247,7 +247,7 @@ export function createRealPost({ stage, M, lut, local = false, lampsInView = () 
   // A cleared frame while shaders compile is not a picture of the square.
   let placedDrawn = null;
   const firstPicture = placed.then(() => new Promise((resolve) => { placedDrawn = resolve; }));
-  let aoOn = false; let bloomed = false; let scale = 1;
+  let aoOn = false; let bloomed = false; let overlaysOn = true; let scale = 1;
 
   const draw = (mat, to) => { quad.material = mat; renderer.setRenderTarget(to); quad.render(renderer); };
   const pass = new THREE.Pass();
@@ -257,7 +257,7 @@ export function createRealPost({ stage, M, lut, local = false, lampsInView = () 
   pass.setSize = (w, h) => {
     const ratio = renderer.getPixelRatio();
     tier = stage.quality.name;
-    scale = sceneScale(w / ratio, h / ratio, ratio, tier, moving);
+    scale = stage.compact && tier === "low" ? 0.8 : sceneScale(w / ratio, h / ratio, ratio, tier, moving);
     const sw = Math.max(2, Math.round(w * scale)); const sh = Math.max(2, Math.round(h * scale));
     const fit = (rt, k) => rt.setSize(Math.max(2, Math.ceil(sw / k)), Math.max(2, Math.ceil(sh / k)));
     fit(sceneRT, 1); aoRT.forEach((rt) => fit(rt, 2)); fit(bright, 4); fit(joined, 4);
@@ -306,7 +306,7 @@ export function createRealPost({ stage, M, lut, local = false, lampsInView = () 
     f.uAO.value = aoOn ? (local ? 1 : 0.85) : 0; f.uBloom.value = bloomed ? 3 * bloom.strength : 0; f.uExposure.value = renderer.toneMappingExposure;
     draw(finalMat, null);
     if (placedDrawn) { placedDrawn(); placedDrawn = null; }
-    if (overlaysReady) { for (const s of overlays) { renderer.render(s, camera); } }
+    if (overlaysReady && overlaysOn) { for (const s of overlays) { renderer.render(s, camera); } }
     renderer.shadowMap.autoUpdate = shadows;
     renderer.autoClear = auto;
   };
@@ -321,6 +321,7 @@ export function createRealPost({ stage, M, lut, local = false, lampsInView = () 
     pass, uniforms: grade, sceneRT, aoRT, finalMat, aoMat, firstPicture,
     overlay(s) { overlays.push(s); return () => { const i = overlays.indexOf(s); if (i >= 0) { overlays.splice(i, 1); } }; },
     setAO(on) { aoOn = Boolean(on); if (!on) { aoRT.forEach((rt) => rt.dispose()); } },
+    setOverlays(on) { overlaysOn = Boolean(on); },
     setSamples(n) { if (sceneRT.samples !== n) { sceneRT.samples = n; sceneRT.dispose(); } },
     get ao() { return aoOn; },
     stats() { return { scene: [sceneRT.width, sceneRT.height], samples: sceneRT.samples, scale: Math.round(scale * 1000) / 1000, bloom: bloomed }; },

@@ -531,6 +531,10 @@ the words they will have."""
 _PHOTO_CHANGE: Final = Egress(Disclosure.METADATA, issued=_PHOTO_ID)
 _SUBJECT_CHANGE: Final = Egress(Disclosure.METADATA, issued=_SUBJECT_ID)
 _FIGURES: Final = Egress(Disclosure.METADATA, issued=(Issued("figures{}"),))
+_SHOP: Final = Egress(
+    Disclosure.METADATA, {"pieces": Disclosure.STATIC, "ready": Disclosure.STATIC},
+    issued=(Issued("picks[].piece"), Issued("picks[].for"), Issued("picks[].memories[]"),
+            Issued("picks[].occasion.memory"), Issued("people[].id")))
 _SIGN_IN: Final = Egress(Disclosure.METADATA, issued=(Issued("key"),))
 """``/console/api/session``: the page key (``console.auth.ConsoleAuth.redeem``)."""
 _CONSOLE_CODE: Final = Egress(Disclosure.METADATA, issued=(Issued("code"), Issued("url")))
@@ -716,6 +720,7 @@ EGRESS: Final[Mapping[str, Egress]] = {
     "/console/api/attachment/remove": _PHOTO_CHANGE,
     "/console/api/attachment/keep": _PHOTO_CHANGE,
     "/console/api/people": Egress(Disclosure.METADATA, issued=(Issued("entity_id"),)),
+    "/console/api/shop": _SHOP,
     "/console/api/figures": _FIGURES,
     "/console/api/figures/index": _FIGURES,
     "/console/api/subject-photos": Egress(Disclosure.MEDIA, media=frozenset({"thumb"}),

@@ -15,6 +15,7 @@ stands for is the sender's midnight, the offset earlier (`window_instant`).
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Final
 
 MINUTE_MS: Final = 60_000
@@ -29,6 +30,13 @@ _LAST_MS: Final = 253_402_300_799_999
 def valid_utc_offset(value: object) -> bool:
     """Whether ``value`` is an integer offset within 18 hours of UTC."""
     return type(value) is int and -MAX_UTC_OFFSET_MINUTES <= value <= MAX_UTC_OFFSET_MINUTES
+
+
+def local_offset(ms: int) -> int:
+    """This computer's UTC offset in minutes at a time; 0 beyond 18 hours."""
+    offset = datetime.fromtimestamp(ms / 1000).astimezone().utcoffset()
+    minutes = 0 if offset is None else int(offset.total_seconds() // 60)
+    return minutes if valid_utc_offset(minutes) else 0
 
 
 def wall_clock(source_time: int, utc_offset_minutes: int | None) -> int:

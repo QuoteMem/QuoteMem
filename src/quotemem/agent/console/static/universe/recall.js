@@ -90,6 +90,7 @@ export function listenForRecall(container, canvas, open, signal) {
     consumed = false;
     if (!container.contains(ev.target) || !surface(ev.target) || !ev.isPrimary) { return; }
     const touch = ev.pointerType === "touch";
+    if (touch && ev.target.closest?.(".is-handheld")) { return; }
     if (!touch && ev.button !== 2 && !(ev.button === 0 && ev.ctrlKey)) { return; }
     press = { id: ev.pointerId, x: ev.clientX, y: ev.clientY, touch };
     if (touch) {
@@ -283,7 +284,7 @@ export function createRecall(container, state, { canvas, hit, choose, change, pa
       for (const id of data.anchors(m)) {
         dot(node(people, "span", "name", data.displayName(id)), id);
       }
-      button(row, "source", t("recall.source") + " ↗", () => openMemory(m));
+      if (!QMPrefs.trial) { button(row, "source", t("recall.source") + " ↗", () => openMemory(m)); }
     }
 
     refresh = next => {

@@ -425,7 +425,7 @@ export function createStage(container, opts = {}) {
   // frame times move it up or down from there (opts.tiers, real-budget.js). Its plants and town are made
   // once, in full detail unless this is a phone, a small screen or a device with little memory
   if (opts.real && auto) { tier = QUALITY.medium; }
-  const detail = opts.real && auto && !lightDevice() ? "high" : tier.name;
+  const detail = opts.compact ? "low" : opts.real && auto && !lightDevice() ? "high" : tier.name;
   let tierHeld = false; // while a heavy view loads, its frame times say nothing of the GPU
   const sampler = { n: 0, sum: 0, warm: 0, lo: Infinity, hi: 0, slow: 0, fast: 0, downs: 0 };
   const meter = createFrameMeter(container, Boolean(opts.debug), renderer, () => tier.name);
@@ -627,7 +627,7 @@ export function createStage(container, opts = {}) {
 
   const loop = createFrameLoop(step, {
     steady: () => opts.real && auto && container.classList.contains("is-roaming"),
-    busy: () => !rendered || Boolean(flight) || tierHeld,
+    busy: () => !rendered || Boolean(flight) || tierHeld || Boolean(camera.userData.carried || camera.userData.assembling),
     still: () => reduced,
     resume: () => { last = 0; },
     pause: meter.reset,
@@ -686,6 +686,7 @@ export function createStage(container, opts = {}) {
     stats: () => meter.stats(),
     resetStats: () => meter.reset(),
     get quality() { return tier; },
+    compact: opts.compact,
     detail, // the tier what is made once at load is made for
     holdTier(value) { tierHeld = Boolean(value); },
     setQuality,

@@ -419,6 +419,17 @@ def _single_thread_product(
         threads(previous)
 
 
+def solved(matrix: UnitArray, values: UnitArray) -> UnitArray:
+    """``numpy.linalg.solve`` with OpenBLAS set to one thread for the calling thread."""
+    threads = _blas_threads()
+    previous = threads(1) if threads else 0
+    try:
+        return np.linalg.solve(matrix, values)
+    finally:
+        if threads:
+            threads(previous)
+
+
 @functools.cache
 def _blas_threads() -> Callable[[int], int] | None:
     """OpenBLAS's ``openblas_set_num_threads_local`` of numpy's own build, or None.

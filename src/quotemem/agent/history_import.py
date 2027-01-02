@@ -98,6 +98,7 @@ from quotemem.core.service_turns import BACKGROUND_SECONDS
 from quotemem.core.service_turns import Turn as ServiceTurn
 from quotemem.core.sqlite_transaction import transaction
 from quotemem.core.storage_faults import storage_fault
+from quotemem.core.time_zone import local_offset
 
 IMPORTS_FILE: Final = Path("console") / "imports.sqlite3"
 """The jobs' file, relative to the data directory."""
@@ -217,13 +218,6 @@ def is_command(text: str) -> bool:
 
 def ends_with_question(text: str) -> bool:
     return text.rstrip().endswith(("?", "？"))
-
-
-def local_offset(ms: int) -> int:
-    """This computer's UTC offset in minutes at a time; 0 beyond 18 hours."""
-    offset = datetime.fromtimestamp(ms / 1000).astimezone().utcoffset()
-    minutes = 0 if offset is None else int(offset.total_seconds() // 60)
-    return minutes if abs(minutes) <= 1080 else 0
 
 
 @dataclass(slots=True)

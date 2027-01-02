@@ -27,9 +27,11 @@ export const place = (o, x, z) => {
 
 function besideDoor(city, o, p, free) {
   for (const [x, out] of BESIDE) {
-    const to = place(o, p.door.rear + x, -p.side * (CAR.wide + out));
+    const lx = p.door.rear + x;
+    const to = place(o, lx, -p.side * (CAR.wide + out));
     const y = city.footing(to.x, to.z), n = Math.ceil(gap(p.spot, to) / 0.11);
-    if (y == null || abs(y - (o.y ?? 0)) > 0.22) { continue; }
+    const yCar = (o.y ?? 0) + lx * Math.sin(o.pitch || 0);
+    if (y == null || abs(y - yCar) > 0.28) { continue; }
     let open = true;
     for (let i = 1; open && i <= n; i++) {
       open = free(p.spot.x + (to.x - p.spot.x) * i / n, p.spot.z + (to.z - p.spot.z) * i / n, 0.32);

@@ -418,6 +418,7 @@ export function createSeason({ site, stage, M, keep, plazaR, bakeHidden }) {
   noise.wrapS = noise.wrapT = THREE.RepeatWrapping;
   noise.needsUpdate = true;
   let streets, heights, lamps = [];
+  let hallEnclosure = 0;
   const strings = [], spans = [], down = new Set();
   const fixed = [], view = { pitch: PITCH, fov: stage.camera.fov };
   const uniform = {
@@ -434,7 +435,10 @@ export function createSeason({ site, stage, M, keep, plazaR, bakeHidden }) {
   bakeHidden.push(root);
   const snow = flurry(keep, uniform, rand);
   root.add(snow);
-  const tracks = createTracks(keep, uniform);
+  let bare = null; // (a point of the pack) → no snow lies there
+  const mark = new THREE.Vector3();
+  const tracks = createTracks(keep, uniform, (x, y, z) =>
+    Boolean(bare) && bare(mark.set(x, y, z).applyMatrix4(uniform.uPack.value)));
   root.add(...tracks.meshes);
   const turned = new THREE.Quaternion(), spots = [new THREE.Vector3(), new THREE.Vector3()];
   // a figure of the memories stands in the turned frame of the view, not in the site's
@@ -451,6 +455,9 @@ export function createSeason({ site, stage, M, keep, plazaR, bakeHidden }) {
   }
   const inSite = (p, k) => spots[k].set(p.x, 0, p.z).applyQuaternion(turned.copy(site.quaternion).invert());
   return {
+    root,
+    setEnclosure(k) { hallEnclosure = k; },
+    set bare(test) { bare = test; },
     // a shoe that came down (real-feet.js)
     tread({ ball, heel, level, side }, turnedFrame = false) {
       if (turnedFrame) { ball = inSite(ball, 0); heel = inSite(heel, 1); }
@@ -566,8 +573,8 @@ export function createSeason({ site, stage, M, keep, plazaR, bakeHidden }) {
       }
       uniform.uPixels.value = stage.renderer.domElement.height
         * camera.projectionMatrix.elements[5]/2;
-      snow.visible = !reduced;
-      if (reduced) { return; }
+      snow.visible = !reduced && hallEnclosure < 0.45;
+      if (reduced || !snow.visible) { return; }
       snow.geometry.setDrawRange(0, SNOW[tier]);
       uniform.uSeconds.value = t;
       site.worldToLocal(uniform.uEye.value.copy(camera.position));

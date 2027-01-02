@@ -52,9 +52,12 @@ export function createSitter(person, clip, crown = CROWN, { ratio = 1, lap } = {
   }
   const long = clip.duration;
   let seated = false;
+  // The joints may have moved since the clothes followed the walking clip.
+  const poseChanged = mode => bones.Pelvis?.dispatchEvent({ type: "seatpose", mode });
   function stand() {
     if (!seated) { return; }
     seated = false;
+    poseChanged("");
     for (const [bone, [p, q]] of saved) { bone.position.copy(p); bone.quaternion.copy(q); }
   }
 
@@ -216,7 +219,10 @@ export function createSitter(person, clip, crown = CROWN, { ratio = 1, lap } = {
     shift(Root, point(0, hip + raise, 0).sub(hips()));
     const hands = wheel ? [1, -1].map((s) => {
       return grip(wheel, s * GRIP + turn * wheel.turn, s, size);
-    }) : [];
+    }) : seat.hands?.map(({ x, y, z, s }) => ({
+      s, wrist: point(x,y,z), fingers: way(ahead,1,up,-.27), palm: way(up,-1,ahead,-.27),
+      along: side.clone().multiplyScalar(-s),
+    })) ?? [];
     let slide = 0;
     for (const { wrist, s } of hands) {
       const [a, b, c] = ["UpperArm", "Forearm", "Hand"]
@@ -231,6 +237,7 @@ export function createSitter(person, clip, crown = CROWN, { ratio = 1, lap } = {
       const pose = atDoor(transfer, size, hip + raise, back, slide / S.x);
       fit(pose, size, feet, hips, back, hands);
       gaze(transfer, clamp((transfer.t - 0.72) / 0.28, 0, 1));
+      poseChanged("drive");
       return;
     }
     if (slide) { shift(Root, ahead.clone().multiplyScalar(slide)); }
@@ -258,12 +265,14 @@ export function createSitter(person, clip, crown = CROWN, { ratio = 1, lap } = {
       const L = hand.s > 0 ? "L" : "R";
       limb(bones[L + "_UpperArm"], bones[L + "_Forearm"], bones[L + "_Hand"], hand.wrist,
         way(up, -1, side, 0.45 * hand.s, ahead, -0.25));
-      hold(L, hand);
+      hold(L, hand, seat.hands ? .36 : 1);
     }
+    poseChanged(wheel ? "drive" : "sit");
   }
   function ride(frame, bike, transfer) {
     const { feet, hips, size, has } = base(frame, 0);
     fit(pedalling(bike, transfer, size), size, feet, hips, has);
+    poseChanged("bike");
   }
   return { sit, stand, ride,
     get saddle() { return 0.89 + 0.77 * (person.scale.x * 100 - 1); } };

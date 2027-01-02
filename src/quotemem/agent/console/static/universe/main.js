@@ -13,7 +13,7 @@ import { createFigures } from "./figures.js";
 import { createPortraits } from "./portraits.js";
 import { onChoice, dropChoices, syncChoices, retryChoices } from "./figure-choice.js";
 import { demoRequest } from "./data.js";
-import { countPhotos, readForgets, readMark, graphDigest, readNeighbourhood, LoadError, followConsoleLinks, onGraphBusy, onSessionOver } from "./data.js";
+import { countPhotos, readForgets, readMark, graphDigest, readNeighbourhood, readShop, LoadError, followConsoleLinks, onGraphBusy, onSessionOver } from "./data.js";
 import { createTogether } from "./together.js";
 import { graph, changedBefore } from "./early.js";
 import { readyShaders } from "./warm.js";
@@ -456,7 +456,7 @@ function showState(kind, error) {
   sub.hidden = !keys[1];
   if (keys[1]) { sub.dataset.i18n = keys[1]; sub.textContent = t(keys[1]); }
   link.hidden = kind === "session";
-  $("screen-sample").hidden = kind !== "empty" || QMPrefs.sample;
+  $("screen-sample").hidden = kind !== "empty" || QMPrefs.sample || QMPrefs.phone;
   screen.classList.toggle("is-error", kind !== "empty");
   screen.hidden = false;
   document.body.dataset.state = kind;
@@ -526,6 +526,7 @@ function clearAndReload() {
   $("picks").hidden = true;
   empty($("entity-select"));
   document.querySelectorAll(".recall-panel").forEach((node) => node.remove());
+  document.querySelectorAll(".roam-card").forEach((node) => node.remove());
   document.querySelectorAll(".gesture-hint").forEach((node) => node.remove());
   showLoading();
   if (!atWork) { window.location.reload(); return; }
@@ -668,7 +669,9 @@ async function boot() {
   selectTab(titleView);
   followConsoleLinks(); // framed over the console: its links close the frame (data.js)
   wireBack();
-  if (QMPrefs.sample) {
+  if (QMPrefs.trial) {
+    QMPrefs.trial.mount(onLang, getLang);
+  } else if (QMPrefs.sample) {
     (await QMPrefs.demo()).mount(t, onLang, demoRequest);
   } else {
     $("screen-sample").addEventListener("click", () => {
@@ -718,8 +721,14 @@ async function boot() {
     if (!reloading && document.visibilityState === "visible") { refreshChoices(); }
   });
   state.photoUser = loaded.user;
+  // the shop in Parallel City (real-shop.js): the console names ids, the words are this graph's
+  state.shopping = {
+    user: loaded.user, mark: loaded.data.forget_mark, readMark: () => readMark(loaded.user),
+    read: (what) => readShop(loaded.user, what),
+    memory: (id) => state.data.memory(id), open: (id) => state.select({ kind: "memory", id }),
+  };
   portraits = state.portraits = createPortraits(state);
-  countPhotos(loaded.user, data.memories).catch(() => { /* Cards can still read their own index. */ });
+  if (!QMPrefs.phone) { countPhotos(loaded.user, data.memories).catch(() => { /* Cards can still read their own index. */ }); }
   // Local squares live only in this tab's running scene. Release the old
   // canvas and its render targets before building the next web.
   state.replacePlace = (build) => {
@@ -1410,6 +1419,7 @@ function stopPlay(state) {
 /* The assistant: opened in place from a memory's card (assist.js); a memory an answer cites is
    shown here, in the view the viewer is in. */
 function wireAssistant(state, user) {
+  if (QMPrefs.trial) { return; }
   attachAssistant({
     changed: clearAndReload,
     user: () => user,

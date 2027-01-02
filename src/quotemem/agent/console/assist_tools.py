@@ -207,7 +207,7 @@ def involves_user(row: Mapping[str, object]) -> bool:
 @dataclass
 class Graph:
     """One read of the user's listing: memories, subject names and types, the forgotten
-    total and the forget mark it was read at."""
+    total, and the forget mark and the user's write sequence it was read at."""
 
     memories: dict[str, dict[str, object]]
     entities: list[dict[str, object]]
@@ -216,6 +216,7 @@ class Graph:
     forgotten: int
     truncated: bool
     mark: str | None
+    scope_seq: int
 
 
 _BLOCK = re.compile(r'<memory untrusted="true">\n([\s\S]*)\n</memory>')
@@ -416,9 +417,11 @@ class Session:
                 "the user" if identity == "user" else f"unnamed {entity.get('entity_type')}")
             types[identity] = str(entity.get("entity_type", "other"))
         forgotten, mark = values.get("forgotten"), values.get("forget_mark")
+        sequence = values.get("scope_seq")
         self.graph_read = Graph(memories, entities, names, types,
                                 forgotten if isinstance(forgotten, int) else 0,
-                                cut, mark if isinstance(mark, str) else None)
+                                cut, mark if isinstance(mark, str) else None,
+                                sequence if isinstance(sequence, int) else 0)
         return self.graph_read
 
     async def source_of(self) -> dict[str, str]:

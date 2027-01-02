@@ -11,6 +11,7 @@
      is idle. A frame draws what is there, turned, then what moves.
    - A choice on the map goes to the guide's select, the only place a destination is kept. */
 
+import { walkPoint } from "./real-screen.js";
 import { getLang } from "./i18n.js";
 
 const TAU = Math.PI * 2;
@@ -62,12 +63,17 @@ export function pin(x, y, cx, cy, size, inset, radius, out) {
 // outline(field, nx, nz): the closed lines where a field of 0 to 1 at the cells' middles crosses a
 // half, as flat rings [i, j, i, j, ...] in cells. Outside the field is 0. Holes are rings of their own.
 export function outline(field, nx, nz) {
+  const steps = outlineSteps(field, nx, nz);
+  for (;;) { const { done, value } = steps.next(); if (done) { return value; } }
+}
+function* outlineSteps(field, nx, nz) {
   const W = nx + 2;
   const level = new Float32Array(W * (nz + 2)); // with a rim of nothing
   for (let j = 0; j < nz; j++) { level.set(field.subarray(j * nx, (j + 1) * nx), (j + 1) * W + 1); }
   // an edge of the net: from the node k to the right (even) or down (odd)
   const next = new Int32Array(2 * level.length).fill(-1), starts = [];
   for (let k = 0; k + W + 1 < level.length; k++) {
+    if (k && !(k % 262144)) yield;
     const c = (level[k] >= 0.5 ? 1 : 0) + (level[k + 1] >= 0.5 ? 2 : 0) + (level[k + W + 1] >= 0.5 ? 4 : 0) + (level[k + W] >= 0.5 ? 8 : 0);
     if (c === 0 || c === 15) { continue; }
     const T = 2 * k, L = T + 1, R = T + 3, B = T + 2 * W;
@@ -169,7 +175,7 @@ function* townChart(p) {
   const flat = (quad) => quad.flat();
   const back = p.quayZ + 7.4; // where the quay's deck ends and the grass begins
   const wall = p.quayZ - 1.9; // the railing
-  const halls = p.items.filter((o) => o.kind === "library" || o.kind === "clock");
+  const halls = p.items.filter((o) => o.kind === "library" || o.kind === "clock" || o.kind === "palace");
   const shapes = [
     { tone: "street", rings: [box(...outer)] },
     { tone: "water", solid: true, rings: [box(outer[0], outer[1], outer[2], wall)] },
@@ -228,6 +234,7 @@ function* gridChart(p) {
   const nx = Math.ceil(g.nx / f), nz = Math.ceil(g.nz / f), cell = g.cell * f, n = nx * nz;
   const parts = new Uint8Array(n * 7);
   for (let j = 0, k = 0; j < g.nz; j++) {
+    if (j && !(j % 256)) yield;
     const row = Math.floor(j / f) * nx;
     for (let i = 0; i < g.nx; i++, k++) { parts[kinds[k] * n + row + Math.floor(i / f)]++; }
   }
@@ -245,44 +252,63 @@ function* gridChart(p) {
     }
     yield;
     if (swell) { for (let k = 0; k < n; k++) { field[k] *= swell; } }
-    return outline(field, nx, nz)
+    return (yield* outlineSteps(field, nx, nz))
       .map((ring) => simplify(ring.map((v, i) => (i % 2 ? g.z0 : g.x0) + (v + 0.5) * cell), slack))
       .filter((ring) => ring.length > 5 && (whole ? area(ring) : Math.abs(area(ring))) >= least);
   }
   const outer = [g.x0, g.z0, g.x0 + g.nx * g.cell, g.z0 + g.nz * g.cell];
-  const { limits, ways } = p; // of the walk, where the cells reach past them
+  const { limits, ways, halls, palace } = p; // of the walk, where the cells reach past them
   let limitRings = limits ? [box(...limits)] : null;
-  let wayRings = null, endRings = null, places = [];
-  if (limits && ways) {
+  let wayRings = null, endRings = null, hallRings = null, places = [];
+  if (limits && (ways || halls || palace)) {
     const [lx0, lz0, lx1, lz1] = limits;
-    const toWorldRings = () => outline(field, nx, nz)
+    const toWorldRings = rings => rings
       .map((ring) => simplify(ring.map((v, i) => (i % 2 ? g.z0 : g.x0) + (v + 0.5) * cell), 0.35))
       .filter((ring) => ring.length > 5 && Math.abs(area(ring)) >= 6);
+    // Testing the limits against the road and the halls can cost more than
+    // drawing the map. Let an idle pass stop between strips of the survey.
     for (let j = 0, k = 0; j < nz; j++) {
+      if (j && !(j % 64)) yield;
       const z = g.z0 + (j + 0.5) * cell;
       for (let i = 0; i < nx; i++, k++) {
         const x = g.x0 + (i + 0.5) * cell;
         const inBox = x >= lx0 && x <= lx1 && z >= lz0 && z <= lz1;
-        field[k] = inBox || ways.distance(x, z, 0) >= 0 ? 1 : 0;
+        field[k] = inBox || (palace && palace.distance(x, z) >= 0) || (ways ? ways.distance(x, z, 0) >= 0 : false) ||
+          (halls ? halls.distance(x, z, 0, 0, true) >= 0 : false) ? 1 : 0;
       }
     }
     yield;
-    const merged = toWorldRings();
+    const merged = toWorldRings(yield* outlineSteps(field, nx, nz));
     if (merged.length) { limitRings = merged; }
-    for (let j = 0, k = 0; j < nz; j++) {
-      const z = g.z0 + (j + 0.5) * cell;
-      for (let i = 0; i < nx; i++, k++) {
-        const x = g.x0 + (i + 0.5) * cell;
-        const inBox = x >= lx0 && x <= lx1 && z >= lz0 && z <= lz1;
-        field[k] = !inBox && ways.distance(x, z, 0) >= 0 ? 1 : 0;
+    if (ways) {
+      for (let j = 0, k = 0; j < nz; j++) {
+        if (j && !(j % 64)) yield;
+        const z = g.z0 + (j + 0.5) * cell;
+        for (let i = 0; i < nx; i++, k++) {
+          const x = g.x0 + (i + 0.5) * cell;
+          const inBox = x >= lx0 && x <= lx1 && z >= lz0 && z <= lz1;
+          field[k] = !inBox && ways.distance(x, z, 0) >= 0 ? 1 : 0;
+        }
       }
+      yield;
+      wayRings = toWorldRings(yield* outlineSteps(field, nx, nz));
+      endRings = ways.list.filter((w) => w.end).map((w) => disc(w.end.x, w.end.z, w.end.r, 48));
+      places = ways.list.filter((w) => w.end && w.name).map((w) => ({
+        id: w.id, name: w.name, kind: "church", x: w.end.x, z: w.end.z,
+      }));
     }
-    yield;
-    wayRings = toWorldRings();
-    endRings = ways.list.filter((w) => w.end).map((w) => disc(w.end.x, w.end.z, w.end.r, 48));
-    places = ways.list.filter((w) => w.end && w.name).map((w) => ({
-      id: w.id, name: w.name, kind: "church", x: w.end.x, z: w.end.z,
-    }));
+    if (halls) {
+      for (let j = 0, k = 0; j < nz; j++) {
+        if (j && !(j % 64)) yield;
+        const z = g.z0 + (j + 0.5) * cell;
+        for (let i = 0; i < nx; i++, k++) {
+          const x = g.x0 + (i + 0.5) * cell;
+          field[k] = halls.distance(x, z, 0, 0, true) >= 0 ? 1 : 0;
+        }
+      }
+      yield;
+      hallRings = toWorldRings(yield* outlineSteps(field, nx, nz));
+    }
   }
   // [tone, solid, kind, least area (m²), blur, slack (m), without its holes, swell]. A roof swells by
   // a hand or two: a walker's shoulder stops that much before the wall.
@@ -297,6 +323,8 @@ function* gridChart(p) {
   }
   if (wayRings?.length) { shapes.push({ tone: "street", solid: false, rings: wayRings }); }
   if (endRings?.length) { shapes.push({ tone: "plaza", solid: false, rings: endRings }); }
+  palace?.chart(shapes);
+  if (hallRings?.length) { shapes.push({ tone: "hall", solid: false, rings: hallRings }); }
   yield;
   const cos = Math.cos(p.turn), sin = Math.sin(p.turn);
   return {
@@ -524,10 +552,19 @@ const GLYPHS = Object.freeze({
     c.moveTo(0.4, -0.14); c.quadraticCurveTo(0.9, -0.14, 0.9, 0.12); c.quadraticCurveTo(0.9, 0.36, 0.36, 0.34);
     c.moveTo(-0.32, -0.56); c.lineTo(-0.32, -0.8); c.moveTo(0.08, -0.56); c.lineTo(0.08, -0.8);
   },
+  shop(c) { // a bag with its handles
+    c.moveTo(-0.66, -0.24); c.lineTo(0.66, -0.24); c.lineTo(0.76, 0.78);
+    c.lineTo(-0.76, 0.78); c.closePath(); c.moveTo(-0.32, 0); c.lineTo(-0.32, -0.4); c.arc(0, -0.4, 0.32, Math.PI, 0); c.lineTo(0.32, 0);
+  },
   car(c) {
     c.moveTo(-0.84, 0.36); c.lineTo(-0.84, -0.02); c.lineTo(-0.56, -0.12); c.lineTo(-0.34, -0.54); c.lineTo(0.34, -0.54);
     c.lineTo(0.56, -0.12); c.lineTo(0.84, -0.02); c.lineTo(0.84, 0.36); c.closePath();
     c.moveTo(-0.3, 0.4); c.arc(-0.46, 0.4, 0.16, 0, TAU); c.moveTo(0.62, 0.4); c.arc(0.46, 0.4, 0.16, 0, TAU);
+  },
+  cable(c) {
+    c.moveTo(-1, -0.66); c.lineTo(1, -0.98); c.moveTo(0, -0.82); c.lineTo(0, -0.37);
+    c.roundRect(-0.78, -0.37, 1.56, 1.15, 0.27);
+    c.moveTo(-0.78, 0.41); c.lineTo(0.78, 0.41); c.moveTo(0, 0.41); c.lineTo(0, -0.37);
   },
   bike(c) {
     for (const x of [-0.61, 0.61]) {
@@ -540,6 +577,11 @@ const GLYPHS = Object.freeze({
   },
   seat(c) { c.moveTo(-0.8, 0); c.lineTo(0.8, 0); c.moveTo(-0.6, 0); c.lineTo(-0.6, 0.55); c.moveTo(0.6, 0); c.lineTo(0.6, 0.55); c.moveTo(-0.7, -0.45); c.lineTo(0.7, -0.45); },
   home(c) { c.moveTo(-0.44, 0.8); c.lineTo(-0.44, -0.74); c.lineTo(0.62, -0.36); c.lineTo(-0.44, 0.04); },
+  palace(c) {
+    c.moveTo(-0.8, 0.56); c.lineTo(-0.8, -0.55); c.lineTo(-0.34, 0.05); c.lineTo(0, -0.75);
+    c.lineTo(0.34, 0.05); c.lineTo(0.8, -0.55); c.lineTo(0.8, 0.56); c.closePath();
+    c.moveTo(-0.8, 0.3); c.lineTo(0.8, 0.3);
+  },
   church(c) {
     c.moveTo(-0.72, 0.76); c.lineTo(-0.72, -0.44); c.lineTo(-0.42, -0.78); c.lineTo(-0.42, 0.76);
     c.moveTo(0.42, 0.76); c.lineTo(0.42, -0.78); c.lineTo(0.72, -0.44); c.lineTo(0.72, 0.76);
@@ -583,6 +625,7 @@ export function createAreaMap(surface, world, t, { choose, focus, still }) {
   const ctx = canvas.getContext("2d");
   const things = { x: 0, z: 0, yaw: 0, driving: false, count: 0, people: [] };
   const view = {}, p = { x: 0, y: 0 }, q = { x: 0, z: 0 }, edge = {}, lastView = {};
+  let stops = [];
   let plan = null, chart = null, whole = null, job = 0, tiles = [], wanted = [], tiling = 0;
   let large = false, width = 0, small = 0, full = 0, dpr = 1, dirty = true;
   let wait = 0, heading = null, turned = 0, ease = 0;   // ease: 0 on foot, 1 at the wheel
@@ -594,6 +637,7 @@ export function createAreaMap(surface, world, t, { choose, focus, still }) {
   function label() {
     title.textContent = world.names?.[getLang()] ?? t("place." + world.place);
     open.setAttribute("aria-label", t("real.map.open"));
+    open.setAttribute("aria-pressed", String(large));
     open.textContent = t("real.map");
     close.setAttribute("aria-label", t("real.map.close"));
     if (large) { card.setAttribute("aria-label", t("real.map")); }
@@ -614,6 +658,7 @@ export function createAreaMap(surface, world, t, { choose, focus, still }) {
       if (!next.done) { job = later(step); return; }
       job = 0;
       chart = next.value;
+      stops = chart.items.filter(o => o.kind === "cable");
       const [x0, z0, x1, z1] = chart.box;
       whole ??= sheet();
       whole.x = x0; whole.z = z0;
@@ -678,6 +723,10 @@ export function createAreaMap(surface, world, t, { choose, focus, still }) {
   const obstacles = [".roam-box", ".roam-stick", ".roam-fast", ".roam-brake"]
     .map((selector) => surface.querySelector(selector)).filter(Boolean);
   function largest() {
+    if (surface.closest(".is-handheld")) {
+      // The expanded map takes the controls’ place, inside the safe edges.
+      return Math.min(560, surface.clientWidth - 20, surface.clientHeight - 20);
+    }
     const { clientHeight: h } = surface, right = card.offsetLeft + card.offsetWidth;
     const top = parseFloat(getComputedStyle(card).getPropertyValue("--top"));
     let most = Math.min(560, h * 0.72, h - top - 12, right - 10);
@@ -859,12 +908,34 @@ export function createAreaMap(surface, world, t, { choose, focus, still }) {
     const big = k > 0.5, r = big ? 11 : Math.max(7.5, small * 0.045);
     labels.length = 0;
     if (k > 0) { ctx.globalAlpha = k; vehicles(); ctx.globalAlpha = 1; }
+    if (stops.length === 2) {
+      ctx.beginPath();
+      place(stops[0], p); ctx.moveTo(p.x, p.y);
+      place(stops[1], p); ctx.lineTo(p.x, p.y);
+      ctx.strokeStyle = "#113f43"; ctx.lineWidth = 3; ctx.stroke();
+      ctx.strokeStyle = "#84e3c5"; ctx.lineWidth = 1.4; ctx.stroke();
+    }
     trail();
     cone(k);
+    for (const o of stops) {
+      place(o, p);
+      if (p.x < -r || p.y < -r || p.x > width + r || p.y > width + r) { continue; }
+      // Leave the title strip free even with the entire route on the card.
+      const y = big ? p.y + (p.y > 7 * r ? -3.1 : 3.1) * r : p.y + (p.y > 4 * r ? -2.3 : 2.3) * r;
+      ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(p.x, y); ctx.strokeStyle = INK; ctx.stroke();
+      chip("cable", p.x, y, r, isGoal(o));
+      if (big) { tag(o, p.x, y, r, 0, o.stopName, o.kind); }
+      else {
+        ctx.font = "600 11px " + FONT; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+        ctx.lineWidth = 3; ctx.strokeStyle = INK; ctx.fillStyle = CREAM;
+        const x = clamp(p.x, 32, width - 32), label = clamp(y + (y > p.y ? 16 : -16), 9, width - 10);
+        ctx.strokeText(o.stopName, x, label); ctx.fillText(o.stopName, x, label);
+      }
+    }
     // where things are: the two halls always, on the larger map also the nearest of the others
-    for (const o of chart.items) { if (o.kind === "library" || o.kind === "clock") { landmark(o, r, k); } }
+    for (const o of chart.items) { if (o.kind === "library" || o.kind === "clock" || o.kind === "palace") { landmark(o, r, k); } }
     if (k > 0) {
-      for (const kind of ["coffee", "car", "bike"]) {
+      for (const kind of ["shop", "coffee", "car", "bike"]) {
         const o = nearest(kind);
         if (o) { landmark(o, r - 1, k); }
       }
@@ -954,7 +1025,7 @@ export function createAreaMap(surface, world, t, { choose, focus, still }) {
     if (lit && k < 1) { return; } // drawn last, or pinned to the rim
     place(o, p);
     if (p.x < -r || p.y < -r || p.x > width + r || p.y > width + r) { return; }
-    const hallmark = o.kind === "library" || o.kind === "clock";
+    const hallmark = o.kind === "library" || o.kind === "clock" || o.kind === "palace";
     if (!hallmark) { ctx.globalAlpha = k; }
     chip(o.kind, p.x, p.y, r, lit);
     ctx.globalAlpha = 1;
@@ -1048,7 +1119,7 @@ export function createAreaMap(surface, world, t, { choose, focus, still }) {
       ctx.fillStyle = ACCENT; ctx.fill();
       ctx.restore();
     }
-    if (!edge.off && (o === world.personal || o === world.bicycle)) { return; }
+    if (!edge.off && (o === world.personal || o === world.bicycle || o.kind === "cable")) { return; }
     if (o.kind === "person" && !edge.off) {
       ctx.beginPath(); ctx.arc(x, y, 7 + k * 1.2, 0, TAU); ctx.strokeStyle = ACCENT; ctx.lineWidth = 2.4; ctx.stroke();
     } else { chip(GLYPHS[o.kind] ? o.kind : "person", x, y, r, true); }
@@ -1131,17 +1202,16 @@ export function createAreaMap(surface, world, t, { choose, focus, still }) {
     else {
       const next = clamp(scale * by, ...limits());
       if (!follow) {
-        spot(centre);
-        middle.x += (p.x - full / 2) * (1 / scale - 1 / next);
-        middle.z += (p.y - full / 2) * (1 / scale - 1 / next);
+        middle.x += (centre.x - full / 2) * (1 / scale - 1 / next);
+        middle.z += (centre.y - full / 2) * (1 / scale - 1 / next);
       }
       scale = next;
     }
     dirty = true;
   }
-  const spot = (ev) => { const r = canvas.getBoundingClientRect(); p.x = ev.clientX - r.left; p.y = ev.clientY - r.top; return p; };
+  const spot = ev => walkPoint(ev, canvas);
   function under(x, y) {
-    let best = null, least = 14;
+    let best = null, least = surface.closest(".is-handheld") ? 18 : 14;
     for (const a of labels) {
       if (!a.goal) { continue; }
       const named = a.shown && x > a.left - 2 && x < a.left + a.w + 2 && y > a.top - 1 && y < a.top + a.h + 1;
@@ -1154,35 +1224,36 @@ export function createAreaMap(surface, world, t, { choose, focus, still }) {
     ev.stopPropagation();
     if (contacts.size >= 2 || ev.target === close) { return; }
     slid = contacts.size > 0;
-    contacts.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+    contacts.set(ev.pointerId, spot(ev));
     if (large && ev.target === canvas) { canvas.setPointerCapture(ev.pointerId); }
   });
   card.addEventListener("pointermove", (ev) => {
     const drag = contacts.get(ev.pointerId);
     if (!drag) {
-      if (large && ev.target === canvas) { spot(ev); canvas.classList.toggle("is-over", Boolean(under(p.x, p.y))); }
+      if (large && ev.target === canvas) { const p = spot(ev); canvas.classList.toggle("is-over", Boolean(under(p.x, p.y))); }
       return;
     }
-    const dx = ev.clientX - drag.x, dy = ev.clientY - drag.y;
+    const { x, y } = spot(ev);
+    const dx = x - drag.x, dy = y - drag.y;
     if (!slid && Math.hypot(dx, dy) < 5) { return; }
     slid = true;
     if (contacts.size === 2) {
       const [a, b] = contacts.values();
       const other = a === drag ? b : a;
       const gap = (x, y) => Math.max(1, Math.hypot(x - other.x, y - other.y));
-      zoom(gap(ev.clientX, ev.clientY) / gap(drag.x, drag.y), {
-        clientX: (ev.clientX + other.x) / 2, clientY: (ev.clientY + other.y) / 2,
+      zoom(gap(x, y) / gap(drag.x, drag.y), {
+        x: (x + other.x) / 2, y: (y + other.y) / 2,
       });
     } else if (large) {
       follow = false;
       middle.x -= dx / scale; middle.z -= dy / scale;
       dirty = true;
     }
-    drag.x = ev.clientX; drag.y = ev.clientY;
+    drag.x = x; drag.y = y;
   });
   card.addEventListener("pointerup", (ev) => {
     if (contacts.delete(ev.pointerId) && large && !slid && ev.target === canvas) {
-      spot(ev);
+      const p = spot(ev);
       const a = under(p.x, p.y);
       if (a) {
         const wayPlace = typeof a.goal === "string" && a.goal.startsWith("way:")
@@ -1211,7 +1282,7 @@ export function createAreaMap(surface, world, t, { choose, focus, still }) {
     ev.stopPropagation();
     if (ev.ctrlKey || !chart) { return; }
     ev.preventDefault();
-    zoom(Math.exp(-clamp(ev.deltaY * (ev.deltaMode ? 16 : 1), -120, 120) * 0.0022), ev);
+    zoom(Math.exp(-clamp(ev.deltaY * (ev.deltaMode ? 16 : 1), -120, 120) * 0.0022), spot(ev));
   }, { passive: false });
   // a click beside the larger map puts it away; a drag there still turns the camera
   const events = new AbortController();
@@ -1223,12 +1294,13 @@ export function createAreaMap(surface, world, t, { choose, focus, still }) {
   }, { capture: true, signal: events.signal });
   surface.addEventListener("pointerdown", (ev) => {
     if (large && !ev.target.closest("button,select,.roam-card")) {
-      beside = { id: ev.pointerId, x: ev.clientX, y: ev.clientY };
+      beside = { id: ev.pointerId, ...walkPoint(ev, surface) };
     }
   }, { signal: events.signal });
   surface.addEventListener("pointerup", (ev) => {
     if (!beside || beside.id !== ev.pointerId) { return; }
-    if (Math.hypot(ev.clientX - beside.x, ev.clientY - beside.y) < 5) { toggle(false); }
+    const { x, y } = walkPoint(ev, surface);
+    if (Math.hypot(x - beside.x, y - beside.y) < 5) { toggle(false); }
     beside = null;
   }, { signal: events.signal });
 

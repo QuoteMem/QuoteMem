@@ -5,7 +5,8 @@ server listens on, or ``failed`` and why the server did not start. The server ge
 handle whose presence could mask parent EOF.
 
 The server is QuoteMem's pinned archive, unpacked afresh for every start, or a program of
-the person's own.
+the person's own. A worker ended by force, as when the computer shuts down, cannot remove what
+it unpacked. The next start does.
 """
 
 from __future__ import annotations
@@ -13,25 +14,67 @@ from __future__ import annotations
 import collections
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
 import threading
+import time
 import zipfile
 from collections.abc import Iterable
 from contextlib import ExitStack
 from pathlib import Path
+from typing import BinaryIO
 
 _DLL_MISSING = 0xC0000135  # STATUS_DLL_NOT_FOUND, the exit code of a program Windows cannot load.
 _SHOWN = 300
 # The server can print the loopback name for its IPv4 listener. Only the port is used.
 _LISTENING = re.compile(rb"\blistening on http://(?:127\.0\.0\.1|localhost):([0-9]{1,5})/?(?:\s|$)")
+_HELD = "in-use"  # Locked in every unpacked folder for as long as its worker lives.
+_UNPACKING_SECONDS = 3600  # Far longer than a worker needs from the empty folder to its lock.
+
+
+def _hold(mark: BinaryIO) -> bool:
+    """Lock ``mark`` unless another worker has it. The system lets go when a worker ends."""
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            msvcrt.locking(mark.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(mark, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    return True
+
+
+def _sweep(cache: Path) -> None:
+    """Remove the unpacked folders whose workers are gone. Several services may share ``cache``."""
+    for directory in cache.glob("tmp" + "?" * 8):
+        try:
+            with (directory / _HELD).open("r+b") as mark:
+                # Still empty: its worker is between creating the mark and locking it.
+                gone = _hold(mark) and bool(mark.read(1))
+        except FileNotFoundError:
+            # Unpacked before this mark existed, or only just created.
+            gone = (any(directory.rglob("llama-server*"))
+                    and time.time() - directory.stat().st_mtime > _UNPACKING_SECONDS)
+        except OSError:
+            continue
+        if gone:
+            shutil.rmtree(directory, ignore_errors=True)
 
 
 def _program(server: Path, stack: ExitStack) -> Path:
     if server.name.endswith((".zip", ".tar.gz")):
+        _sweep(server.parent)
         directory = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=server.parent)))
+        mark = stack.enter_context((directory / _HELD).open("wb", buffering=0))
+        _hold(mark)
+        mark.write(b"1")
         if server.suffix == ".zip":
             with zipfile.ZipFile(server) as package:
                 package.extractall(directory)

@@ -1179,7 +1179,7 @@ The desktop console on the main service has the following protections.
   no other origin), `nosniff`, `no-referrer` and an `X-Frame-Options` that keeps
   other pages from showing it in a frame. The
   page's files are a fixed list read when the service starts: at most
-  40 MiB together. A file past that is not served, and the service writes
+  48 MiB together. A file past that is not served, and the service writes
   a JSON line `{"event": "console_file_skipped", "file", "bytes", "limit"}`
   to its output naming it.
 - Memory reads such as Search use the same routes and checks as a tool's.
@@ -1274,9 +1274,11 @@ limited pages. The demo never changes your normal model settings.
 4. The phone opens **Memories** without typing. Bookmark the console after
    sign-in. Read, search, add memories or ask up to 15 questions per minute
    on each phone. Forgetting has the same confirmation as on the computer.
-   You can leave held items out. Use the computer for the 3D views and
-   Transit map, merging or splitting people, saving a held item, imports,
-   export, erasing, cloud copy and restore, and settings.
+   You can leave held items out. The links above the list open the 3D views,
+   the Transit map and [Parallel City](#memory-universe-and-memory-web), with the places
+   this computer already has. Use the computer to add or remove a place, for
+   photos and models, merging or splitting people, saving a held item,
+   imports, export, erasing, cloud copy and restore, and settings.
 
 Pairing uses a separate local HTTPS port. It needs no account, relay, outside
 QR service or `--allow-remote`. The agent and plugin endpoints stay off that
@@ -1422,6 +1424,7 @@ memory, quote or query) are kept in `<data-dir>/console/clients.json`
 | `GET`, `POST /console/api/demo` | Check or control [demo mode](#sample-memories) from the signed-in desktop console |
 | `POST /console/api/memories`, `history`, `provenance`, `search` | The memory reads (`/memory/list`, `/memory/history`, `/memory/provenance`, `/memory/search`) |
 | `POST /console/api/graph`, `graph_mark` | [Memory graph](#memory-graph) and its forget mark (`/memory/graph`, `/memory/graph/mark`) |
+| `POST /console/api/shop` | The pieces of [the shop](#the-shop), and those a user's memories speak for |
 | `POST /console/api/people` | Merge or split people, or undo a change on a [person's card](cli.md#correct-who-a-memory-is-about) |
 | `GET /console/api/providers`, `POST /console/api/settings` | List providers or change a setting |
 | `POST /console/api/sessions`, `messages` | The reads of the Original text (`/memory/sessions`, `/memory/messages`; [Original text](#original-text)) |
@@ -1554,6 +1557,11 @@ table").
     A few seconds later they go their own ways. They stroll nearby, stop,
     and talk with each other. Someone you walk up to waits a moment, and
     stays while you talk. With reduced motion they stay around you.
+    While you talk to somebody, a person or a pet, choose **Come along**.
+    They walk beside you, run when you run, wait at the kerb and stop when
+    you stop. Ask as many as you like: the first four stay beside you, the others
+    follow close behind. While you drive or ride they wait for you. Talk to
+    somebody again and choose **That's all for now** to part.
     Press V or tap **First person** to see through your own eyes. Use the
     same control to switch back. You can also zoom all the way in with the
     wheel or spread two fingers, then zoom out one step to return.
@@ -1595,7 +1603,11 @@ table").
     car to walk to the door and get in. If somebody drives it, you open the
     door and ask first. They get out and walk off, then you take the seat.
     Use W and S to drive and reverse,
-    A and D to steer, Shift to speed up and Space to brake.
+    A and D to steer, Shift to speed up to 100 km/h and Space to brake.
+    The low two-tone car near your starting point reaches 150 km/h.
+    With sound on you hear the engine, the tyres and the cars near you.
+    The Effects slider sets how loud they are.
+    The faster you go, the wider the car turns.
     Press F to stop and get out. If one door is blocked, you can use the
     other. If both are blocked, move the car and try again. Press F again
     or steer to finish getting in or out sooner. Reduced motion skips the
@@ -1613,14 +1625,49 @@ table").
     a stop. Your car can push another car along. A parked car stays where it
     stops for the rest of the walk. Traffic steers back into its lane.
     In Lyon the traffic uses the streets round the square, in several lanes,
-    and stays off the square itself. Cars turn at junctions, wait for
-    each other, go round one that blocks the lane and leave the district or
-    come in from outside. Now and then a driver parks and walks on, and a
+    the narrow one-way streets as well, and stays off the square itself.
+    Cars turn at junctions, wait for each other, go round one that blocks the
+    lane, back out of a narrow street that is blocked, and leave the district
+    or come in from outside. Now and then a driver parks and walks on, and a
     passer-by takes a parked car or a bicycle.
     From the north-west corner of Place Bellecour a road of about 2 km leads
     across the Saône, through the old town and up to the basilica of
     Fourvière, 126 m above. Walk, ride or drive it. The map shows the way.
-    Only the traffic of the square stays below.
+    Go in on foot: the middle door opens as you come near. Inside you can walk
+    round the nave and the aisles, up the steps to the altar and round behind
+    it, or press **E** to sit down on a pew or in a choir stall.
+    Other cars drive up and down it too. Where it is narrow, the nearer one
+    goes first.
+    A cable car goes straight from the square to the basilica and back. Walk
+    up to the edge of its platform and press F. The next cabin takes you and
+    the people who are with you. Look around with the mouse or the arrow
+    keys, switch the view with V, or press F again to arrive at once. Its line
+    and stations are on the map. The real Lyon has no such cable car.
+    On the way up, behind a gilded gate on the last bend, stands the Palace of
+    Stars. Go in on foot, through the court with the orange trees. Behind the
+    house lies a French garden with lawns, a fountain, rose arches and beds of
+    flowers in every colour, with a view over the city. On the ground floor are
+    the entrance hall, the salon, a music room, a boudoir, a bedroom, a tea
+    room, a cabinet and a gallery of mirrors. Stairs lead from the hall to the
+    upper floor with the fitting room, a studio, a bath, a dressing room, a
+    breakfast room and a room of stars. By day the curtains of a room open as
+    you come in, in the evening they close. Press **F** in a room to open or
+    close them yourself. Once they are closed, small warm stars come out on the
+    ceiling and in the silk.
+    A dome rises over the salon; from the gallery around it you see its
+    painting from near by. The other rooms have painted vaults. Press **V** and
+    look up. The credits of all paintings are in `real-palace-credits.txt`.
+    In the fitting room, walk up to one of the 24 medieval gowns and press
+    **F** to put it on. On the round stage before the mirrors, **F** puts on
+    the next one each time. The view turns to where the whole gown can be seen,
+    and goes behind you again when you walk. The gown stays on when you walk,
+    drive or leave the palace. Press **F** at its place to give it back.
+    At the harpsichord in the salon, press **F** to sit down. The letter keys
+    play; **Z** and **X** move an octave down and up, and the space bar holds
+    the notes. You can also click or touch the keys on the picture, or press
+    the music button to hear one of three pieces. Hold **F** or press
+    **Escape** to get up. The real Lyon has no
+    such palace; the houses and gardens of that place are not shown.
     A passer-by knocked over gets up and walks on. Your car always stops
     for the people, pets and things in your memories. From about 10 km/h,
     forward or in reverse, it breaks a street tree. Photographed trees
@@ -1631,17 +1678,26 @@ table").
     A walker plants each foot from heel to toe. In a mapped place, each
     shoe tilts with the street and lands at the height of its own step.
 
-    On a touch screen, drag the stick at the lower left to walk. Hold **Run** with
-    another finger to run, tap **Jump**, **Crouch** or **Lie down**, or
-    drag to look around. Tap **Stand up** to get up. When you come close,
-    tap **Talk**, **Get in** or the other action on screen.
-    In a car, push up to drive, down to reverse and sideways to steer.
-    Hold **Speed up** to go faster. Let go of the stick or hold **Brake**
-    to stop. Tap **Get out** to walk again. Tap **Ride bicycle** to get
-    on a bike. Push the stick up to pedal, sideways to steer and down to
-    brake. **Speed up** and **Brake** also work on a bike. Tap **Get off**
-    to leave it on its stand. Switch off **Free walk** to
-    return to the web. Tap the map to open it and pinch to zoom.
+    On a phone, Free walk plays like a phone game held sideways. Where the
+    browser allows it, the page fills the screen and turns by itself. Where it
+    does not, the picture turns, so hold the phone sideways. Tap **Upright** at
+    the top if you prefer that, and **Sideways** to go back. **Full screen**
+    appears at the top whenever the browser's bars are in the way. Browsers on
+    an iPhone keep their bars on every page: choose **Add to Home Screen** in
+    the Share menu and open QuoteMem from there, and it fills the screen.
+
+    Put your left thumb down anywhere on the left side to walk. The further
+    you push, the faster you go, up to a run at the edge. Push on upwards to the
+    lock and let go to keep running, and touch the stick to stop. Your right thumb
+    looks around. At the lower right, tap **Jump** or **Crouch**. Hold
+    **Crouch** for half a second to lie down. When you come close to something,
+    **Talk**, **Get in** or the other action appears beside them.
+    In a car or on a bicycle, the left thumb does all the driving: push up to go,
+    pull down to brake and then reverse, and lean sideways to steer. Your right
+    thumb is free. Hold **Faster**, or tap it to stay fast until you let go of the
+    stick, and hold **Brake** to stop. Tap **Get out** to walk again. The
+    browser's back button or the **Free walk** switch returns to the web. Tap the map to open it and pinch
+    to zoom. Turning the phone lets go of every button.
 
     Your first visit opens **Lyon, Place Bellecour**.
     The map comes with QuoteMem and works offline. It uses open data from
@@ -1657,15 +1713,60 @@ table").
     time now** uses the current local hour on 24 December. Reduced motion
     keeps the snow on the ground and stops the falling flakes.
 
+    In **Free walk**, Lyon has a fashion shop on the square, **Maison
+    Souvenir**. Choose **Fashion shop** in the guide or on the enlarged map
+    and follow the arrow to its door. Press E to go in, and E at the door
+    or Esc to come out again.
+    The first time you go in alone, a small card asks. Press E once more to
+    go straight in, or choose **With a friend** and tick any number of the
+    people and pets your memories know. Whoever already walks with you comes
+    along without a question. Four friends are in the shop at a time and the
+    others wait beside the door.
+    Walk up to a piece and press E to look at it. If your memories speak for
+    it, its card says for whom and shows the memory and its date. **Open
+    memory** ends the walk and opens it. **Not for me** puts the piece aside
+    for that person. What you forget is gone from the shop at once.
+    **Try it on** puts a piece on you, or on a friend who came along, and the
+    view turns so that you see the whole figure. One piece for each part of the
+    body goes together: a coat, a scarf, gloves, shoes, a watch and a bag. Go
+    to the mirror by the armchairs to see yourself. **Put it back** on the
+    piece's card takes it off, and the assistant can put everything back. What
+    you do not put back you keep on: in the street, in a car, and the next time
+    you open Lyon. A bag is put down in the car while you drive. If you forget
+    the memory behind a piece, it goes back by itself. This browser remembers
+    who has what on. Nothing of it is written to memory.
+    Stand still for a moment and the shop's assistant comes up to you: to
+    welcome you with a first idea, to say something about the piece you are
+    looking at, and when somebody has put a piece on. An idea from your
+    memories is said together with the memory behind it. Press E beside the
+    assistant to see who there are ideas for, or choose **Just looking, thank
+    you** and they stay at the counter until your next visit.
+    **Who is it for?** lays the table for one person, also for one who is not
+    there. Birthdays within 30 days come first. When too little is known of
+    somebody, the assistant says so. **Friends** shows who is inside and who
+    waits outside, and lets them change places. That choice ends with the
+    visit. Switch off **Use my memories** and the shop shows its pieces only.
+    When a chat model is configured, a line under **Use my memories** names it:
+    once you step inside, that model looks over the ideas with a few automatic
+    memory statements before they are shown, and switching **Use my memories**
+    off turns that check off too. The browser keeps that switch and what you put
+    aside. The pieces are invented. They have no price and nothing can be
+    ordered.
+
     Choose **Place → Waterfront** to visit the town by the water. Choose
     **Open offline** for a walk now, or **Download** for the coffee cart,
     tables and other street furniture (1.1 MB from GitHub, 2.1 MB on disk).
     You can close the page while it downloads. **Remove** frees that space
     and keeps your memories and models.
 
-    Narrow screens and devices without the graphics support for the map
-    show the basic waterfront. Computers reporting 4 GB of memory or less
-    start there too. On a supported screen you can choose Lyon in **Place**.
+    Phones and tablets show Lyon with smaller pictures, fewer people close
+    by and a lighter street, which takes about a quarter of the graphics
+    memory. It needs a newer phone and uses more battery. If the browser
+    closes the page while Lyon is opening, the next visit shows the
+    waterfront and says so. Lyon stays your choice for the visit after it.
+    Devices without the graphics support for the map show the basic
+    waterfront. Devices reporting 4 GB of memory or less start there too,
+    and you can choose Lyon in **Place**.
 
     On a wide screen, choose **Place → Build your own square** or use
     [the command line](cli.md#build-your-own-place). Paste the latitude
@@ -2122,6 +2223,61 @@ again before the copy has a matching version, a photo may have to wait
 for the next copy. Removing or replacing a photo, or a
 photo deleted after a forget, counts as a deletion: the next copy replaces the
 copy in the folder, as after a forget, and older copies are purged.
+
+### The shop
+
+A shop in Parallel City lays out 24 pieces. `POST /console/api/shop` with
+`user_id` answers `pieces`, `picks`, `people`, `ready`, and, when a chat model
+is configured, `model`. Three fields are optional: `for`, an entity id or
+`user`, asks for that one person alone, at most 4 picks held to the same
+standard; `picks: false` asks for the pieces only; `check: true` asks the
+configured chat model to look over the candidate picks. A paired phone may ask
+it too.
+
+- `pieces`: the `id`, `form`, `wearer`, `name` and `line` of each piece, in
+  English and Chinese.
+- `picks`: at most 12, best first, often none. Each names a `piece`, whom it is
+  `for` (an entity of the [memory graph](#memory-graph), `user` for the user), at
+  most three `memories` by id, a `score`, and near a birthday or an anniversary
+  `occasion` with its `memory` and the `days` until it.
+- `people`: the `id` of each person and pet the memories know, and the `days`
+  until a birthday they tell of. The nearest birthday comes first.
+- `ready`: `checked` when the chat model looked over the picks, `meaning` for
+  the local vector match alone, or `off` when `picks` is `false` or the memories
+  could not be read. When `ready` is `off`, the shop shows its pieces and claims
+  nothing.
+- `model`: the label of the configured chat model when one is available (omitted
+  when no chat provider is set up, such as demo mode without a chat key).
+
+The answer holds no word of a memory. The page finds the memories by id among
+those it already shows.
+
+A pick needs a current memory that wants or needs something close to a piece. A
+memory that refuses it (a dislike, an allergy, "already has one") takes the
+piece from everybody it is about. Something several people did together is only a
+further reason for a piece that one of them has a reason of their own for.
+Sensitive, forgotten and withheld memories are never named. The strict local
+match uses the stored vectors and the relevance of Search, with no list of
+words. When in doubt the shop stays silent.
+
+With a chat model set up, the page recommends nothing before that model has
+looked. It sends `check: true` only when the visitor steps inside the shop —
+never when walking past, looking through the window, opening the page, or when
+**Use my memories** is off. When the check fails, the strict match is shown. With `check: true`
+and a configured chat model, `shop.candidates` attaches up to 12 other automatic
+memories per person nearest to the piece or to a cancelling fact. Only projected
+automatic memory statements leave (never quotes, and never memories that are not
+automatic, which still silence locally), through the memory assistant's routed
+client, spend cap, secret and PII placeholders, provider egress guard,
+`provider_read` projection, and forget-mark check before and after the call (one
+send, no retry, no fallback model, within 20 s). The model can only drop
+candidates; any timeout, error, unreadable JSON, or changed forget mark falls
+back to the strict local answer without error. Verdicts stay in memory only
+while the service runs, bounded and cleared when the privacy epoch advances.
+
+Only the shop's own texts go to the embedding provider, once while the service
+runs. The release holds their vectors for the default local model, so demo mode
+and a store that uses this model ask nothing for embeddings.
 
 ### Memory graph
 
